@@ -1,0 +1,37 @@
+[package]
+name = "violet"
+version = "0.1.0"
+edition = "2024"
+description = "Violet — лёгкий браузер: интерфейс на Rust + GPU, страницы через WebView2"
+
+[dependencies]
+# Окно и события
+winit = "0.30"
+# Отрисовка интерфейса на GPU. Только DirectX 12 — без Vulkan/GL, меньше кода и памяти.
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+# Текст на GPU (cosmic-text + атлас глифов)
+glyphon = "0.12"
+# Движок страниц — системный WebView2
+wry = "0.58"
+# DWM: прячем окно, пока не отрисован первый кадр (без белой вспышки)
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+# Прямой доступ к WebView2 (уже тянется через wry): перехват хоткеев, когда фокус в странице
+webview2-com = "0.39"
+windows-core = "0.62"
+arboard = { version = "3", default-features = false }
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "1.0"
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Даже в debug-сборке оптимизируем зависимости — иначе wgpu/шейпинг текста тормозят
+[profile.dev.package."*"]
+opt-level = 2
