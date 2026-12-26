@@ -1,33 +1,5159 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="{{LANG}}">
 <head>
 <meta charset="utf-8">
-<title>Главная</title>
+<title>{{TITLE}}</title>
 <style>
-  :root { color-scheme: dark; }
-  html, body { height: 100%; margin: 0; }
-  body {
-    background: #1A181F;
-    color: #8F8A9C;
-    font: 14px "Segoe UI", sans-serif;
-    display: grid;
-    place-items: center;
-    user-select: none;
+  :root {
+    color-scheme: dark;
+    --bg: #1A181F;
+    --surface: #221F29;
+    --surface-hover: #2A2634;
+    --surface-deep: #15131A;
+    --border: rgba(255, 255, 255, 0.075);
+    --border-hover: rgba(159, 143, 224, 0.45);
+    --accent: #9F8FE0;
+    --accent-soft: rgba(159, 143, 224, 0.18);
+    --accent-dim: #4E4475;
+    --ok: #59D997;
+    --danger: #E0586E;
+    --text: #E7E3F0;
+    --text-dim: #8F8A9C;
+    --text-faint: #5C5868;
+    --max-cols: 5;
+    --gap: 16px;
+    --radius: 14px;
+    --lock-blur: 16.8px;
+    --tile-w: 164px;
+    --tile-h: 134px;
+    --icon-box: 52px;
+    --icon-font: 22px;
   }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    background:
+      radial-gradient(ellipse 68% 44% at 50% -6%, rgba(159, 143, 224, 0.11), transparent 72%),
+      var(--bg);
+    background-attachment: fixed;
+    color: var(--text);
+    font: 14px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    user-select: none;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  /* Запрещаем браузеру перетаскивать картинки/иконки отдельно от плитки */
+  img, svg {
+    -webkit-user-drag: none;
+    user-drag: none;
+    pointer-events: none;
+  }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(159,143,224,0.35); }
+
+  .hidden { display: none !important; }
+
+  /* ── Основной контейнер ── */
+  .page {
+    min-height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 58px 28px 64px;
+  }
+
+  .hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    margin-bottom: 34px;
+  }
+
   .logo {
-    font-size: 44px;
+    font-size: 38px;
     font-weight: 300;
-    letter-spacing: 0.04em;
-    color: #9F8FE0;
+    letter-spacing: 0.05em;
+    background: linear-gradient(135deg, #CFC5F6 0%, #9F8FE0 58%, #7F6EC8 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    line-height: 1.15;
+  }
+
+  .dial-shell {
+    width: 100%;
+    display: flex;
+    justify-content: center;
+  }
+
+  body[data-align="left"] .dial-shell {
+    justify-content: flex-start;
+  }
+
+  .dial-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--gap);
+    width: min(100%, calc(var(--max-cols) * var(--tile-w) + (var(--max-cols) - 1) * var(--gap)));
+    justify-content: center;
+    align-content: flex-start;
+  }
+
+  body[data-align="left"] .dial-grid {
+    justify-content: flex-start;
+  }
+
+  /* ── Размеры и стили плиток ── */
+  body[data-style="cards"][data-size="small"]   { --tile-w: 132px; --tile-h: 112px; --icon-box: 42px; --icon-font: 18px; }
+  body[data-style="cards"][data-size="medium"]  { --tile-w: 164px; --tile-h: 134px; --icon-box: 52px; --icon-font: 22px; }
+  body[data-style="cards"][data-size="large"]   { --tile-w: 198px; --tile-h: 162px; --icon-box: 62px; --icon-font: 26px; }
+
+  body[data-style="compact"][data-size="small"]  { --tile-w: 176px; --tile-h: 54px; --icon-box: 32px; --icon-font: 15px; }
+  body[data-style="compact"][data-size="medium"] { --tile-w: 214px; --tile-h: 64px; --icon-box: 38px; --icon-font: 17px; }
+  body[data-style="compact"][data-size="large"]  { --tile-w: 256px; --tile-h: 76px; --icon-box: 46px; --icon-font: 20px; }
+
+  body[data-style="icons"][data-size="small"]   { --tile-w: 92px;  --tile-h: 108px; --icon-box: 62px; --icon-font: 24px; }
+  body[data-style="icons"][data-size="medium"]  { --tile-w: 112px; --tile-h: 126px; --icon-box: 76px; --icon-font: 28px; }
+  body[data-style="icons"][data-size="large"]   { --tile-w: 136px; --tile-h: 150px; --icon-box: 92px; --icon-font: 34px; }
+
+  body[data-style="minimal"][data-size="small"]  { --tile-w: 68px;  --tile-h: 68px;  --icon-box: 40px; --icon-font: 19px; }
+  body[data-style="minimal"][data-size="medium"] { --tile-w: 88px;  --tile-h: 88px;  --icon-box: 50px; --icon-font: 23px; }
+  body[data-style="minimal"][data-size="large"]  { --tile-w: 110px; --tile-h: 110px; --icon-box: 62px; --icon-font: 28px; }
+
+  body[data-style="cards"][data-labels="hidden"][data-size="small"]  { --tile-h: 88px; }
+  body[data-style="cards"][data-labels="hidden"][data-size="medium"] { --tile-h: 104px; }
+  body[data-style="cards"][data-labels="hidden"][data-size="large"]  { --tile-h: 124px; }
+  body[data-style="icons"][data-labels="hidden"][data-size="small"]  { --tile-h: 76px; }
+  body[data-style="icons"][data-labels="hidden"][data-size="medium"] { --tile-h: 92px; }
+  body[data-style="icons"][data-labels="hidden"][data-size="large"]  { --tile-h: 110px; }
+
+  /* ── Карточка плитки / папки ── */
+  .tile {
+    position: relative;
+    width: var(--tile-w);
+    height: var(--tile-h);
+    border-radius: var(--radius);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    overflow: hidden;
+    flex: 0 0 auto;
+    -webkit-user-drag: none;
+    touch-action: none;
+    transition:
+      transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      background 150ms ease,
+      border-color 150ms ease,
+      box-shadow 180ms ease;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.16);
+  }
+
+  .tile::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(circle at 50% 0%, var(--tile-tint, rgba(159,143,224,0.14)), transparent 70%);
+    opacity: 0.55;
+    pointer-events: none;
+    transition: opacity 160ms ease;
+  }
+
+  .tile:hover {
+    transform: translateY(-2px);
+    background: var(--surface-hover);
+    border-color: var(--border-hover);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.32);
+  }
+
+  .tile:hover::before { opacity: 0.9; }
+  .tile:active { transform: translateY(0) scale(0.985); }
+
+  body.is-dragging,
+  body.is-dragging * {
+    cursor: grabbing !important;
+  }
+
+  body.is-dragging .tile:hover {
+    transform: none;
+    background: var(--surface);
+    border-color: var(--border);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.16);
+  }
+
+  body.is-dragging .tile:hover::before { opacity: 0.55; }
+
+  body.is-dragging[data-style="icons"] .tile:hover {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+
+  body.is-dragging[data-style="icons"] .tile:hover .tile-icon,
+  body.is-dragging[data-style="icons"] .tile:hover .folder-preview {
+    border-color: var(--border);
+  }
+
+  .tile.drag-placeholder {
+    background: rgba(159, 143, 224, 0.045) !important;
+    border: 1.5px dashed rgba(159, 143, 224, 0.28) !important;
+    box-shadow: none !important;
+    transform: scale(0.96) !important;
+    pointer-events: none;
+  }
+
+  .tile.drag-placeholder::before { opacity: 0 !important; }
+  .tile.drag-placeholder > * {
+    opacity: 0.14;
+    transition: opacity 140ms ease;
+  }
+
+  .tile.is-springing {
+    transition:
+      background 150ms ease,
+      border-color 150ms ease,
+      box-shadow 180ms ease !important;
+    will-change: transform;
+  }
+
+  .tile.fly-hidden {
+    opacity: 0 !important;
+    pointer-events: none !important;
+  }
+
+  @keyframes tileLandSettle {
+    0% { transform: scale(1.03); }
+    52% { transform: scale(0.988); }
+    100% { transform: scale(1); }
+  }
+
+  .tile.tile-landed {
+    animation: tileLandSettle 230ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .tile.drop-into-folder {
+    border-color: var(--accent) !important;
+    box-shadow: 0 0 0 2px rgba(159, 143, 224, 0.56), 0 12px 30px rgba(159, 143, 224, 0.28) !important;
+    transform: scale(1.045) !important;
+  }
+
+  .tile.drop-into-folder .folder-preview {
+    border-color: rgba(159, 143, 224, 0.78) !important;
+    box-shadow: 0 0 16px rgba(159, 143, 224, 0.38);
+    transform: scale(1.07);
+  }
+
+  .tile.drop-into-folder .folder-empty-ico {
+    transform: scale(0.9);
+    opacity: 0.65;
+  }
+
+  /* Плавающая карточка при перетаскивании и перелёте */
+  .drag-ghost {
+    position: fixed;
+    left: 0;
+    top: 0;
+    margin: 0;
+    pointer-events: none;
+    z-index: 95;
+    will-change: transform, opacity;
+    transform-origin: 50% 50%;
+    transition: none !important;
+    box-shadow: 0 22px 46px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(159, 143, 224, 0.45) !important;
+  }
+
+  body[data-style="icons"] .drag-ghost {
+    box-shadow: none !important;
+  }
+
+  body[data-style="icons"] .drag-ghost .tile-icon,
+  body[data-style="icons"] .drag-ghost .folder-preview {
+    box-shadow: 0 18px 38px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(159, 143, 224, 0.55) !important;
+  }
+
+  /* Морфинг-перелёт вкладки в мини-окошко папки 2×2 */
+  .folder-dive-flyer {
+    position: fixed;
+    left: 0;
+    top: 0;
+    margin: 0;
+    pointer-events: none;
+    z-index: 98;
+    overflow: hidden;
+    transform-origin: 50% 50%;
+    will-change: transform, width, height, border-radius, opacity;
+  }
+
+  .folder-dive-tint {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .folder-dive-icon {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .folder-dive-icon .mono {
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: -0.02em;
+  }
+
+  .folder-dive-icon img {
+    position: absolute;
+    object-fit: contain;
+    opacity: 0;
+  }
+
+  .folder-dive-icon.has-img img { opacity: 1; }
+  .folder-dive-icon.has-img .mono { opacity: 0; }
+
+  .folder-dive-meta {
+    position: absolute;
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .folder-dive-lock {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  /* Яркая линия-индикатор стороны вставки (работает во всех стилях и при любых отступах) */
+  .drop-indicator {
+    position: fixed;
+    width: 3px;
+    border-radius: 99px;
+    background: var(--accent);
+    box-shadow: 0 0 12px rgba(159, 143, 224, 0.9), 0 0 4px rgba(255, 255, 255, 0.6);
+    pointer-events: none;
+    z-index: 65;
+    transition: left 75ms ease, top 75ms ease, height 75ms ease;
+  }
+
+  .tile-blur-wrap {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 12px 12px 10px;
+    gap: 8px;
+    pointer-events: none;
+    transition: filter 200ms ease, opacity 200ms ease, transform 200ms ease;
+  }
+
+  .tile.is-locked .tile-blur-wrap {
+    filter: blur(var(--lock-blur));
+    opacity: 0.72;
+    transform: scale(1.04);
+  }
+
+  body[data-style="compact"] .tile-blur-wrap {
+    flex-direction: row;
+    justify-content: flex-start;
+    padding: 8px 12px;
+    gap: 11px;
+  }
+
+  body[data-style="compact"] .tile-meta {
+    align-items: flex-start;
+    text-align: left;
+  }
+
+  body[data-style="icons"] .tile {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+
+  body[data-style="icons"] .tile::before { display: none; }
+
+  body[data-style="icons"] .tile:hover {
+    background: rgba(255, 255, 255, 0.035);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
+  }
+
+  body[data-style="icons"] .tile-blur-wrap {
+    padding: 8px 6px 6px;
+    gap: 7px;
+  }
+
+  body[data-style="icons"] .tile-icon,
+  body[data-style="icons"] .folder-preview {
+    border-radius: var(--radius);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+  }
+
+  body[data-style="icons"] .tile:hover .tile-icon,
+  body[data-style="icons"] .tile:hover .folder-preview {
+    border-color: var(--border-hover);
+  }
+
+  body[data-style="minimal"] .tile-blur-wrap {
+    padding: 8px;
+    gap: 0;
+  }
+
+  body[data-style="minimal"] .tile-meta { display: none; }
+  body[data-labels="hidden"] .tile-meta { display: none; }
+  body[data-labels="title"] .tile-sub { display: none; }
+
+  /* ── Иконка сайта ── */
+  .tile-icon {
+    width: var(--icon-box);
+    height: var(--icon-box);
+    border-radius: calc(var(--radius) * 0.72);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    flex-shrink: 0;
+    background: var(--icon-bg, rgba(159, 143, 224, 0.16));
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    overflow: hidden;
+  }
+
+  .tile-icon .mono {
+    font-size: var(--icon-font);
+    font-weight: 600;
+    color: var(--icon-fg, #E7E3F0);
+    line-height: 1;
+    letter-spacing: -0.02em;
+  }
+
+  .tile-icon img {
+    position: absolute;
+    width: 62%;
+    height: 62%;
+    object-fit: contain;
+    border-radius: 6px;
+    opacity: 0;
+  }
+
+  .tile-icon.has-img img { opacity: 1; }
+  .tile-icon.has-img .mono { opacity: 0; }
+
+  /* ── Превью папки 2×2 ── */
+  .folder-preview {
+    width: var(--icon-box);
+    height: var(--icon-box);
+    border-radius: calc(var(--radius) * 0.72);
+    padding: 5px;
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    grid-template-rows: repeat(2, 1fr);
+    gap: 3px;
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    flex-shrink: 0;
+    position: relative;
+    transition:
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 160ms ease,
+      box-shadow 180ms ease;
+  }
+
+  body[data-style="compact"] .folder-preview { padding: 4px; gap: 2px; }
+
+  .folder-mini {
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9px;
+    font-weight: 700;
+    color: #fff;
+    overflow: hidden;
+    position: relative;
+    background: rgba(255, 255, 255, 0.08);
+    transition: background 150ms ease, box-shadow 150ms ease;
+  }
+
+  .folder-mini.empty-slot { background: rgba(255, 255, 255, 0.03); }
+
+  .folder-mini.drop-target-slot {
+    background: rgba(159, 143, 224, 0.3) !important;
+    box-shadow: inset 0 0 0 1.5px rgba(215, 206, 252, 0.92), 0 0 10px rgba(159, 143, 224, 0.55);
+    animation: slotPulse 880ms ease-in-out infinite;
+  }
+
+  .folder-mini.fly-slot-hidden {
+    opacity: 0 !important;
+  }
+
+  @keyframes slotPulse {
+    0%, 100% { transform: scale(1); opacity: 0.84; }
+    50% { transform: scale(1.09); opacity: 1; }
+  }
+
+  @keyframes miniSlotPop {
+    0% { transform: scale(1.3); box-shadow: 0 0 12px rgba(207, 197, 246, 0.78); }
+    54% { transform: scale(0.9); }
+    82% { transform: scale(1.06); }
+    100% { transform: scale(1); box-shadow: none; }
+  }
+
+  .folder-mini.mini-slot-landed {
+    animation: miniSlotPop 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @keyframes miniSlotFadeIn {
+    from { opacity: 0; transform: scale(0.72); }
+    to { opacity: 1; transform: scale(1); }
+  }
+
+  .folder-mini.mini-fade-in {
+    animation: miniSlotFadeIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @keyframes folderReceivePulse {
+    0% { transform: scale(1); }
+    32% { transform: scale(1.11); box-shadow: 0 0 18px rgba(159, 143, 224, 0.58); border-color: rgba(215, 206, 252, 0.9); }
+    68% { transform: scale(0.965); }
+    100% { transform: scale(1); }
+  }
+
+  .folder-preview.receive-pulse {
+    animation: folderReceivePulse 380ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .folder-preview.folder-anim-source-hidden {
+    opacity: 0 !important;
+    transition: none !important;
+  }
+
+  @keyframes folderCollapseSettle {
+    0% { transform: scale(1.035); }
+    52% { transform: scale(0.975); }
+    100% { transform: scale(1); }
+  }
+
+  .folder-preview.folder-collapse-landed {
+    animation: folderCollapseSettle 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .folder-mini img {
+    position: absolute;
+    width: 78%;
+    height: 78%;
+    object-fit: contain;
+    opacity: 0;
+  }
+
+  .folder-mini.has-img img { opacity: 1; }
+  .folder-mini.has-img span { opacity: 0; }
+
+  .folder-empty-ico {
+    grid-column: 1 / -1;
+    grid-row: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--folder-accent, var(--accent));
+    opacity: 0.85;
+    transition: transform 160ms ease, opacity 160ms ease;
+  }
+
+  .folder-empty-ico svg { width: 58%; height: 58%; }
+
+  /* ── Подпись плитки ── */
+  .tile-meta {
+    width: 100%;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 2px;
+  }
+
+  .tile-title {
+    width: 100%;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  body[data-size="small"] .tile-title { font-size: 12px; }
+  body[data-size="large"] .tile-title { font-size: 14px; }
+
+  .tile-sub {
+    width: 100%;
+    font-size: 11px;
+    color: var(--text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ── Слой замка поверх заблюренной плитки ── */
+  .tile-lock-layer {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    pointer-events: none;
+    z-index: 3;
+  }
+
+  .lock-pill {
+    width: 38px;
+    height: 38px;
+    border-radius: 12px;
+    background: rgba(22, 20, 28, 0.78);
+    border: 1px solid rgba(159, 143, 224, 0.42);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.36);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #CFC5F6;
+    transition: transform 150ms ease, border-color 150ms ease, background 150ms ease;
+  }
+
+  body[data-style="compact"] .lock-pill,
+  body[data-style="minimal"][data-size="small"] .lock-pill {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+  }
+
+  .lock-pill svg { width: 17px; height: 17px; }
+  body[data-style="compact"] .lock-pill svg { width: 14px; height: 14px; }
+
+  .tile:hover .lock-pill {
+    transform: scale(1.06);
+    border-color: var(--accent);
+    background: rgba(34, 30, 48, 0.88);
+  }
+
+  .lock-tag {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: rgba(231, 227, 240, 0.88);
+    background: rgba(22, 20, 28, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 2px 7px;
+    border-radius: 99px;
+  }
+
+  body[data-style="compact"] .lock-tag,
+  body[data-style="minimal"] .lock-tag { display: none; }
+
+  /* ── Плитка «+ Добавить» ── */
+  .tile-add {
+    background: rgba(255, 255, 255, 0.02);
+    border: 1.5px dashed rgba(255, 255, 255, 0.13);
+    box-shadow: none;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--text-dim);
+    -webkit-user-drag: none;
+  }
+
+  .tile-add::before { display: none; }
+
+  body[data-style="compact"] .tile-add {
+    flex-direction: row;
+    padding: 0 14px;
+  }
+
+  .tile-add:hover {
+    background: rgba(159, 143, 224, 0.08);
+    border-color: rgba(159, 143, 224, 0.52);
+    color: var(--text);
+    box-shadow: none;
+  }
+
+  .tile-add-plus {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.045);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .tile-add:hover .tile-add-plus {
+    background: rgba(159, 143, 224, 0.22);
+    color: #fff;
+  }
+
+  .tile-add-plus svg { width: 18px; height: 18px; }
+
+  .tile-add-label { font-size: 12.5px; font-weight: 500; }
+
+  body[data-style="minimal"] .tile-add-label,
+  body[data-labels="hidden"] .tile-add-label { display: none; }
+
+  /* ── Пустое состояние ── */
+  .empty-card {
+    max-width: 440px;
+    width: 100%;
+    padding: 28px 26px;
+    border-radius: 18px;
+    background: rgba(34, 31, 41, 0.72);
+    border: 1px solid var(--border);
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .empty-title { font-size: 16px; font-weight: 500; color: var(--text); }
+  .empty-sub { font-size: 13px; color: var(--text-dim); max-width: 340px; }
+  .empty-actions { display: flex; gap: 10px; margin-top: 8px; flex-wrap: wrap; justify-content: center; }
+
+  /* ── Кнопки общие ── */
+  .btn {
+    height: 36px;
+    padding: 0 15px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.045);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    transition: background 130ms ease, border-color 130ms ease, transform 110ms ease;
+  }
+
+  .btn:hover { background: rgba(255, 255, 255, 0.09); border-color: rgba(255, 255, 255, 0.16); }
+  .btn:active { transform: scale(0.98); }
+
+  .btn-primary {
+    background: var(--accent);
+    border-color: rgba(255, 255, 255, 0.14);
+    color: #14111C;
+    font-weight: 600;
+  }
+
+  .btn-primary:hover { background: #AEA0E8; border-color: rgba(255, 255, 255, 0.25); }
+
+  .btn-danger {
+    background: rgba(224, 88, 110, 0.16);
+    border-color: rgba(224, 88, 110, 0.42);
+    color: #FFD1D8;
+  }
+
+  .btn-danger:hover { background: rgba(224, 88, 110, 0.28); border-color: rgba(224, 88, 110, 0.7); }
+
+  .btn svg { width: 15px; height: 15px; }
+
+  /* ── Модальные оверлеи ── */
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(11, 10, 15, 0.64);
+    backdrop-filter: blur(10px);
+    z-index: 50;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    animation: fadeIn 140ms ease;
+    transition: background 160ms ease, box-shadow 160ms ease;
+  }
+
+  .backdrop.high { z-index: 70; }
+
+  #folder-backdrop {
+    animation: none;
+    will-change: opacity;
+  }
+
+  /* Анимация развёртывания / сворачивания папки из мини-окошка */
+  .folder-morph-shell {
+    position: fixed;
+    left: 0;
+    top: 0;
+    margin: 0;
+    z-index: 55;
+    overflow: hidden;
+    border: none;
+    will-change: transform, width, height, border-radius;
+  }
+
+  .folder-morph-head {
+    position: absolute;
+    margin: 0 !important;
+    pointer-events: none;
+    transform-origin: left center;
+    will-change: transform, opacity;
+  }
+
+  .folder-morph-empty-ico {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    transform-origin: 50% 50%;
+    will-change: transform, opacity;
+  }
+
+  .folder-morph-empty-ico svg {
+    width: 100%;
+    height: 100%;
+  }
+
+  .folder-morph-empty-hint {
+    position: absolute;
+    pointer-events: none;
+    will-change: transform, opacity;
+  }
+
+  .folder-morph-item {
+    position: absolute;
+    left: 0;
+    top: 0;
+    margin: 0;
+    overflow: hidden;
+    pointer-events: none;
+    border: none;
+    will-change: transform, width, height, border-radius, opacity;
+  }
+
+  .folder-morph-item-blur {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .folder-morph-item-tint {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .folder-morph-item-icon {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .folder-morph-item-icon .mono {
+    font-weight: 600;
+    line-height: 1;
+    letter-spacing: -0.02em;
+  }
+
+  .folder-morph-item-icon img {
+    position: absolute;
+    object-fit: contain;
+    opacity: 0;
+  }
+
+  .folder-morph-item-icon.has-img img { opacity: 1; }
+  .folder-morph-item-icon.has-img .mono { opacity: 0; }
+
+  .folder-morph-item-meta {
+    position: absolute;
+    left: 0;
+    top: 0;
+    pointer-events: none;
+    overflow: hidden;
+    transform-origin: 50% 50%;
+    will-change: transform, opacity;
+  }
+
+  .folder-morph-item-lock {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    transform-origin: 50% 50%;
+    will-change: transform, opacity;
+  }
+
+  .folder-morph-icons-slot {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 0;
+    height: 0;
+    overflow: visible;
+    pointer-events: none;
+    will-change: opacity;
+  }
+
+  .folder-morph-add {
+    position: absolute;
+    left: 0;
+    top: 0;
+    margin: 0 !important;
+    pointer-events: none;
+    transition: none !important;
+    will-change: transform, width, height, border-radius, opacity;
+  }
+
+  /* Подсветка выноса плитки за край открытой папки */
+  .backdrop.drag-outside {
+    background: rgba(18, 15, 28, 0.69);
+    box-shadow: inset 0 0 0 1.5px rgba(159, 143, 224, 0.26);
+  }
+
+  .backdrop.drag-outside .folder-modal {
+    border-color: rgba(255, 255, 255, 0.08);
+    transform: scale(0.985);
+    opacity: 0.78;
+  }
+
+  .drag-out-banner {
+    position: fixed;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%) translateY(8px);
+    padding: 9px 18px;
+    border-radius: 99px;
+    background: rgba(30, 27, 40, 0.88);
+    border: 1px solid rgba(159, 143, 224, 0.3);
+    color: rgba(231, 227, 240, 0.9);
+    font-size: 13px;
+    font-weight: 500;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 150ms ease, transform 150ms ease;
+    z-index: 60;
+  }
+
+  .backdrop.drag-outside .drag-out-banner {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+
+  @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes popIn {
+    from { opacity: 0; transform: translateY(8px) scale(0.97); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes shake {
+    0%, 100% { transform: translateX(0); }
+    18% { transform: translateX(-8px); }
+    36% { transform: translateX(8px); }
+    54% { transform: translateX(-6px); }
+    72% { transform: translateX(6px); }
+    88% { transform: translateX(-3px); }
+  }
+
+  .modal {
+    width: 100%;
+    max-width: 448px;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+    border-radius: 16px;
+    background: #211E28;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.56);
+    padding: 20px 22px;
+    animation: popIn 170ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform 160ms ease, opacity 160ms ease, border-color 160ms ease;
+  }
+
+  .modal.folder-modal {
+    max-width: 780px;
+    padding: 22px 24px 26px;
+    animation: none;
+  }
+
+  .modal.no-pop {
+    animation: none;
+  }
+
+  .modal.pin-modal {
+    max-width: 380px;
     text-align: center;
   }
-  .hint { margin-top: 10px; text-align: center; color: #5C5868; }
+
+  .modal.shake { animation: shake 340ms ease; }
+
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+
+  .modal-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .modal-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .modal-badge {
+    font-size: 11.5px;
+    color: var(--text-dim);
+    background: rgba(255, 255, 255, 0.055);
+    padding: 2px 8px;
+    border-radius: 99px;
+    flex-shrink: 0;
+  }
+
+  .modal-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .icon-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-dim);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .icon-btn:hover {
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--text);
+    border-color: var(--border);
+  }
+
+  .icon-btn svg { width: 15px; height: 15px; }
+
+  /* ── Переключатель «Вкладка / Папка» ── */
+  .seg {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 11px;
+    background: var(--surface-deep);
+    border: 1px solid var(--border);
+    margin-bottom: 16px;
+  }
+
+  .seg-btn {
+    height: 32px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease;
+  }
+
+  .seg-btn.active {
+    background: rgba(159, 143, 224, 0.22);
+    color: var(--text);
+  }
+
+  /* ── Поля формы ── */
+  .field { margin-bottom: 13px; text-align: left; }
+  .field label {
+    display: block;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-dim);
+    margin-bottom: 6px;
+  }
+
+  .field-hint {
+    margin-top: 5px;
+    font-size: 11.5px;
+    color: var(--text-faint);
+  }
+
+  .input-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .input, .select {
+    width: 100%;
+    height: 38px;
+    padding: 0 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-deep);
+    color: var(--text);
+    font: inherit;
+    font-size: 13.5px;
+    outline: none;
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .input:focus, .select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(159, 143, 224, 0.16);
+  }
+
+  .input.with-eye { padding-right: 40px; }
+  .input.with-two-btns { padding-right: 72px; }
+
+  .input-actions {
+    position: absolute;
+    right: 6px;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .eye-btn {
+    width: 28px;
+    height: 28px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .eye-btn:hover { background: rgba(255,255,255,0.08); color: var(--text); }
+  .eye-btn svg { width: 15px; height: 15px; }
+
+  /* Чипы открытых вкладок */
+  .open-tabs-wrap { margin-bottom: 14px; }
+  .open-tabs-label { font-size: 11.5px; color: var(--text-dim); margin-bottom: 6px; }
+  .open-tabs-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tab-chip {
+    max-width: 190px;
+    height: 27px;
+    padding: 0 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(255,255,255,0.035);
+    color: var(--text-dim);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+  .tab-chip:hover { background: var(--accent-soft); color: var(--text); border-color: var(--border-hover); }
+
+  /* Палитра цветов */
+  .swatches {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .swatch {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    border: 2px solid transparent;
+    cursor: pointer;
+    transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+  }
+
+  .swatch:hover { transform: scale(1.1); }
+  .swatch.active {
+    border-color: #fff;
+    box-shadow: 0 0 0 2px rgba(159, 143, 224, 0.55);
+  }
+
+  .form-error {
+    color: #FF94A4;
+    font-size: 12.5px;
+    margin-bottom: 8px;
+    min-height: 18px;
+  }
+
+  .modal-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 14px;
+  }
+
+  .modal-foot.split { justify-content: space-between; }
+
+  /* ── Модалка ввода PIN (автовход + слоты-точки + посимвольное стирание) ── */
+  .pin-hero-ico {
+    width: 48px;
+    height: 48px;
+    margin: 0 auto 12px;
+    border-radius: 14px;
+    background: rgba(159, 143, 224, 0.16);
+    border: 1px solid rgba(159, 143, 224, 0.36);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 180ms ease, border-color 180ms ease, color 180ms ease;
+  }
+
+  .pin-hero-ico.is-err {
+    background: rgba(224, 88, 110, 0.18);
+    border-color: rgba(224, 88, 110, 0.55);
+    color: #FF94A4;
+  }
+
+  .pin-hero-ico.is-ok {
+    background: rgba(89, 217, 151, 0.18);
+    border-color: rgba(89, 217, 151, 0.55);
+    color: var(--ok);
+  }
+
+  .pin-hero-ico svg { width: 22px; height: 22px; }
+  .pin-modal-title { font-size: 16px; font-weight: 600; margin-bottom: 4px; }
+  .pin-modal-sub { font-size: 12.5px; color: var(--text-dim); margin-bottom: 18px; }
+
+  .pin-hidden-input {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+    width: 1px;
+    height: 1px;
+  }
+
+  .pin-dots {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    margin: 4px 0 12px;
+    min-height: 44px;
+    cursor: text;
+    flex-wrap: wrap;
+  }
+
+  .pin-dot {
+    width: 38px;
+    height: 42px;
+    border-radius: 11px;
+    background: var(--surface-deep);
+    border: 1.5px solid rgba(255, 255, 255, 0.11);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease, transform 120ms ease;
+  }
+
+  .pin-dots.compact .pin-dot {
+    width: 28px;
+    height: 34px;
+    border-radius: 8px;
+  }
+
+  .pin-dot.active {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(159, 143, 224, 0.16);
+  }
+
+  .pin-dot.filled {
+    border-color: rgba(159, 143, 224, 0.55);
+    background: rgba(159, 143, 224, 0.08);
+  }
+
+  .pin-dots.is-err .pin-dot.filled,
+  .pin-dots.is-err .pin-dot.erasing {
+    border-color: rgba(224, 88, 110, 0.72);
+    background: rgba(224, 88, 110, 0.12);
+  }
+
+  .pin-dots.is-ok .pin-dot.filled {
+    border-color: rgba(89, 217, 151, 0.72);
+    background: rgba(89, 217, 151, 0.14);
+  }
+
+  .pin-dot-fill {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: var(--accent);
+    transform: scale(0);
+    opacity: 0;
+    transition:
+      transform 140ms cubic-bezier(0.22, 1.35, 0.36, 1),
+      opacity 120ms ease,
+      background 150ms ease;
+  }
+
+  .pin-dots.compact .pin-dot-fill { width: 9px; height: 9px; }
+
+  .pin-dot.filled .pin-dot-fill {
+    transform: scale(1);
+    opacity: 1;
+  }
+
+  .pin-dot.erasing .pin-dot-fill {
+    transform: scale(0);
+    opacity: 0;
+    transition: transform 95ms cubic-bezier(0.55, 0, 1, 0.45), opacity 85ms ease-in;
+  }
+
+  .pin-dots.is-err .pin-dot-fill { background: var(--danger); }
+  .pin-dots.is-ok .pin-dot-fill { background: var(--ok); }
+
+  /* Сетка внутри открытой папки */
+  .folder-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--gap);
+    justify-content: flex-start;
+    padding: 4px 0 2px;
+  }
+
+  .folder-empty-hint {
+    width: 100%;
+    padding: 24px 12px;
+    text-align: center;
+    color: var(--text-dim);
+    font-size: 13px;
+  }
+
+  /* ── Контекстное меню ── */
+  .ctx-menu {
+    position: fixed;
+    z-index: 90;
+    min-width: 196px;
+    padding: 5px;
+    border-radius: 12px;
+    background: #24212D;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.52);
+    animation: popIn 110ms ease;
+  }
+
+  .ctx-item {
+    width: 100%;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    cursor: pointer;
+    text-align: left;
+    transition: background 100ms ease;
+  }
+
+  .ctx-item:hover { background: rgba(255, 255, 255, 0.08); }
+  .ctx-item.danger { color: #FF94A4; }
+  .ctx-item.danger:hover { background: rgba(224, 88, 110, 0.16); }
+  .ctx-item svg { width: 14px; height: 14px; flex-shrink: 0; opacity: 0.85; }
+  .ctx-sep { height: 1px; background: rgba(255, 255, 255, 0.07); margin: 4px 6px; }
 </style>
 </head>
-<body>
-  <div>
-    <div class="logo">Violet</div>
-    <div class="hint">Здесь появятся ваши сайты и папки</div>
-  </div>
+<body data-style="cards" data-size="medium" data-labels="url" data-align="center">
+  <main class="page">
+    <div class="hero">
+      <div class="logo">Violet</div>
+    </div>
+    <div id="dial-shell" class="dial-shell">
+      <div id="dial-grid" class="dial-grid"></div>
+    </div>
+    <div id="empty-state" class="empty-card hidden"></div>
+  </main>
+
+  <div id="folder-backdrop" class="backdrop hidden"></div>
+  <div id="drop-indicator" class="drop-indicator hidden"></div>
+  <div id="modal-backdrop" class="backdrop high hidden"></div>
+  <div id="ctx-menu" class="ctx-menu hidden"></div>
+
+<script>
+(function() {
+  "use strict";
+
+  const IPC_TOKEN = {{IPC_TOKEN}};
+  let state = {{INITIAL_STATE}};
+
+  const I18N = {
+    ru: {
+      pageTitle: "Главная",
+      add: "Добавить",
+      addTile: "Закрепить вкладку",
+      addFolder: "Создать папку",
+      emptyTitle: "Закреплённые вкладки и папки",
+      emptySub: "Добавляйте любимые сайты, объединяйте их в папки и при желании защищайте PIN-кодом.",
+      tabTypeTile: "Вкладка",
+      tabTypeFolder: "Папка",
+      createTitle: "Добавить на главную",
+      editTileTitle: "Редактировать вкладку",
+      editFolderTitle: "Редактировать папку",
+      urlLabel: "Адрес сайта (URL)",
+      urlPlaceholder: "youtube.com или https://...",
+      titleLabel: "Название",
+      titleTilePlaceholder: "Необязательно — подставится домен",
+      titleFolderPlaceholder: "Например: Работа, Учёба, Музыка",
+      folderLabel: "Папка",
+      rootFolder: "На главную (без папки)",
+      colorLabel: "Цвет акцента",
+      openTabsLabel: "Быстро из открытых вкладок:",
+      pinLabel: "PIN-код",
+      pinPlaceholder: "Оставьте пустым — без PIN-кода",
+      pinHint: "Если указать PIN — элемент будет заблюрен и запросит код; пустая строка отключает PIN",
+      pinProtectedTag: "PIN",
+      save: "Сохранить",
+      create: "Создать",
+      cancel: "Отмена",
+      del: "Удалить",
+      openFolder: "Открыть папку",
+      openAll: "Открыть все вкладки",
+      edit: "Редактировать / PIN",
+      moveToRoot: "Вынести на главную",
+      dropOutsideHint: "Отпустите, чтобы вынести на главную",
+      deleteFolderTitle: "Удалить папку?",
+      deleteFolderSub: "В этой папке есть закреплённые вкладки. Что с ними сделать?",
+      deleteKeepChildren: "Вынести на главную",
+      deleteWithChildren: "Удалить вместе с вкладками",
+      folderEmpty: "В папке пока нет закреплённых вкладок",
+      pinPromptOpenTile: "Введите PIN для открытия вкладки",
+      pinPromptOpenFolder: "Введите PIN для открытия папки",
+      pinPromptEdit: "Введите PIN для редактирования",
+      pinPromptDelete: "Введите PIN для удаления",
+      pinPromptOpenAll: "Введите PIN для открытия всех вкладок",
+      pinPromptDrop: "Введите PIN папки для добавления вкладки",
+      pinInputPlaceholder: "PIN-код",
+      wrongPin: "Неверный PIN-код",
+      itemsCount: (n) => {
+        const m10 = n % 10, m100 = n % 100;
+        if (m10 === 1 && m100 !== 11) return n + " вкладка";
+        if (m10 >= 2 && m10 <= 4 && !(m100 >= 12 && m100 <= 14)) return n + " вкладки";
+        return n + " вкладок";
+      }
+    },
+    en: {
+      pageTitle: "Home",
+      add: "Add",
+      addTile: "Pin tab",
+      addFolder: "New folder",
+      emptyTitle: "Pinned tabs & folders",
+      emptySub: "Pin your favorite sites, group them into folders, and optionally protect any item with a PIN.",
+      tabTypeTile: "Tab",
+      tabTypeFolder: "Folder",
+      createTitle: "Add to Home",
+      editTileTitle: "Edit pinned tab",
+      editFolderTitle: "Edit folder",
+      urlLabel: "Website URL",
+      urlPlaceholder: "youtube.com or https://...",
+      titleLabel: "Title",
+      titleTilePlaceholder: "Optional — defaults to domain",
+      titleFolderPlaceholder: "e.g. Work, Study, Media",
+      folderLabel: "Folder",
+      rootFolder: "Home (top level)",
+      colorLabel: "Accent color",
+      openTabsLabel: "Quick pick from open tabs:",
+      pinLabel: "PIN code",
+      pinPlaceholder: "Leave empty for no PIN",
+      pinHint: "Enter a PIN to blur and lock this item; clear the field to disable PIN",
+      pinProtectedTag: "PIN",
+      save: "Save",
+      create: "Create",
+      cancel: "Cancel",
+      del: "Delete",
+      openFolder: "Open folder",
+      openAll: "Open all tabs",
+      edit: "Edit / PIN",
+      moveToRoot: "Move to Home",
+      dropOutsideHint: "Drop here to move to Home",
+      deleteFolderTitle: "Delete folder?",
+      deleteFolderSub: "This folder contains pinned tabs. What would you like to do with them?",
+      deleteKeepChildren: "Move tabs to Home",
+      deleteWithChildren: "Delete with all tabs",
+      folderEmpty: "No pinned tabs in this folder yet",
+      pinPromptOpenTile: "Enter PIN to open tab",
+      pinPromptOpenFolder: "Enter PIN to open folder",
+      pinPromptEdit: "Enter PIN to edit",
+      pinPromptDelete: "Enter PIN to delete",
+      pinPromptOpenAll: "Enter PIN to open all tabs",
+      pinPromptDrop: "Enter folder PIN to drop tab inside",
+      pinInputPlaceholder: "PIN code",
+      wrongPin: "Incorrect PIN",
+      itemsCount: (n) => n === 1 ? "1 tab" : n + " tabs"
+    }
+  };
+
+  function tr() { return I18N[state.lang === "en" ? "en" : "ru"]; }
+
+  // ── SVG иконки ──
+  const SVG = {
+    plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+    lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>',
+    folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4.6a2 2 0 0 1 1.4.58L12.6 7H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>',
+    close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+    edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
+    ext: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6M10 14L21 3"/></svg>',
+    out: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14l-4-4 4-4"/><path d="M5 10h11a4 4 0 0 1 0 8h-1"/></svg>',
+    eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>'
+  };
+
+  function svgEl(markup) {
+    const span = document.createElement("span");
+    span.style.display = "inline-flex";
+    span.style.alignItems = "center";
+    span.style.justifyContent = "center";
+    span.innerHTML = markup;
+    return span.firstElementChild;
+  }
+
+  // ── IPC связь с Rust ──
+  let nextReqId = 1;
+  const pendingReplies = new Map();
+
+  function sendIpc(cmd, payload) {
+    const req_id = nextReqId++;
+    const msg = Object.assign({ violet_home: true, token: IPC_TOKEN, cmd, req_id }, payload || {});
+    if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+      window.chrome.webview.postMessage(JSON.stringify(msg));
+    }
+    return new Promise((resolve) => {
+      pendingReplies.set(req_id, resolve);
+      setTimeout(() => {
+        if (pendingReplies.has(req_id)) {
+          pendingReplies.delete(req_id);
+          resolve({ ok: false, error: "timeout" });
+        }
+      }, 15000);
+    });
+  }
+
+  window.__violetHomeReply = function(resp) {
+    if (!resp || typeof resp.req_id !== "number") return;
+    const fn = pendingReplies.get(resp.req_id);
+    if (fn) {
+      pendingReplies.delete(resp.req_id);
+      fn(resp);
+    }
+  };
+
+  window.__violetHomeApplyState = function(next) {
+    if (!next) return;
+    state = next;
+    applyThemeSettings();
+    renderAll();
+  };
+
+  // ── UI состояние и движок анимаций перелёта / упругого сдвига ──
+  let openFolderId = null;
+  let renderedOpenFolderId = null;
+  let openFolderVerifiedPin = null;
+  let activeModalCancel = null;
+  let pendingPtr = null;
+  let dragState = null;
+  let activeDrop = null;
+  let suppressClickUntil = 0;
+  let pendingAnim = null;
+
+  const DRAG_THRESHOLD_PX = 6;
+  const FOLDER_OPEN_OMEGA = 19.5;
+  const FOLDER_OPEN_ZETA = 0.88;
+  const FOLDER_CLOSE_OMEGA = 22.0;
+  const FOLDER_CLOSE_ZETA = 1.0;
+  const gridSprings = new Map();
+  const activeFlights = [];
+  let folderAnim = null;
+  let animRafId = 0;
+  let animLastTime = 0;
+
+  const elPage = document.querySelector(".page");
+  const elGrid = document.getElementById("dial-grid");
+  const elEmpty = document.getElementById("empty-state");
+  const elFolderBackdrop = document.getElementById("folder-backdrop");
+  const elDropIndicator = document.getElementById("drop-indicator");
+  const elModalBackdrop = document.getElementById("modal-backdrop");
+  const elCtx = document.getElementById("ctx-menu");
+
+  function parseHexRgb(hex) {
+    if (!hex || hex.length < 7) return [159, 143, 224];
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
+    return [
+      Number.isFinite(r) ? r : 159,
+      Number.isFinite(g) ? g : 143,
+      Number.isFinite(b) ? b : 224
+    ];
+  }
+
+  function hexToRgba(hex, alpha) {
+    const [r, g, b] = parseHexRgb(hex);
+    return "rgba(" + r + "," + g + "," + b + "," + alpha + ")";
+  }
+
+  function animSpeed() {
+    const v = state && state.settings && Number(state.settings.anim_speed);
+    return (v > 0.2 && v < 4) ? v : 1.0;
+  }
+
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function easeOutCubic(t) { const k = 1 - t; return 1 - k * k * k; }
+  function easeInOutCubic(t) { return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; }
+
+  function scopeKeyFor(folderId) {
+    return folderId == null ? "main" : ("f" + folderId);
+  }
+
+  function gridElForScope(scope) {
+    if (scope === "main") return elGrid;
+    if (openFolderId != null && scope === ("f" + openFolderId)) {
+      return elFolderBackdrop.querySelector(".folder-grid");
+    }
+    return null;
+  }
+
+  function findCardInGrid(gridEl, itemKey) {
+    if (!gridEl || !itemKey) return null;
+    const cards = gridEl.querySelectorAll(".tile");
+    for (let i = 0; i < cards.length; i++) {
+      if (cards[i].dataset.key === itemKey) return cards[i];
+    }
+    return null;
+  }
+
+  function captureGridRects(gridEl) {
+    const map = new Map();
+    if (!gridEl) return map;
+    const cards = gridEl.querySelectorAll(".tile");
+    for (let i = 0; i < cards.length; i++) {
+      const el = cards[i];
+      const key = el.dataset.key;
+      if (!key) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) continue;
+      map.set(key, {
+        left: r.left,
+        top: r.top,
+        width: r.width,
+        height: r.height,
+        cx: r.left + r.width * 0.5,
+        cy: r.top + r.height * 0.5
+      });
+    }
+    return map;
+  }
+
+  // Точное аналитическое решение затухающего пружинного осциллятора (с отскоком при zeta < 1)
+  function stepSpring1D(pos, vel, omega, zeta, dt) {
+    if (zeta >= 0.999) {
+      const c = vel + omega * pos;
+      const e = Math.exp(-omega * dt);
+      return [
+        (pos + c * dt) * e,
+        (vel - omega * c * dt) * e
+      ];
+    }
+    const alpha = zeta * omega;
+    const wd = omega * Math.sqrt(1 - zeta * zeta);
+    const A = pos;
+    const B = (vel + alpha * pos) / wd;
+    const e = Math.exp(-alpha * dt);
+    const cos = Math.cos(wd * dt);
+    const sin = Math.sin(wd * dt);
+    return [
+      e * (A * cos + B * sin),
+      e * ((B * wd - A * alpha) * cos - (A * wd + B * alpha) * sin)
+    ];
+  }
+
+  // Подбирает коэффициент затухания так, чтобы сдвиг давал чёткий упругий отскок
+  // без чрезмерного вылета на длинных переносах между строками
+  function bounceZetaForDistance(dist, gapPx) {
+    const minOv = Math.max(9.5, Math.min(13.5, gapPx * 0.8));
+    const maxOv = Math.max(13.5, Math.min(18.5, gapPx * 0.92 + 3));
+    const desired = clamp(dist * 0.095, minOv, maxOv);
+    const mp = clamp(desired / Math.max(dist, 1), 0.025, 0.14);
+    const L = -Math.log(mp);
+    return L / Math.sqrt(Math.PI * Math.PI + L * L);
+  }
+
+  function scheduleGridBounceSprings(scope, gridEl, oldRects, excludeKey, vacatedCenter) {
+    if (!gridEl || !oldRects || oldRects.size === 0) return;
+    const speed = animSpeed();
+    const gapPx = (state.settings && state.settings.gap != null) ? state.settings.gap : 16;
+    const sampleTile = gridEl.querySelector(".tile");
+    const pitch = sampleTile ? (sampleTile.getBoundingClientRect().width + gapPx) : (164 + gapPx);
+    const cards = gridEl.querySelectorAll(".tile");
+
+    for (let i = 0; i < cards.length; i++) {
+      const el = cards[i];
+      const key = el.dataset.key;
+      if (!key || key === excludeKey) continue;
+      const fullKey = scope + "|" + key;
+      const old = oldRects.get(key);
+      if (!old) {
+        gridSprings.delete(fullKey);
+        continue;
+      }
+      const cur = el.getBoundingClientRect();
+      if (cur.width === 0 && cur.height === 0) continue;
+      const dx = old.cx - (cur.left + cur.width * 0.5);
+      const dy = old.cy - (cur.top + cur.height * 0.5);
+      const dist = Math.hypot(dx, dy);
+      if (dist < 0.6) {
+        gridSprings.delete(fullKey);
+        el.classList.remove("is-springing");
+        el.style.transform = "";
+        continue;
+      }
+
+      const prev = gridSprings.get(fullKey);
+      const vx = prev ? prev.vx : 0;
+      const vy = prev ? prev.vy : 0;
+
+      let delayMs = 0;
+      if (vacatedCenter && !prev) {
+        const stepDist = Math.hypot(old.cx - vacatedCenter.cx, old.cy - vacatedCenter.cy) / Math.max(pitch, 60);
+        delayMs = clamp((stepDist - 0.75) * 24, 0, 110) / speed;
+      }
+
+      const zeta = bounceZetaForDistance(dist, gapPx);
+      const baseOmega = dist > pitch * 1.65 ? 16.0 : 17.8;
+      gridSprings.set(fullKey, {
+        scope,
+        itemKey: key,
+        el,
+        x: dx,
+        y: dy,
+        vx,
+        vy,
+        omega: baseOmega * speed,
+        zeta,
+        delay: delayMs / 1000
+      });
+      el.classList.add("is-springing");
+      el.style.transform = "translate3d(" + dx.toFixed(2) + "px," + dy.toFixed(2) + "px,0)";
+    }
+
+    if (gridSprings.size > 0) ensureAnimLoop();
+  }
+
+  function finishFlightsForKey(scope, itemKey) {
+    for (let i = activeFlights.length - 1; i >= 0; i--) {
+      const f = activeFlights[i];
+      if (f.type === "card-fly" && f.scope === scope && f.targetKey === itemKey) {
+        if (f.el && f.el.parentNode) f.el.remove();
+        const targetEl = findCardInGrid(gridElForScope(f.scope), f.targetKey);
+        if (targetEl) {
+          targetEl.classList.remove("fly-hidden", "drag-placeholder");
+        }
+        activeFlights.splice(i, 1);
+      }
+    }
+  }
+
+  function clearScopeAnimations(scope) {
+    for (const [fullKey, sp] of gridSprings.entries()) {
+      if (sp.scope === scope) {
+        if (sp.el) {
+          sp.el.classList.remove("is-springing");
+          sp.el.style.transform = "";
+        }
+        gridSprings.delete(fullKey);
+      }
+    }
+    for (let i = activeFlights.length - 1; i >= 0; i--) {
+      const f = activeFlights[i];
+      if (f.type === "card-fly" && f.scope === scope) {
+        if (f.el && f.el.parentNode) f.el.remove();
+        const t = findCardInGrid(gridElForScope(f.scope), f.targetKey);
+        if (t) t.classList.remove("fly-hidden", "drag-placeholder");
+        activeFlights.splice(i, 1);
+      }
+    }
+  }
+
+  function finishFolderDiveFor(folderId) {
+    for (let i = activeFlights.length - 1; i >= 0; i--) {
+      const f = activeFlights[i];
+      if (f.type === "folder-dive" && f.folderId === folderId) {
+        if (f.el && f.el.parentNode) f.el.remove();
+        const fc = findCardInGrid(elGrid, "folder:" + f.folderId);
+        if (fc) {
+          fc.querySelectorAll(".fly-slot-hidden").forEach((s) => s.classList.remove("fly-slot-hidden"));
+        }
+        activeFlights.splice(i, 1);
+      }
+    }
+  }
+
+  function syncSourceFolderPreviewHidden() {
+    const hiddenId = openFolderId != null ? openFolderId : (folderAnim ? folderAnim.folderId : null);
+    elGrid.querySelectorAll(".folder-preview.folder-anim-source-hidden").forEach((el) => {
+      el.classList.remove("folder-anim-source-hidden");
+    });
+    if (hiddenId != null) {
+      const fc = findCardInGrid(elGrid, "folder:" + hiddenId);
+      const pr = fc ? fc.querySelector(".folder-preview") : null;
+      if (pr) pr.classList.add("folder-anim-source-hidden");
+    }
+  }
+
+  function triggerFolderCollapseSettle(folderId) {
+    const fc = findCardInGrid(elGrid, "folder:" + folderId);
+    const pr = fc ? fc.querySelector(".folder-preview") : null;
+    if (!pr) return;
+    pr.classList.remove("folder-collapse-landed");
+    void pr.offsetWidth;
+    pr.classList.add("folder-collapse-landed");
+    setTimeout(() => pr.classList.remove("folder-collapse-landed"), 220);
+  }
+
+  function folderItemProgress(p, delay) {
+    if (p <= 0) return 0;
+    if (p >= 1) return 1 + (p - 1) * 0.85;
+    if (delay <= 0) return p;
+    return clamp((p - delay) / (1 - delay), 0, 1);
+  }
+
+  function completeFolderAnim(anim, skipSettle) {
+    if (!anim) return;
+    if (folderAnim === anim) folderAnim = null;
+    if (anim.shellEl && anim.shellEl.parentNode) anim.shellEl.remove();
+
+    if (anim.dir === "open") {
+      if (openFolderId === anim.folderId) {
+        const modal = elFolderBackdrop.querySelector(".folder-modal");
+        if (modal) modal.style.visibility = "";
+        elFolderBackdrop.style.opacity = "";
+        elFolderBackdrop.style.pointerEvents = "";
+      }
+      syncSourceFolderPreviewHidden();
+    } else {
+      elFolderBackdrop.classList.add("hidden");
+      elFolderBackdrop.classList.remove("drag-outside");
+      elFolderBackdrop.style.opacity = "";
+      elFolderBackdrop.style.pointerEvents = "";
+      elFolderBackdrop.innerHTML = "";
+      syncSourceFolderPreviewHidden();
+      if (!skipSettle && !anim.lockOnClose) {
+        triggerFolderCollapseSettle(anim.folderId);
+      }
+      if (anim.lockOnClose) {
+        sendIpc("lock_item", { target_kind: "folder", id: anim.folderId });
+      }
+    }
+  }
+
+  function buildFolderMorphAnim(opts) {
+    const { folderId, folder, dir, modal, previewEl, verifiedPin, lockOnClose } = opts;
+    const pr = previewEl.getBoundingClientRect();
+    const mr = modal.getBoundingClientRect();
+    if (pr.width < 4 || pr.height < 4 || mr.width < 16 || mr.height < 16) return null;
+
+    const P = {
+      left: pr.left,
+      top: pr.top,
+      width: pr.width,
+      height: pr.height,
+      cx: pr.left + pr.width * 0.5,
+      cy: pr.top + pr.height * 0.5
+    };
+    const M = {
+      left: mr.left,
+      top: mr.top,
+      width: mr.width,
+      height: mr.height,
+      cx: mr.left + mr.width * 0.5,
+      cy: mr.top + mr.height * 0.5
+    };
+
+    const isIconsStyle = document.body.dataset.style === "icons";
+    const previewRadius = parseFloat(getComputedStyle(previewEl).borderRadius) || 10;
+    const modalRadius = parseFloat(getComputedStyle(modal).borderRadius) || 16;
+    const tileRadius = (state.settings && state.settings.radius != null) ? Number(state.settings.radius) : 14;
+    const folderRgb = parseHexRgb(folder.color);
+    const baseRgb = isIconsStyle ? [26, 24, 31] : [34, 31, 41];
+    const startBg = [
+      Math.round(baseRgb[0] * 0.86 + folderRgb[0] * 0.14),
+      Math.round(baseRgb[1] * 0.86 + folderRgb[1] * 0.14),
+      Math.round(baseRgb[2] * 0.86 + folderRgb[2] * 0.14)
+    ];
+
+    const miniSlotRects = Array.from(previewEl.querySelectorAll(".folder-mini")).map((el) => el.getBoundingClientRect());
+    const fallbackMiniW = miniSlotRects[0] ? miniSlotRects[0].width : Math.max(10, (P.width - 13) * 0.5);
+    const fallbackMiniH = miniSlotRects[0] ? miniSlotRects[0].height : Math.max(10, (P.height - 13) * 0.5);
+
+    const shellEl = document.createElement("div");
+    shellEl.className = "folder-morph-shell";
+    shellEl.style.pointerEvents = dir === "open" ? "auto" : "none";
+    shellEl.addEventListener("click", (ev) => ev.stopPropagation());
+
+    // Заголовок окна папки
+    let headObj = null;
+    const headSrc = modal.querySelector(".modal-head");
+    if (headSrc) {
+      const hr = headSrc.getBoundingClientRect();
+      if (hr.bottom > M.top - 12 && hr.top < M.bottom + 12) {
+        const headClone = headSrc.cloneNode(true);
+        headClone.classList.add("folder-morph-head");
+        headClone.style.left = (hr.left - M.left).toFixed(2) + "px";
+        headClone.style.top = (hr.top - M.top).toFixed(2) + "px";
+        headClone.style.width = hr.width.toFixed(2) + "px";
+        headClone.style.height = hr.height.toFixed(2) + "px";
+        headClone.style.zIndex = "16";
+        shellEl.appendChild(headClone);
+        headObj = { el: headClone };
+      }
+    }
+
+    // Иконка и подсказка пустой папки
+    const children = folder.children || [];
+    let emptyIcoObj = null;
+    let emptyHintObj = null;
+    if (children.length === 0) {
+      const emptyIcoSrc = previewEl.querySelector(".folder-empty-ico svg");
+      const esr = emptyIcoSrc ? emptyIcoSrc.getBoundingClientRect() : null;
+      const ew = esr && esr.width > 2 ? esr.width : P.width * 0.48;
+      const eh = esr && esr.height > 2 ? esr.height : P.height * 0.48;
+      const ecx0 = esr && esr.width > 2 ? (esr.left + esr.width * 0.5 - P.left) : P.width * 0.5;
+      const ecy0 = esr && esr.height > 2 ? (esr.top + esr.height * 0.5 - P.top) : P.height * 0.5;
+      const emptyIcoEl = document.createElement("div");
+      emptyIcoEl.className = "folder-morph-empty-ico";
+      emptyIcoEl.style.width = ew.toFixed(2) + "px";
+      emptyIcoEl.style.height = eh.toFixed(2) + "px";
+      emptyIcoEl.style.color = folder.color || "#9F8FE0";
+      emptyIcoEl.style.zIndex = "12";
+      emptyIcoEl.appendChild(svgEl(SVG.folder));
+      shellEl.appendChild(emptyIcoEl);
+      emptyIcoObj = { el: emptyIcoEl, w: ew, h: eh, cx0: ecx0, cy0: ecy0 };
+
+      const hintSrc = modal.querySelector(".folder-empty-hint");
+      if (hintSrc) {
+        const ehRect = hintSrc.getBoundingClientRect();
+        const hintClone = hintSrc.cloneNode(true);
+        hintClone.classList.add("folder-morph-empty-hint");
+        hintClone.style.left = (ehRect.left - M.left).toFixed(2) + "px";
+        hintClone.style.top = (ehRect.top - M.top).toFixed(2) + "px";
+        hintClone.style.width = ehRect.width.toFixed(2) + "px";
+        hintClone.style.height = ehRect.height.toFixed(2) + "px";
+        hintClone.style.zIndex = "3";
+        shellEl.appendChild(hintClone);
+        emptyHintObj = { el: hintClone };
+      }
+    }
+
+    // Морфинг каждой вкладки папки из мини-окошка 2×2 в полноценную карточку и обратно
+    const items = [];
+    const modalTiles = Array.from(modal.querySelectorAll(".folder-grid .tile.is-site"));
+    for (let idx = 0; idx < modalTiles.length; idx++) {
+      const tileEl = modalTiles[idx];
+      const tileData = children[idx];
+      if (!tileData) continue;
+      const trRect = tileEl.getBoundingClientRect();
+      if (trRect.width < 2 || trRect.height < 2) continue;
+      if (trRect.bottom < M.top - 24 || trRect.top > M.bottom + 24) continue;
+
+      const iconElSrc = tileEl.querySelector(".tile-icon");
+      const irRect = iconElSrc ? iconElSrc.getBoundingClientRect() : trRect;
+      const metaElSrc = tileEl.querySelector(".tile-meta");
+      const metaRect = (metaElSrc && getComputedStyle(metaElSrc).display !== "none")
+        ? metaElSrc.getBoundingClientRect()
+        : null;
+      const lockElSrc = tileEl.querySelector(".tile-lock-layer");
+      const monoSrc = iconElSrc ? iconElSrc.querySelector(".mono") : null;
+      const endFontPx = monoSrc ? (parseFloat(getComputedStyle(monoSrc).fontSize) || 22) : 22;
+      const hasImg = !!(iconElSrc && iconElSrc.classList.contains("has-img"));
+      const iconR1 = iconElSrc ? (parseFloat(getComputedStyle(iconElSrc).borderRadius) || 10) : tileRadius;
+      const tileRgb = parseHexRgb(tileData.color);
+      const ch = ((tileData.title || tileData.host || "?").trim().charAt(0) || "?").toUpperCase();
+
+      let sL0, sT0, sW0, sH0, isPreviewSlot;
+      if (idx < 4 && miniSlotRects[idx] && miniSlotRects[idx].width > 1) {
+        const sr = miniSlotRects[idx];
+        sL0 = sr.left - P.left;
+        sT0 = sr.top - P.top;
+        sW0 = sr.width;
+        sH0 = sr.height;
+        isPreviewSlot = true;
+      } else {
+        const rx = clamp(((trRect.left + trRect.width * 0.5) - M.left) / Math.max(M.width, 1), 0.15, 0.85);
+        const ry = clamp(((trRect.top + trRect.height * 0.5) - M.top) / Math.max(M.height, 1), 0.22, 0.85);
+        const pad = Math.min(5, P.width * 0.12);
+        const innerW = Math.max(1, P.width - pad * 2 - fallbackMiniW);
+        const innerH = Math.max(1, P.height - pad * 2 - fallbackMiniH);
+        sL0 = pad + rx * innerW;
+        sT0 = pad + ry * innerH;
+        sW0 = fallbackMiniW;
+        sH0 = fallbackMiniH;
+        isPreviewSlot = false;
+      }
+
+      const delay = isPreviewSlot ? (idx * 0.012) : Math.min(0.11, 0.045 + (idx - 4) * 0.011);
+      const zIdx = isPreviewSlot ? (10 + (4 - idx)) : (2 + Math.min(6, Math.max(0, 7 - idx)));
+
+      const iconEl = document.createElement("div");
+      iconEl.className = "folder-morph-item-icon" + (hasImg ? " has-img" : "");
+      const monoEl = document.createElement("span");
+      monoEl.className = "mono";
+      monoEl.textContent = ch;
+      iconEl.appendChild(monoEl);
+
+      let imgEl = null;
+      if (tileData.icon) {
+        imgEl = document.createElement("img");
+        imgEl.alt = "";
+        imgEl.draggable = false;
+        imgEl.decoding = "sync";
+        imgEl.onload = () => {
+          if (imgEl.naturalWidth >= 8 && imgEl.naturalHeight >= 8) {
+            iconEl.classList.add("has-img");
+          }
+        };
+        imgEl.src = tileData.icon;
+        if (hasImg || (imgEl.complete && imgEl.naturalWidth >= 8)) {
+          iconEl.classList.add("has-img");
+        }
+        iconEl.appendChild(imgEl);
+      }
+
+      let metaEl = null;
+      if (metaRect && metaRect.width > 2 && metaRect.height > 2) {
+        metaEl = metaElSrc.cloneNode(true);
+        metaEl.classList.add("folder-morph-item-meta");
+        metaEl.style.width = metaRect.width.toFixed(2) + "px";
+        metaEl.style.height = metaRect.height.toFixed(2) + "px";
+      }
+
+      let lockEl = null;
+      if (lockElSrc) {
+        lockEl = lockElSrc.cloneNode(true);
+        lockEl.classList.add("folder-morph-item-lock");
+      }
+
+      if (isIconsStyle) {
+        const slotEl = document.createElement("div");
+        slotEl.className = "folder-morph-icons-slot";
+        slotEl.style.zIndex = String(zIdx);
+        iconEl.style.left = "0px";
+        iconEl.style.top = "0px";
+        slotEl.appendChild(iconEl);
+        if (metaEl) slotEl.appendChild(metaEl);
+        if (lockEl) {
+          lockEl.style.inset = "auto";
+          lockEl.style.left = "0px";
+          lockEl.style.top = "0px";
+          lockEl.style.width = trRect.width.toFixed(2) + "px";
+          lockEl.style.height = trRect.height.toFixed(2) + "px";
+          slotEl.appendChild(lockEl);
+        }
+        shellEl.appendChild(slotEl);
+        items.push({
+          isIconsStyle: true,
+          isPreviewSlot,
+          delay,
+          locked: !!tileData.locked,
+          tileRgb,
+          endFontPx,
+          iconR1,
+          slotEl,
+          iconEl,
+          imgEl,
+          monoEl,
+          metaEl,
+          lockEl,
+          sL0, sT0, sW0, sH0,
+          iconL1: irRect.left - M.left,
+          iconT1: irRect.top - M.top,
+          iconW1: irRect.width,
+          iconH1: irRect.height,
+          metaCx1: metaRect ? (metaRect.left + metaRect.width * 0.5 - M.left) : 0,
+          metaCy1: metaRect ? (metaRect.top + metaRect.height * 0.5 - M.top) : 0,
+          metaW1: metaRect ? metaRect.width : 0,
+          metaH1: metaRect ? metaRect.height : 0,
+          tileCx1: trRect.left + trRect.width * 0.5 - M.left,
+          tileCy1: trRect.top + trRect.height * 0.5 - M.top,
+          tileW1: trRect.width,
+          tileH1: trRect.height
+        });
+      } else {
+        const itemEl = document.createElement("div");
+        itemEl.className = "folder-morph-item";
+        itemEl.style.zIndex = String(zIdx);
+
+        const tintEl = document.createElement("div");
+        tintEl.className = "folder-morph-item-tint";
+        tintEl.style.background =
+          "radial-gradient(circle at 50% 0%, " + hexToRgba(tileData.color, 0.2) + ", transparent 70%)";
+        itemEl.appendChild(tintEl);
+
+        const blurWrapEl = document.createElement("div");
+        blurWrapEl.className = "folder-morph-item-blur";
+        blurWrapEl.appendChild(iconEl);
+        if (metaEl) blurWrapEl.appendChild(metaEl);
+        itemEl.appendChild(blurWrapEl);
+        if (lockEl) itemEl.appendChild(lockEl);
+
+        shellEl.appendChild(itemEl);
+        items.push({
+          isIconsStyle: false,
+          isPreviewSlot,
+          delay,
+          locked: !!tileData.locked,
+          tileRgb,
+          endFontPx,
+          iconR1,
+          el: itemEl,
+          tintEl,
+          blurWrapEl,
+          iconEl,
+          imgEl,
+          monoEl,
+          metaEl,
+          lockEl,
+          sL0, sT0, sW0, sH0,
+          sL1: trRect.left - M.left,
+          sT1: trRect.top - M.top,
+          sW1: trRect.width,
+          sH1: trRect.height,
+          iconCx1: irRect.left + irRect.width * 0.5 - trRect.left,
+          iconCy1: irRect.top + irRect.height * 0.5 - trRect.top,
+          iconW1: irRect.width,
+          iconH1: irRect.height,
+          metaCx1: metaRect ? (metaRect.left + metaRect.width * 0.5 - trRect.left) : 0,
+          metaCy1: metaRect ? (metaRect.top + metaRect.height * 0.5 - trRect.top) : 0,
+          metaW1: metaRect ? metaRect.width : 0,
+          metaH1: metaRect ? metaRect.height : 0
+        });
+      }
+    }
+
+    // Плитка «+ Добавить» внутри папки
+    let addObj = null;
+    const addSrc = modal.querySelector(".folder-grid .tile-add");
+    if (addSrc) {
+      const ar = addSrc.getBoundingClientRect();
+      if (ar.width > 2 && ar.height > 2 && ar.bottom >= M.top - 24 && ar.top <= M.bottom + 24) {
+        let aL0, aT0, aW0, aH0;
+        if (children.length > 0 && children.length < 4 && miniSlotRects[children.length] && miniSlotRects[children.length].width > 1) {
+          const sr = miniSlotRects[children.length];
+          aL0 = sr.left - P.left;
+          aT0 = sr.top - P.top;
+          aW0 = sr.width;
+          aH0 = sr.height;
+        } else {
+          aW0 = fallbackMiniW;
+          aH0 = fallbackMiniH;
+          aL0 = (P.width - aW0) * 0.5;
+          aT0 = (P.height - aH0) * 0.5;
+        }
+        const addClone = addSrc.cloneNode(true);
+        addClone.classList.add("folder-morph-add");
+        addClone.style.zIndex = "1";
+        shellEl.appendChild(addClone);
+        addObj = {
+          el: addClone,
+          plusEl: addClone.querySelector(".tile-add-plus"),
+          labelEl: addClone.querySelector(".tile-add-label"),
+          delay: Math.min(0.12, 0.04 + items.length * 0.01),
+          sL0: aL0, sT0: aT0, sW0: aW0, sH0: aH0,
+          sL1: ar.left - M.left,
+          sT1: ar.top - M.top,
+          sW1: ar.width,
+          sH1: ar.height
+        };
+      }
+    }
+
+    // Пустые мини-слоты 2×2 (если в папке 1–3 вкладки) — мягко исчезают при раскрытии и возвращаются при сворачивании
+    const emptySlots = [];
+    if (children.length > 0 && children.length < 4) {
+      for (let si = children.length; si < 4; si++) {
+        const sr = miniSlotRects[si];
+        if (!sr || sr.width < 1) continue;
+        const esEl = document.createElement("div");
+        esEl.style.position = "absolute";
+        esEl.style.left = (sr.left - P.left).toFixed(2) + "px";
+        esEl.style.top = (sr.top - P.top).toFixed(2) + "px";
+        esEl.style.width = sr.width.toFixed(2) + "px";
+        esEl.style.height = sr.height.toFixed(2) + "px";
+        esEl.style.borderRadius = "4px";
+        esEl.style.background = "rgba(255, 255, 255, 0.03)";
+        esEl.style.pointerEvents = "none";
+        esEl.style.zIndex = "0";
+        shellEl.appendChild(esEl);
+        emptySlots.push(esEl);
+      }
+    }
+
+    document.body.appendChild(shellEl);
+    const speed = animSpeed();
+    return {
+      folderId,
+      dir,
+      p: dir === "open" ? 0 : 1,
+      v: 0,
+      target: dir === "open" ? 1 : 0,
+      omega: (dir === "open" ? FOLDER_OPEN_OMEGA : FOLDER_CLOSE_OMEGA) * speed,
+      zeta: dir === "open" ? FOLDER_OPEN_ZETA : FOLDER_CLOSE_ZETA,
+      verifiedPin: verifiedPin || null,
+      lockOnClose: !!lockOnClose,
+      isIconsStyle,
+      P,
+      M,
+      previewRadius,
+      modalRadius,
+      tileRadius,
+      folderRgb,
+      startBg,
+      shellEl,
+      headObj,
+      emptyIcoObj,
+      emptyHintObj,
+      emptySlots,
+      items,
+      addObj
+    };
+  }
+
+  function updateFolderAnimVisuals(anim) {
+    // Отслеживаем живую позицию исходного мини-окошка (на случай сдвига пружинами или прокрутки)
+    const fc = findCardInGrid(elGrid, "folder:" + anim.folderId);
+    const prEl = fc ? fc.querySelector(".folder-preview") : null;
+    if (prEl) {
+      const liveR = prEl.getBoundingClientRect();
+      if (liveR.width > 2 && liveR.height > 2) {
+        anim.P.left = liveR.left;
+        anim.P.top = liveR.top;
+        anim.P.cx = liveR.left + liveR.width * 0.5;
+        anim.P.cy = liveR.top + liveR.height * 0.5;
+      }
+    }
+
+    const pShell = Math.max(0, anim.p);
+    const pc = clamp(anim.p, 0, 1);
+
+    // 1. Фон-затемнение
+    elFolderBackdrop.style.opacity = pc.toFixed(3);
+
+    // 2. Разворачивающаяся / сворачивающаяся оболочка окна папки
+    const sW = lerp(anim.P.width, anim.M.width, pShell);
+    const sH = lerp(anim.P.height, anim.M.height, pShell);
+    const sCx = lerp(anim.P.cx, anim.M.cx, pShell);
+    const sCy = lerp(anim.P.cy, anim.M.cy, pShell);
+    const sLeft = sCx - sW * 0.5;
+    const sTop = sCy - sH * 0.5;
+
+    const bgR = Math.round(lerp(anim.startBg[0], 33, pc));
+    const bgG = Math.round(lerp(anim.startBg[1], 30, pc));
+    const bgB = Math.round(lerp(anim.startBg[2], 40, pc));
+    const bdR = Math.round(lerp(anim.folderRgb[0], 255, pc));
+    const bdG = Math.round(lerp(anim.folderRgb[1], 255, pc));
+    const bdB = Math.round(lerp(anim.folderRgb[2], 255, pc));
+    const bdA = lerp(0.28, 0.1, pc);
+    const shY = lerp(anim.isIconsStyle ? 4 : 1, 24, pc);
+    const shB = lerp(anim.isIconsStyle ? 14 : 6, 64, pc);
+    const shA = lerp(anim.isIconsStyle ? 0.24 : 0.12, 0.56, pc);
+
+    anim.shellEl.style.width = sW.toFixed(2) + "px";
+    anim.shellEl.style.height = sH.toFixed(2) + "px";
+    anim.shellEl.style.borderRadius = lerp(anim.previewRadius, anim.modalRadius, pc).toFixed(2) + "px";
+    anim.shellEl.style.background = "rgb(" + bgR + "," + bgG + "," + bgB + ")";
+    anim.shellEl.style.boxShadow =
+      "0 " + shY.toFixed(1) + "px " + shB.toFixed(1) + "px rgba(0,0,0," + shA.toFixed(3) +
+      "), inset 0 0 0 1px rgba(" + bdR + "," + bdG + "," + bdB + "," + bdA.toFixed(3) + ")";
+    anim.shellEl.style.transform = "translate3d(" + sLeft.toFixed(2) + "px," + sTop.toFixed(2) + "px,0)";
+
+    // 3. Заголовок папки
+    if (anim.headObj) {
+      const hp = easeOutCubic(clamp((pc - 0.32) / 0.56, 0, 1));
+      anim.headObj.el.style.opacity = hp.toFixed(3);
+      anim.headObj.el.style.transform =
+        "translate3d(0," + lerp(-5, 0, hp).toFixed(2) + "px,0) scale(" + lerp(0.94, 1, hp).toFixed(4) + ")";
+    }
+
+    // 4. Состояние пустой папки
+    if (anim.emptyIcoObj) {
+      const eo = easeOutCubic(clamp(pc / 0.34, 0, 1));
+      const eCx = lerp(anim.emptyIcoObj.cx0, sW * 0.5, eo);
+      const eCy = lerp(anim.emptyIcoObj.cy0, sH * 0.42, eo);
+      const eSc = lerp(1, 1.38, eo);
+      anim.emptyIcoObj.el.style.opacity = (1 - eo).toFixed(3);
+      anim.emptyIcoObj.el.style.transform =
+        "translate3d(" + (eCx - anim.emptyIcoObj.w * 0.5).toFixed(2) + "px," +
+        (eCy - anim.emptyIcoObj.h * 0.5).toFixed(2) + "px,0) scale(" + eSc.toFixed(3) + ")";
+    }
+    if (anim.emptyHintObj) {
+      const hp = easeOutCubic(clamp((pc - 0.36) / 0.54, 0, 1));
+      anim.emptyHintObj.el.style.opacity = hp.toFixed(3);
+      anim.emptyHintObj.el.style.transform = "translate3d(0," + lerp(10, 0, hp).toFixed(2) + "px,0)";
+    }
+    if (anim.emptySlots && anim.emptySlots.length > 0) {
+      const esOp = (1 - clamp(pc / 0.2, 0, 1)).toFixed(3);
+      for (let i = 0; i < anim.emptySlots.length; i++) {
+        anim.emptySlots[i].style.opacity = esOp;
+      }
+    }
+
+    // 5. Морфинг всех вкладок внутри папки
+    const maxBlur = (state.settings && state.settings.pin_blur_px != null) ? state.settings.pin_blur_px : 16.8;
+    for (let i = 0; i < anim.items.length; i++) {
+      const it = anim.items[i];
+      const t = folderItemProgress(anim.p, it.delay);
+      const tc = clamp(t, 0, 1);
+      const slotAlpha = it.isPreviewSlot ? 1 : clamp((tc - 0.04) / 0.26, 0, 1);
+      const [tr, tg, tb] = it.tileRgb;
+      const lockP = it.locked ? clamp((tc - 0.34) / 0.56, 0, 1) : 0;
+
+      if (it.isIconsStyle) {
+        it.slotEl.style.opacity = slotAlpha.toFixed(3);
+        const l = lerp(it.sL0, it.iconL1, t);
+        const tp = lerp(it.sT0, it.iconT1, t);
+        const w = lerp(it.sW0, it.iconW1, t);
+        const h = lerp(it.sH0, it.iconH1, t);
+
+        const iBgR = Math.round(lerp(tr, 34, tc));
+        const iBgG = Math.round(lerp(tg, 31, tc));
+        const iBgB = Math.round(lerp(tb, 41, tc));
+        const iBgA = lerp(0.32, 1.0, tc);
+
+        it.iconEl.style.transform = "translate3d(" + l.toFixed(2) + "px," + tp.toFixed(2) + "px,0)";
+        it.iconEl.style.width = w.toFixed(2) + "px";
+        it.iconEl.style.height = h.toFixed(2) + "px";
+        it.iconEl.style.borderRadius = lerp(4, it.iconR1, tc).toFixed(2) + "px";
+        it.iconEl.style.background = "rgba(" + iBgR + "," + iBgG + "," + iBgB + "," + iBgA.toFixed(3) + ")";
+        it.iconEl.style.boxShadow = tc > 0.02
+          ? ("0 " + (4 * tc).toFixed(1) + "px " + (14 * tc).toFixed(1) +
+            "px rgba(0,0,0," + (0.24 * tc).toFixed(3) + "), inset 0 0 0 1px rgba(255,255,255," +
+            (0.075 * tc).toFixed(3) + ")")
+          : "none";
+
+        if (it.locked) {
+          it.iconEl.style.filter = lockP > 0.02 ? ("blur(" + (maxBlur * lockP).toFixed(1) + "px)") : "";
+          it.iconEl.style.opacity = lerp(1, 0.72, lockP).toFixed(3);
+        }
+
+        if (it.imgEl) {
+          const pct = lerp(78, 62, tc).toFixed(1) + "%";
+          it.imgEl.style.width = pct;
+          it.imgEl.style.height = pct;
+          it.imgEl.style.borderRadius = lerp(2, 6, tc).toFixed(1) + "px";
+        }
+        if (it.monoEl) {
+          it.monoEl.style.fontSize = lerp(9, it.endFontPx, tc).toFixed(1) + "px";
+          it.monoEl.style.fontWeight = tc < 0.35 ? "700" : "600";
+          it.monoEl.style.color =
+            "rgb(" + Math.round(lerp(255, tr, tc)) + "," +
+            Math.round(lerp(255, tg, tc)) + "," +
+            Math.round(lerp(255, tb, tc)) + ")";
+        }
+
+        if (it.metaEl) {
+          const mp = clamp((tc - 0.42) / 0.48, 0, 1);
+          const mcx = lerp(l + w * 0.5, it.metaCx1, tc);
+          const mcy = lerp(tp + h + 6, it.metaCy1, tc);
+          it.metaEl.style.opacity = (mp * (it.locked ? lerp(1, 0.72, lockP) : 1)).toFixed(3);
+          it.metaEl.style.filter = (it.locked && lockP > 0.02) ? ("blur(" + (maxBlur * lockP).toFixed(1) + "px)") : "";
+          it.metaEl.style.transform =
+            "translate3d(" + (mcx - it.metaW1 * 0.5).toFixed(2) + "px," +
+            (mcy - it.metaH1 * 0.5).toFixed(2) + "px,0) scale(" + lerp(0.8, 1, mp).toFixed(3) + ")";
+        }
+
+        if (it.lockEl) {
+          const lcx = lerp(l + w * 0.5, it.tileCx1, tc);
+          const lcy = lerp(tp + h * 0.5, it.tileCy1, tc);
+          it.lockEl.style.opacity = lockP.toFixed(3);
+          it.lockEl.style.transform =
+            "translate3d(" + (lcx - it.tileW1 * 0.5).toFixed(2) + "px," +
+            (lcy - it.tileH1 * 0.5).toFixed(2) + "px,0) scale(" + lerp(0.76, 1, lockP).toFixed(3) + ")";
+        }
+      } else {
+        const l = lerp(it.sL0, it.sL1, t);
+        const tp = lerp(it.sT0, it.sT1, t);
+        const w = lerp(it.sW0, it.sW1, t);
+        const h = lerp(it.sH0, it.sH1, t);
+
+        const cBgR = Math.round(lerp(tr, 34, tc));
+        const cBgG = Math.round(lerp(tg, 31, tc));
+        const cBgB = Math.round(lerp(tb, 41, tc));
+        const cBgA = lerp(0.32, 1.0, tc);
+
+        it.el.style.opacity = slotAlpha.toFixed(3);
+        it.el.style.transform = "translate3d(" + l.toFixed(2) + "px," + tp.toFixed(2) + "px,0)";
+        it.el.style.width = w.toFixed(2) + "px";
+        it.el.style.height = h.toFixed(2) + "px";
+        it.el.style.borderRadius = lerp(4, anim.tileRadius, tc).toFixed(2) + "px";
+        it.el.style.background = "rgba(" + cBgR + "," + cBgG + "," + cBgB + "," + cBgA.toFixed(3) + ")";
+        it.el.style.boxShadow = tc > 0.02
+          ? ("0 " + (2 * tc).toFixed(1) + "px " + (10 * tc).toFixed(1) +
+            "px rgba(0,0,0," + (0.16 * tc).toFixed(3) + "), inset 0 0 0 1px rgba(255,255,255," +
+            (0.075 * tc).toFixed(3) + ")")
+          : "none";
+
+        it.tintEl.style.opacity = (0.55 * tc).toFixed(3);
+
+        const iw = lerp(it.sW0, it.iconW1, t);
+        const ih = lerp(it.sH0, it.iconH1, t);
+        const icx = lerp(it.sW0 * 0.5, it.iconCx1, t);
+        const icy = lerp(it.sH0 * 0.5, it.iconCy1, t);
+        const chrome = clamp((tc - 0.14) / 0.72, 0, 1);
+
+        it.iconEl.style.left = (icx - iw * 0.5).toFixed(2) + "px";
+        it.iconEl.style.top = (icy - ih * 0.5).toFixed(2) + "px";
+        it.iconEl.style.width = iw.toFixed(2) + "px";
+        it.iconEl.style.height = ih.toFixed(2) + "px";
+        it.iconEl.style.borderRadius = lerp(4, it.iconR1, tc).toFixed(2) + "px";
+        it.iconEl.style.background = chrome > 0.01
+          ? ("rgba(" + tr + "," + tg + "," + tb + "," + (0.2 * chrome).toFixed(3) + ")")
+          : "transparent";
+        it.iconEl.style.boxShadow = chrome > 0.01
+          ? ("inset 0 0 0 1px rgba(255,255,255," + (0.09 * chrome).toFixed(3) + ")")
+          : "none";
+
+        if (it.imgEl) {
+          const pct = lerp(78, 62, tc).toFixed(1) + "%";
+          it.imgEl.style.width = pct;
+          it.imgEl.style.height = pct;
+          it.imgEl.style.borderRadius = lerp(2, 6, tc).toFixed(1) + "px";
+        }
+        if (it.monoEl) {
+          it.monoEl.style.fontSize = lerp(9, it.endFontPx, tc).toFixed(1) + "px";
+          it.monoEl.style.fontWeight = tc < 0.35 ? "700" : "600";
+          it.monoEl.style.color =
+            "rgb(" + Math.round(lerp(255, tr, tc)) + "," +
+            Math.round(lerp(255, tg, tc)) + "," +
+            Math.round(lerp(255, tb, tc)) + ")";
+        }
+
+        if (it.metaEl) {
+          const mp = clamp((tc - 0.42) / 0.48, 0, 1);
+          const mcx = lerp(w * 0.5, it.metaCx1, tc);
+          const mcy = lerp(h * 0.66, it.metaCy1, tc);
+          it.metaEl.style.opacity = mp.toFixed(3);
+          it.metaEl.style.transform =
+            "translate3d(" + (mcx - it.metaW1 * 0.5).toFixed(2) + "px," +
+            (mcy - it.metaH1 * 0.5).toFixed(2) + "px,0) scale(" + lerp(0.8, 1, mp).toFixed(3) + ")";
+        }
+
+        if (it.locked) {
+          it.blurWrapEl.style.filter = lockP > 0.02 ? ("blur(" + (maxBlur * lockP).toFixed(1) + "px)") : "";
+          it.blurWrapEl.style.opacity = lerp(1, 0.72, lockP).toFixed(3);
+          if (it.lockEl) {
+            it.lockEl.style.opacity = lockP.toFixed(3);
+            it.lockEl.style.transform = "scale(" + lerp(0.76, 1, lockP).toFixed(3) + ")";
+          }
+        }
+      }
+    }
+
+    // 6. Плитка «+ Добавить»
+    if (anim.addObj) {
+      const a = anim.addObj;
+      const t = folderItemProgress(anim.p, a.delay);
+      const tc = clamp(t, 0, 1);
+      const l = lerp(a.sL0, a.sL1, t);
+      const tp = lerp(a.sT0, a.sT1, t);
+      const w = lerp(a.sW0, a.sW1, t);
+      const h = lerp(a.sH0, a.sH1, t);
+      const alpha = clamp((tc - 0.14) / 0.62, 0, 1);
+      const innerP = clamp((tc - 0.32) / 0.56, 0, 1);
+
+      a.el.style.transform = "translate3d(" + l.toFixed(2) + "px," + tp.toFixed(2) + "px,0)";
+      a.el.style.width = w.toFixed(2) + "px";
+      a.el.style.height = h.toFixed(2) + "px";
+      a.el.style.borderRadius = lerp(4, anim.tileRadius, tc).toFixed(2) + "px";
+      a.el.style.opacity = alpha.toFixed(3);
+      if (a.plusEl) {
+        a.plusEl.style.opacity = innerP.toFixed(3);
+        a.plusEl.style.transform = "scale(" + lerp(0.72, 1, innerP).toFixed(3) + ")";
+      }
+      if (a.labelEl) {
+        a.labelEl.style.opacity = innerP.toFixed(3);
+      }
+    }
+  }
+
+  function clearAllAnimations() {
+    if (folderAnim) {
+      completeFolderAnim(folderAnim, true);
+    }
+    for (const sp of gridSprings.values()) {
+      if (sp.el) {
+        sp.el.classList.remove("is-springing");
+        sp.el.style.transform = "";
+      }
+    }
+    gridSprings.clear();
+    while (activeFlights.length > 0) {
+      const f = activeFlights.pop();
+      if (f.el && f.el.parentNode) f.el.remove();
+      if (f.type === "card-fly") {
+        const t = findCardInGrid(gridElForScope(f.scope), f.targetKey);
+        if (t) t.classList.remove("fly-hidden", "drag-placeholder");
+      } else if (f.type === "folder-dive") {
+        const fc = findCardInGrid(elGrid, "folder:" + f.folderId);
+        if (fc) {
+          fc.querySelectorAll(".fly-slot-hidden").forEach((s) => s.classList.remove("fly-slot-hidden"));
+        }
+      }
+    }
+    if (pendingAnim) {
+      if (pendingAnim.ghostEl && pendingAnim.ghostEl.parentNode) {
+        pendingAnim.ghostEl.remove();
+      }
+      pendingAnim = null;
+    }
+  }
+
+  function createDragGhost(card, rect) {
+    const ghost = card.cloneNode(true);
+    ghost.classList.remove("drag-placeholder", "is-springing", "fly-hidden", "tile-landed", "drop-into-folder");
+    ghost.classList.add("drag-ghost");
+    ghost.style.width = rect.width + "px";
+    ghost.style.height = rect.height + "px";
+    ghost.style.transform = "translate3d(" + rect.left + "px," + rect.top + "px,0) scale(1) rotate(0deg)";
+    document.body.appendChild(ghost);
+    return ghost;
+  }
+
+  function triggerLandSettle(el) {
+    if (!el) return;
+    el.classList.remove("tile-landed");
+    void el.offsetWidth;
+    el.classList.add("tile-landed");
+    setTimeout(() => el.classList.remove("tile-landed"), 260);
+  }
+
+  function triggerFolderReceivePulse(folderCard, slotEl) {
+    if (slotEl) {
+      slotEl.classList.remove("fly-slot-hidden", "mini-slot-landed");
+      void slotEl.offsetWidth;
+      slotEl.classList.add("mini-slot-landed");
+      setTimeout(() => slotEl.classList.remove("mini-slot-landed"), 380);
+    }
+    if (folderCard) {
+      const preview = folderCard.querySelector(".folder-preview");
+      if (preview) {
+        preview.classList.remove("receive-pulse");
+        void preview.offsetWidth;
+        preview.classList.add("receive-pulse");
+        setTimeout(() => preview.classList.remove("receive-pulse"), 420);
+      }
+    }
+  }
+
+  function launchCardFlight(opts) {
+    const speed = animSpeed();
+    const targetEl = findCardInGrid(gridElForScope(opts.scope), opts.targetKey);
+    if (!targetEl) {
+      if (opts.ghostEl && opts.ghostEl.parentNode) opts.ghostEl.remove();
+      if (typeof opts.onDone === "function") opts.onDone();
+      return;
+    }
+
+    if (!opts.isCancel) {
+      targetEl.classList.add("fly-hidden");
+    }
+
+    const tr = targetEl.getBoundingClientRect();
+    const tCx = tr.left + tr.width * 0.5;
+    const tCy = tr.top + tr.height * 0.5;
+    const dist = Math.hypot(tCx - opts.startCx, tCy - opts.startCy);
+
+    const duration = opts.isCancel
+      ? clamp(0.18 + dist * 0.0002, 0.18, 0.29) / speed
+      : clamp(0.24 + dist * 0.00028, 0.25, 0.42) / speed;
+    const arcLift = opts.isCancel ? 0 : clamp(dist * 0.11, 6, 36);
+    const peakLiftScale = opts.isCancel ? 1.0 : (1.02 + Math.min(0.055, dist * 0.00018));
+
+    activeFlights.push({
+      type: "card-fly",
+      el: opts.ghostEl,
+      scope: opts.scope,
+      targetKey: opts.targetKey,
+      startCx: opts.startCx,
+      startCy: opts.startCy,
+      baseW: opts.baseW,
+      baseH: opts.baseH,
+      startScale: opts.startScale != null ? opts.startScale : 1.0,
+      startRot: opts.startRot || 0,
+      arcLift,
+      peakLiftScale,
+      elapsed: 0,
+      duration,
+      isCancel: !!opts.isCancel,
+      fadeBehindModal: !!opts.fadeBehindModal,
+      onDone: opts.onDone || null
+    });
+    ensureAnimLoop();
+  }
+
+  function launchFolderDive(anim) {
+    const speed = animSpeed();
+    const folderCard = findCardInGrid(elGrid, "folder:" + anim.folderId);
+    const ghostEl = anim.ghostEl;
+    const pose = anim.ghostPose;
+    if (!folderCard || !ghostEl || !pose) {
+      if (ghostEl && ghostEl.parentNode) ghostEl.remove();
+      return;
+    }
+
+    // Измеряем точные неповёрнутые геометрические рамки карточки и её иконки перед заменой на морфинг-объект
+    ghostEl.style.transform =
+      "translate3d(" + (pose.cx - pose.baseW * 0.5) + "px," + (pose.cy - pose.baseH * 0.5) + "px,0) scale(" + pose.scale + ")";
+    const isIconsStyle = document.body.dataset.style === "icons";
+    const cardRect = ghostEl.getBoundingClientRect();
+    const gIcon = ghostEl.querySelector(".tile-icon");
+    const iconRect = gIcon ? gIcon.getBoundingClientRect() : cardRect;
+    const gMeta = ghostEl.querySelector(".tile-meta");
+    const metaRect = (gMeta && getComputedStyle(gMeta).display !== "none") ? gMeta.getBoundingClientRect() : null;
+    const gLock = ghostEl.querySelector(".tile-lock-layer");
+    const monoElSrc = gIcon ? gIcon.querySelector(".mono") : null;
+    const startFontPx = monoElSrc ? (parseFloat(getComputedStyle(monoElSrc).fontSize) || 20) * pose.scale : 18;
+    const hasImg = !!(gIcon && gIcon.classList.contains("has-img"));
+    const startBox = isIconsStyle ? iconRect : cardRect;
+    const startRadius = parseFloat(getComputedStyle(isIconsStyle && gIcon ? gIcon : ghostEl).borderRadius) || 14;
+
+    const tileItem = anim.tileItem || {};
+    const tileRgb = parseHexRgb(tileItem.color);
+    const ch = ((tileItem.title || tileItem.host || "?").trim().charAt(0) || "?").toUpperCase();
+
+    // Создаём морфинг-объект, плавно превращающийся из карточки в мини-окошко папки 2×2
+    const flyer = document.createElement("div");
+    flyer.className = "folder-dive-flyer";
+    flyer.style.width = startBox.width + "px";
+    flyer.style.height = startBox.height + "px";
+    flyer.style.borderRadius = startRadius + "px";
+    flyer.style.background = "rgb(34, 31, 41)";
+    flyer.style.border = "none";
+    flyer.style.boxShadow =
+      "0 18px 38px rgba(0,0,0,0.48), inset 0 0 0 1px rgba(255,255,255,0.14), 0 0 0 1px rgba(159,143,224,0.45)";
+    flyer.style.transform =
+      "translate3d(" + startBox.left + "px," + startBox.top + "px,0) rotate(" + (pose.rot || 0) + "deg)";
+
+    // В стиле «Иконки» подпись находится вне рамки иконки — мягко растворяем её на месте
+    if (isIconsStyle && metaRect && metaRect.width > 2 && metaRect.height > 2) {
+      const fadeMeta = gMeta.cloneNode(true);
+      fadeMeta.style.position = "fixed";
+      fadeMeta.style.left = metaRect.left + "px";
+      fadeMeta.style.top = metaRect.top + "px";
+      fadeMeta.style.width = metaRect.width + "px";
+      fadeMeta.style.height = metaRect.height + "px";
+      fadeMeta.style.pointerEvents = "none";
+      fadeMeta.style.zIndex = "96";
+      fadeMeta.style.transition = "opacity " + Math.round(130 / speed) + "ms ease, transform " + Math.round(130 / speed) + "ms ease";
+      document.body.appendChild(fadeMeta);
+      requestAnimationFrame(() => {
+        fadeMeta.style.opacity = "0";
+        fadeMeta.style.transform = "scale(0.86)";
+      });
+      setTimeout(() => { if (fadeMeta.parentNode) fadeMeta.remove(); }, Math.round(160 / speed) + 40);
+    }
+
+    let tintEl = null;
+    if (!isIconsStyle) {
+      tintEl = document.createElement("div");
+      tintEl.className = "folder-dive-tint";
+      tintEl.style.background =
+        "radial-gradient(circle at 50% 0%, " + hexToRgba(tileItem.color, 0.2) + ", transparent 70%)";
+      tintEl.style.opacity = "0.55";
+      flyer.appendChild(tintEl);
+    }
+
+    const iconEl = document.createElement("div");
+    iconEl.className = "folder-dive-icon" + (hasImg ? " has-img" : "");
+    const iconStartRadius = gIcon ? (parseFloat(getComputedStyle(gIcon).borderRadius) || 10) * pose.scale : startRadius;
+    const iconStartW = iconRect.width;
+    const iconStartH = iconRect.height;
+    const iconStartFx = (iconRect.left + iconRect.width * 0.5 - startBox.left) / Math.max(startBox.width, 1);
+    const iconStartFy = (iconRect.top + iconRect.height * 0.5 - startBox.top) / Math.max(startBox.height, 1);
+    iconEl.style.left = (iconRect.left - startBox.left) + "px";
+    iconEl.style.top = (iconRect.top - startBox.top) + "px";
+    iconEl.style.width = iconStartW + "px";
+    iconEl.style.height = iconStartH + "px";
+    iconEl.style.borderRadius = iconStartRadius + "px";
+    if (!isIconsStyle) {
+      iconEl.style.background = hexToRgba(tileItem.color, 0.2);
+      iconEl.style.border = "1px solid rgba(255, 255, 255, 0.09)";
+    }
+
+    const monoEl = document.createElement("span");
+    monoEl.className = "mono";
+    monoEl.textContent = ch;
+    monoEl.style.fontSize = startFontPx.toFixed(1) + "px";
+    monoEl.style.color = tileItem.color || "#9F8FE0";
+    iconEl.appendChild(monoEl);
+
+    let imgEl = null;
+    if (tileItem.icon) {
+      imgEl = document.createElement("img");
+      imgEl.alt = "";
+      imgEl.draggable = false;
+      imgEl.decoding = "sync";
+      imgEl.style.width = "62%";
+      imgEl.style.height = "62%";
+      imgEl.style.borderRadius = "6px";
+      imgEl.onload = () => {
+        if (imgEl.naturalWidth >= 8 && imgEl.naturalHeight >= 8) {
+          iconEl.classList.add("has-img");
+        }
+      };
+      imgEl.src = tileItem.icon;
+      if (hasImg || (imgEl.complete && imgEl.naturalWidth >= 8)) {
+        iconEl.classList.add("has-img");
+      }
+      iconEl.appendChild(imgEl);
+    }
+    flyer.appendChild(iconEl);
+
+    let metaEl = null;
+    if (!isIconsStyle && metaRect && metaRect.width > 2 && metaRect.height > 2) {
+      metaEl = gMeta.cloneNode(true);
+      metaEl.classList.add("folder-dive-meta");
+      metaEl.style.left = (metaRect.left - startBox.left) + "px";
+      metaEl.style.top = (metaRect.top - startBox.top) + "px";
+      metaEl.style.width = metaRect.width + "px";
+      metaEl.style.height = metaRect.height + "px";
+      flyer.appendChild(metaEl);
+    }
+
+    let lockEl = null;
+    if (gLock) {
+      lockEl = gLock.cloneNode(true);
+      lockEl.classList.add("folder-dive-lock");
+      flyer.appendChild(lockEl);
+    }
+
+    document.body.appendChild(flyer);
+    if (ghostEl.parentNode) ghostEl.remove();
+
+    // Прячем целевую мини-ячейку папки до момента прилёта вкладки
+    const slotIndex = anim.prevCount;
+    const previewEl = folderCard.querySelector(".folder-preview");
+    const miniSlots = previewEl ? previewEl.querySelectorAll(".folder-mini") : [];
+    const targetSlotEl = (slotIndex < 4 && miniSlots[slotIndex]) ? miniSlots[slotIndex] : null;
+    if (targetSlotEl) {
+      targetSlotEl.classList.add("fly-slot-hidden");
+      if (slotIndex === 0) {
+        for (let i = 1; i < miniSlots.length; i++) {
+          miniSlots[i].classList.add("mini-fade-in");
+          const sEl = miniSlots[i];
+          setTimeout(() => sEl.classList.remove("mini-fade-in"), 260);
+        }
+      }
+    }
+
+    const refRect = targetSlotEl
+      ? targetSlotEl.getBoundingClientRect()
+      : (previewEl ? previewEl.getBoundingClientRect() : folderCard.getBoundingClientRect());
+    const startCx = startBox.left + startBox.width * 0.5;
+    const startCy = startBox.top + startBox.height * 0.5;
+    const initDist = Math.hypot(
+      (refRect.left + refRect.width * 0.5) - startCx,
+      (refRect.top + refRect.height * 0.5) - startCy
+    );
+
+    const duration = clamp(0.33 + initDist * 0.00024, 0.34, 0.48) / speed;
+    const arcLift = clamp(initDist * 0.14, 15, 48);
+
+    activeFlights.push({
+      type: "folder-dive",
+      el: flyer,
+      tintEl,
+      iconEl,
+      imgEl,
+      monoEl,
+      metaEl,
+      lockEl,
+      folderId: anim.folderId,
+      slotIndex,
+      tileRgb,
+      tileLocked: !!tileItem.locked,
+      isIconsStyle,
+      startCx,
+      startCy,
+      startW: startBox.width,
+      startH: startBox.height,
+      startRadius,
+      startRot: pose.rot || 0,
+      startFontPx,
+      iconStartW,
+      iconStartH,
+      iconStartFx,
+      iconStartFy,
+      iconStartRadius,
+      arcLift,
+      elapsed: 0,
+      duration
+    });
+    ensureAnimLoop();
+  }
+
+  function launchPendingAnimation(anim) {
+    if (!anim) return;
+    if (anim.type === "reorder") {
+      const scope = scopeKeyFor(anim.folderId);
+      const gridEl = gridElForScope(scope);
+      const movedKey = anim.kind + ":" + anim.id;
+      scheduleGridBounceSprings(scope, gridEl, anim.oldRects, movedKey, anim.vacatedCenter);
+      launchCardFlight({
+        ghostEl: anim.ghostEl,
+        scope,
+        targetKey: movedKey,
+        startCx: anim.ghostPose.cx,
+        startCy: anim.ghostPose.cy,
+        baseW: anim.ghostPose.baseW,
+        baseH: anim.ghostPose.baseH,
+        startScale: anim.ghostPose.scale,
+        startRot: anim.ghostPose.rot,
+        isCancel: false,
+        fadeBehindModal: false
+      });
+    } else if (anim.type === "into-folder") {
+      scheduleGridBounceSprings("main", elGrid, anim.oldRects, null, anim.vacatedCenter);
+      launchFolderDive(anim);
+    } else if (anim.type === "out-of-folder") {
+      const folderScope = scopeKeyFor(anim.fromFolderId);
+      const folderGrid = gridElForScope(folderScope);
+      if (folderGrid && anim.oldFolderRects) {
+        scheduleGridBounceSprings(folderScope, folderGrid, anim.oldFolderRects, null, anim.vacatedCenter);
+      }
+      const movedKey = "tile:" + anim.tileId;
+      if (anim.oldMainRects) {
+        scheduleGridBounceSprings("main", elGrid, anim.oldMainRects, movedKey, null);
+      }
+      launchCardFlight({
+        ghostEl: anim.ghostEl,
+        scope: "main",
+        targetKey: movedKey,
+        startCx: anim.ghostPose.cx,
+        startCy: anim.ghostPose.cy,
+        baseW: anim.ghostPose.baseW,
+        baseH: anim.ghostPose.baseH,
+        startScale: anim.ghostPose.scale,
+        startRot: anim.ghostPose.rot,
+        isCancel: false,
+        fadeBehindModal: openFolderId != null
+      });
+    }
+  }
+
+  function rebindAllActiveAnimations() {
+    // 1. Восстанавливаем привязку активного перетаскивания, если DOM обновился на лету (например, пришла фавиконка)
+    if (dragState) {
+      const scope = scopeKeyFor(dragState.fromFolderId);
+      const gridEl = gridElForScope(scope);
+      dragState.gridEl = gridEl;
+      dragState.modalEl = dragState.fromFolderId != null ? elFolderBackdrop.querySelector(".folder-modal") : null;
+      const key = dragState.kind + ":" + dragState.id;
+      const freshCard = findCardInGrid(gridEl, key);
+      if (freshCard) {
+        dragState.card = freshCard;
+        freshCard.classList.add("drag-placeholder");
+      }
+      updatePointerDropTarget(dragState.lastPtrX, dragState.lastPtrY);
+    }
+
+    // 2. Перепривязываем бегущие пружины сдвига к свежесозданным DOM-плиткам до отрисовки кадра
+    for (const [fullKey, sp] of gridSprings.entries()) {
+      const gridEl = gridElForScope(sp.scope);
+      const freshEl = findCardInGrid(gridEl, sp.itemKey);
+      if (!freshEl) {
+        gridSprings.delete(fullKey);
+        continue;
+      }
+      sp.el = freshEl;
+      freshEl.classList.add("is-springing");
+      freshEl.style.transform = "translate3d(" + sp.x.toFixed(2) + "px," + sp.y.toFixed(2) + "px,0)";
+    }
+
+    // 3. Сохраняем скрытие целей для активных перелётов
+    for (let i = 0; i < activeFlights.length; i++) {
+      const f = activeFlights[i];
+      if (f.type === "card-fly" && !f.isCancel) {
+        const t = findCardInGrid(gridElForScope(f.scope), f.targetKey);
+        if (t) t.classList.add("fly-hidden");
+      } else if (f.type === "folder-dive" && f.slotIndex < 4) {
+        const fc = findCardInGrid(elGrid, "folder:" + f.folderId);
+        const slots = fc ? fc.querySelectorAll(".folder-preview .folder-mini") : null;
+        if (slots && slots[f.slotIndex]) {
+          slots[f.slotIndex].classList.add("fly-slot-hidden");
+        }
+      }
+    }
+  }
+
+  function ensureAnimLoop() {
+    if (animRafId) return;
+    animLastTime = performance.now();
+    animRafId = requestAnimationFrame(tickAnimFrame);
+  }
+
+  function tickAnimFrame(now) {
+    animRafId = 0;
+    const dt = Math.min(0.05, Math.max(0.001, (now - animLastTime) / 1000));
+    animLastTime = now;
+
+    // 1. Плавный масштаб, наклон и автопрокрутка при активном перетаскивании
+    if (dragState) {
+      const kScale = 1 - Math.exp(-22 * dt);
+      const kRot = 1 - Math.exp(-16 * dt);
+      dragState.scale += (dragState.targetScale - dragState.scale) * kScale;
+      dragState.rot += (dragState.targetRot - dragState.rot) * kRot;
+      dragState.targetRot *= Math.exp(-14 * dt);
+      applyDragGhostTransform(dragState);
+
+      // Мягкая автопрокрутка у верхнего/нижнего края при перетаскивании
+      const edge = 48;
+      let scrolled = false;
+      if (dragState.fromFolderId != null && dragState.modalEl) {
+        const mr = dragState.modalEl.getBoundingClientRect();
+        if (dragState.lastPtrY > mr.top && dragState.lastPtrY < mr.top + edge) {
+          dragState.modalEl.scrollTop -= Math.round(420 * dt);
+          scrolled = true;
+        } else if (dragState.lastPtrY < mr.bottom && dragState.lastPtrY > mr.bottom - edge) {
+          dragState.modalEl.scrollTop += Math.round(420 * dt);
+          scrolled = true;
+        }
+      } else if (dragState.fromFolderId == null) {
+        if (dragState.lastPtrY < edge) {
+          window.scrollBy(0, -Math.round(480 * dt));
+          scrolled = true;
+        } else if (dragState.lastPtrY > window.innerHeight - edge) {
+          window.scrollBy(0, Math.round(480 * dt));
+          scrolled = true;
+        }
+      }
+      if (scrolled) {
+        updatePointerDropTarget(dragState.lastPtrX, dragState.lastPtrY);
+      }
+    }
+
+    // 2. Шаг упругих пружин сдвига с затуханием и отскоком (выполняется ДО перелётов,
+    //    чтобы цели перелёта считывали актуальное положение сдвигающейся папки!)
+    for (const [fullKey, sp] of gridSprings.entries()) {
+      if (!sp.el || !sp.el.isConnected) {
+        gridSprings.delete(fullKey);
+        continue;
+      }
+      if (sp.delay > 0) {
+        sp.delay -= dt;
+        sp.el.style.transform = "translate3d(" + sp.x.toFixed(2) + "px," + sp.y.toFixed(2) + "px,0)";
+        continue;
+      }
+      const [nx, nvx] = stepSpring1D(sp.x, sp.vx, sp.omega, sp.zeta, dt);
+      const [ny, nvy] = stepSpring1D(sp.y, sp.vy, sp.omega, sp.zeta, dt);
+      sp.x = nx;
+      sp.vx = nvx;
+      sp.y = ny;
+      sp.vy = nvy;
+
+      if (Math.hypot(nx, ny) < 0.25 && Math.hypot(nvx, nvy) < 4.0) {
+        sp.el.classList.remove("is-springing");
+        sp.el.style.transform = "";
+        gridSprings.delete(fullKey);
+      } else {
+        sp.el.style.transform = "translate3d(" + nx.toFixed(2) + "px," + ny.toFixed(2) + "px,0)";
+      }
+    }
+
+    // 3. Шаг активных перелётов (переупорядочивание, возврат, влёт в мини-окошко папки)
+    for (let i = activeFlights.length - 1; i >= 0; i--) {
+      const f = activeFlights[i];
+      f.elapsed += dt;
+      const u = clamp(f.elapsed / f.duration, 0, 1);
+
+      if (f.type === "card-fly") {
+        const targetEl = findCardInGrid(gridElForScope(f.scope), f.targetKey);
+        if (!targetEl) {
+          if (f.el && f.el.parentNode) f.el.remove();
+          activeFlights.splice(i, 1);
+          if (typeof f.onDone === "function") f.onDone();
+          continue;
+        }
+        if (!f.isCancel) targetEl.classList.add("fly-hidden");
+        const tr = targetEl.getBoundingClientRect();
+        const tCx = tr.left + tr.width * 0.5;
+        const tCy = tr.top + tr.height * 0.5;
+        const p = easeOutCubic(u);
+        const cx = lerp(f.startCx, tCx, p);
+        const cy = lerp(f.startCy, tCy, p) - f.arcLift * Math.sin(Math.PI * u);
+        const scale = lerp(f.startScale, 1.0, p) + (f.peakLiftScale - 1.0) * Math.sin(Math.PI * u);
+        const rot = f.startRot * (1 - p);
+
+        f.el.style.transform =
+          "translate3d(" + (cx - f.baseW * 0.5).toFixed(2) + "px," +
+          (cy - f.baseH * 0.5).toFixed(2) + "px,0) scale(" + scale.toFixed(4) + ") rotate(" + rot.toFixed(2) + "deg)";
+        if (f.fadeBehindModal) {
+          f.el.style.opacity = (1 - 0.55 * easeInOutCubic(u)).toFixed(3);
+        }
+
+        if (u >= 1) {
+          if (f.el && f.el.parentNode) f.el.remove();
+          targetEl.classList.remove("fly-hidden", "drag-placeholder");
+          if (!f.isCancel && !f.fadeBehindModal) {
+            triggerLandSettle(targetEl);
+          }
+          activeFlights.splice(i, 1);
+          if (typeof f.onDone === "function") f.onDone();
+        }
+      } else if (f.type === "folder-dive") {
+        const folderCard = findCardInGrid(elGrid, "folder:" + f.folderId);
+        if (!folderCard) {
+          if (f.el && f.el.parentNode) f.el.remove();
+          activeFlights.splice(i, 1);
+          continue;
+        }
+        const previewEl = folderCard.querySelector(".folder-preview");
+        const miniSlots = previewEl ? previewEl.querySelectorAll(".folder-mini") : [];
+        const slotEl = (f.slotIndex < 4 && miniSlots[f.slotIndex]) ? miniSlots[f.slotIndex] : null;
+        if (slotEl) slotEl.classList.add("fly-slot-hidden");
+
+        let targetW, targetH, targetCx, targetCy;
+        if (slotEl) {
+          const sr = slotEl.getBoundingClientRect();
+          targetW = sr.width;
+          targetH = sr.height;
+          targetCx = sr.left + sr.width * 0.5;
+          targetCy = sr.top + sr.height * 0.5;
+        } else if (previewEl) {
+          const pr = previewEl.getBoundingClientRect();
+          targetW = pr.width * 0.4;
+          targetH = pr.height * 0.4;
+          targetCx = pr.left + pr.width * 0.5;
+          targetCy = pr.top + pr.height * 0.5;
+        } else {
+          const fr = folderCard.getBoundingClientRect();
+          targetW = 18;
+          targetH = 18;
+          targetCx = fr.left + fr.width * 0.5;
+          targetCy = fr.top + fr.height * 0.5;
+        }
+
+        const posP = 1 - Math.pow(1 - u, 2.55);
+        const sizeP = easeInOutCubic(u);
+        const arcY = -f.arcLift * Math.sin(Math.PI * Math.pow(u, 0.85));
+
+        const w = lerp(f.startW, targetW, sizeP);
+        const h = lerp(f.startH, targetH, sizeP);
+        const cx = lerp(f.startCx, targetCx, posP);
+        const cy = lerp(f.startCy, targetCy, posP) + arcY;
+        const rot = f.startRot * Math.max(0, 1 - u * 2.4);
+        const radius = lerp(f.startRadius, 4, sizeP);
+
+        const [tr, tg, tb] = f.tileRgb;
+        const bgR = Math.round(lerp(34, tr, sizeP));
+        const bgG = Math.round(lerp(31, tg, sizeP));
+        const bgB = Math.round(lerp(41, tb, sizeP));
+        const bgA = lerp(1.0, 0.32, sizeP);
+        const shadowA = Math.max(0, 1 - sizeP * 1.25);
+
+        f.el.style.width = w.toFixed(2) + "px";
+        f.el.style.height = h.toFixed(2) + "px";
+        f.el.style.borderRadius = radius.toFixed(2) + "px";
+        f.el.style.background = "rgba(" + bgR + "," + bgG + "," + bgB + "," + bgA.toFixed(3) + ")";
+        f.el.style.boxShadow = shadowA > 0.01
+          ? ("0 " + (18 * shadowA).toFixed(1) + "px " + (38 * shadowA).toFixed(1) +
+            "px rgba(0,0,0," + (0.48 * shadowA).toFixed(3) + "), inset 0 0 0 1px rgba(255,255,255," +
+            (0.14 * (1 - sizeP)).toFixed(3) + "), 0 0 0 1px rgba(159,143,224," +
+            (0.45 * shadowA).toFixed(3) + ")")
+          : "none";
+        f.el.style.transform =
+          "translate3d(" + (cx - w * 0.5).toFixed(2) + "px," +
+          (cy - h * 0.5).toFixed(2) + "px,0) rotate(" + rot.toFixed(2) + "deg)";
+
+        if (f.tintEl) f.tintEl.style.opacity = (0.55 * (1 - sizeP)).toFixed(3);
+        if (f.metaEl) f.metaEl.style.opacity = Math.max(0, 1 - u / 0.34).toFixed(3);
+        if (f.lockEl) f.lockEl.style.opacity = Math.max(0, 1 - u / 0.38).toFixed(3);
+
+        const iw = lerp(f.iconStartW, w, sizeP);
+        const ih = lerp(f.iconStartH, h, sizeP);
+        const icx = lerp(f.iconStartFx, 0.5, sizeP) * w;
+        const icy = lerp(f.iconStartFy, 0.5, sizeP) * h;
+        f.iconEl.style.left = (icx - iw * 0.5).toFixed(2) + "px";
+        f.iconEl.style.top = (icy - ih * 0.5).toFixed(2) + "px";
+        f.iconEl.style.width = iw.toFixed(2) + "px";
+        f.iconEl.style.height = ih.toFixed(2) + "px";
+        f.iconEl.style.borderRadius = lerp(f.iconStartRadius, 4, sizeP).toFixed(2) + "px";
+
+        const innerChrome = f.isIconsStyle ? 0 : Math.max(0, 1 - sizeP * 1.3);
+        f.iconEl.style.background = innerChrome > 0.01
+          ? ("rgba(" + tr + "," + tg + "," + tb + "," + (0.2 * innerChrome).toFixed(3) + ")")
+          : "transparent";
+        f.iconEl.style.border = innerChrome > 0.01
+          ? ("1px solid rgba(255,255,255," + (0.09 * innerChrome).toFixed(3) + ")")
+          : "none";
+
+        if (f.tileLocked) {
+          const maxBlur = (state.settings && state.settings.pin_blur_px != null) ? state.settings.pin_blur_px : 16.8;
+          const tileBlur = maxBlur * Math.max(0, 1 - u * 2.1);
+          f.iconEl.style.filter = tileBlur > 0.2 ? ("blur(" + tileBlur.toFixed(1) + "px)") : "";
+        }
+
+        if (f.imgEl) {
+          const pct = lerp(62, 78, sizeP).toFixed(1) + "%";
+          f.imgEl.style.width = pct;
+          f.imgEl.style.height = pct;
+          f.imgEl.style.borderRadius = lerp(6, 2, sizeP).toFixed(1) + "px";
+        }
+        if (f.monoEl) {
+          f.monoEl.style.fontSize = lerp(f.startFontPx, 9, sizeP).toFixed(1) + "px";
+          f.monoEl.style.color =
+            "rgb(" + Math.round(lerp(tr, 255, sizeP)) + "," +
+            Math.round(lerp(tg, 255, sizeP)) + "," +
+            Math.round(lerp(tb, 255, sizeP)) + ")";
+        }
+
+        if (f.slotIndex >= 4) {
+          f.el.style.opacity = u > 0.66 ? Math.max(0, 1 - (u - 0.66) / 0.34).toFixed(3) : "1";
+        } else if (folderCard.classList.contains("is-locked")) {
+          const blurP = clamp((u - 0.45) / 0.55, 0, 1);
+          const maxBlur = (state.settings && state.settings.pin_blur_px != null) ? state.settings.pin_blur_px : 16.8;
+          f.el.style.filter = blurP > 0.01 ? ("blur(" + (maxBlur * blurP * 0.85).toFixed(1) + "px)") : "";
+          f.el.style.opacity = lerp(1, 0.65, blurP).toFixed(3);
+        }
+
+        if (u >= 1) {
+          if (f.el && f.el.parentNode) f.el.remove();
+          triggerFolderReceivePulse(folderCard, slotEl);
+          activeFlights.splice(i, 1);
+        }
+      }
+    }
+
+    // 4. Шаг пружинной анимации развёртывания / сворачивания папки
+    if (folderAnim) {
+      const anim = folderAnim;
+      const [nd, nv] = stepSpring1D(anim.p - anim.target, anim.v, anim.omega, anim.zeta, dt);
+      anim.p = anim.target + nd;
+      anim.v = nv;
+
+      const settled = anim.dir === "open"
+        ? (Math.abs(anim.p - 1) < 0.0025 && Math.abs(anim.v) < 0.09)
+        : (anim.p <= 0 || (anim.p < 0.004 && Math.abs(anim.v) < 0.16));
+
+      if (settled) {
+        completeFolderAnim(anim, false);
+      } else {
+        updateFolderAnimVisuals(anim);
+      }
+    }
+
+    if (dragState || gridSprings.size > 0 || activeFlights.length > 0 || folderAnim) {
+      animRafId = requestAnimationFrame(tickAnimFrame);
+    }
+  }
+
+  function applyThemeSettings() {
+    const s = state.settings || {};
+    const root = document.documentElement;
+    root.lang = state.lang === "en" ? "en" : "ru";
+    document.title = tr().pageTitle;
+    root.style.setProperty("--max-cols", String(s.max_cols || 5));
+    root.style.setProperty("--gap", (s.gap != null ? s.gap : 16) + "px");
+    root.style.setProperty("--radius", (s.radius != null ? s.radius : 14) + "px");
+    root.style.setProperty("--lock-blur", (s.pin_blur_px != null ? s.pin_blur_px : 16.8) + "px");
+    document.body.dataset.style = s.style || "cards";
+    document.body.dataset.size = s.size || "medium";
+    document.body.dataset.labels = s.labels || "url";
+    document.body.dataset.align = s.align || "center";
+  }
+
+  function renderAll() {
+    const anim = pendingAnim;
+    pendingAnim = null;
+    renderMainGrid();
+    renderOpenFolder();
+    if (anim) {
+      launchPendingAnimation(anim);
+    } else {
+      rebindAllActiveAnimations();
+    }
+    syncSourceFolderPreviewHidden();
+  }
+
+  function attachCachedIcon(container, dataUri) {
+    if (!dataUri) return;
+    const img = document.createElement("img");
+    img.alt = "";
+    img.draggable = false;
+    img.decoding = "sync";
+    img.onload = () => {
+      if (img.naturalWidth >= 8 && img.naturalHeight >= 8) {
+        container.classList.add("has-img");
+      }
+    };
+    img.src = dataUri;
+    if (img.complete && img.naturalWidth >= 8) {
+      container.classList.add("has-img");
+    }
+    container.appendChild(img);
+  }
+
+  function makeTileIcon(item) {
+    const icon = document.createElement("div");
+    icon.className = "tile-icon";
+    icon.style.setProperty("--icon-bg", hexToRgba(item.color, 0.2));
+    icon.style.setProperty("--icon-fg", item.color || "#9F8FE0");
+
+    const mono = document.createElement("span");
+    mono.className = "mono";
+    const ch = ((item.title || item.host || "?").trim().charAt(0) || "?").toUpperCase();
+    mono.textContent = ch;
+    icon.appendChild(mono);
+
+    attachCachedIcon(icon, item.icon);
+    return icon;
+  }
+
+  function makeFolderPreview(folder) {
+    const box = document.createElement("div");
+    box.className = "folder-preview";
+    box.style.setProperty("--folder-accent", folder.color || "#9F8FE0");
+    box.style.background = hexToRgba(folder.color, 0.14);
+    box.style.borderColor = hexToRgba(folder.color, 0.28);
+
+    const previews = folder.preview || [];
+    if (previews.length === 0) {
+      const emptyIco = document.createElement("div");
+      emptyIco.className = "folder-empty-ico";
+      emptyIco.appendChild(svgEl(SVG.folder));
+      box.appendChild(emptyIco);
+      return box;
+    }
+
+    for (let i = 0; i < 4; i++) {
+      const slot = document.createElement("div");
+      slot.className = "folder-mini";
+      const p = previews[i];
+      if (!p) {
+        slot.classList.add("empty-slot");
+      } else {
+        slot.style.background = hexToRgba(p.color, 0.32);
+        const span = document.createElement("span");
+        span.textContent = ((p.title || p.host || "?").trim().charAt(0) || "?").toUpperCase();
+        slot.appendChild(span);
+        attachCachedIcon(slot, p.icon);
+      }
+      box.appendChild(slot);
+    }
+    return box;
+  }
+
+  function buildTileCard(item, index, folderId) {
+    const isFolder = item.kind === "folder";
+    const card = document.createElement("div");
+    card.className = "tile" + (isFolder ? " is-folder" : " is-site") + (item.locked ? " is-locked" : "");
+    card.draggable = false;
+    card.dataset.index = String(index);
+    card.dataset.kind = item.kind;
+    card.dataset.id = String(item.id);
+    card.dataset.key = item.kind + ":" + item.id;
+    card.style.setProperty("--tile-tint", hexToRgba(item.color, 0.2));
+    if (!item.locked) {
+      card.title = isFolder ? item.title : (item.title + (item.host ? " — " + item.host : ""));
+    }
+
+    const blurWrap = document.createElement("div");
+    blurWrap.className = "tile-blur-wrap";
+    blurWrap.appendChild(isFolder ? makeFolderPreview(item) : makeTileIcon(item));
+
+    const meta = document.createElement("div");
+    meta.className = "tile-meta";
+    const titleEl = document.createElement("div");
+    titleEl.className = "tile-title";
+    titleEl.textContent = item.title;
+    meta.appendChild(titleEl);
+
+    const subEl = document.createElement("div");
+    subEl.className = "tile-sub";
+    subEl.textContent = isFolder ? tr().itemsCount(item.count || 0) : (item.host || "");
+    meta.appendChild(subEl);
+
+    blurWrap.appendChild(meta);
+    card.appendChild(blurWrap);
+
+    if (item.locked) {
+      const lockLayer = document.createElement("div");
+      lockLayer.className = "tile-lock-layer";
+      const pill = document.createElement("div");
+      pill.className = "lock-pill";
+      pill.appendChild(svgEl(SVG.lock));
+      lockLayer.appendChild(pill);
+      const tag = document.createElement("div");
+      tag.className = "lock-tag";
+      tag.textContent = tr().pinProtectedTag;
+      lockLayer.appendChild(tag);
+      card.appendChild(lockLayer);
+    }
+
+    // ── Клики (ЛКМ / СКМ / ПКМ) ──
+    card.addEventListener("click", (ev) => {
+      if (performance.now() < suppressClickUntil) {
+        ev.preventDefault();
+        return;
+      }
+      hideContextMenu();
+      const newTab = ev.ctrlKey || ev.metaKey;
+      if (isFolder) {
+        handleOpenFolder(item);
+      } else {
+        handleOpenTile(item, folderId, newTab);
+      }
+    });
+
+    card.addEventListener("auxclick", (ev) => {
+      if (ev.button === 1 && !isFolder) {
+        ev.preventDefault();
+        hideContextMenu();
+        handleOpenTile(item, folderId, true);
+      }
+    });
+
+    card.addEventListener("mousedown", (ev) => {
+      if (ev.button === 1) ev.preventDefault();
+    });
+
+    card.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      showContextMenu(ev.clientX, ev.clientY, item, folderId);
+    });
+
+    // ── Плавное перетаскивание карточки на Pointer Events ──
+    card.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || dragState || !elModalBackdrop.classList.contains("hidden")) return;
+      if (folderId === null && openFolderId != null) return;
+      hideContextMenu();
+      pendingPtr = {
+        pointerId: ev.pointerId,
+        card,
+        item,
+        index,
+        folderId,
+        startX: ev.clientX,
+        startY: ev.clientY
+      };
+    });
+
+    return card;
+  }
+
+  function applyDragGhostTransform(d) {
+    if (!d || !d.ghostEl) return;
+    d.ghostEl.style.transform =
+      "translate3d(" + d.x.toFixed(2) + "px," + d.y.toFixed(2) + "px,0) scale(" +
+      d.scale.toFixed(4) + ") rotate(" + d.rot.toFixed(2) + "deg)";
+  }
+
+  function clearDropMarkers() {
+    activeDrop = null;
+    elDropIndicator.classList.add("hidden");
+    document.querySelectorAll(".drop-into-folder").forEach((el) => {
+      el.classList.remove("drop-into-folder");
+    });
+    document.querySelectorAll(".drop-target-slot").forEach((el) => {
+      el.classList.remove("drop-target-slot");
+    });
+  }
+
+  function computeGridDrop(clientX, clientY, gridEl, folderId) {
+    if (!dragState || !gridEl || dragState.fromFolderId !== folderId) return null;
+    const cards = Array.from(gridEl.querySelectorAll(".tile:not(.tile-add)"));
+    if (cards.length === 0) return null;
+
+    const entries = cards.map((el) => ({
+      el,
+      rect: el.getBoundingClientRect(),
+      index: Number(el.dataset.index),
+      kind: el.dataset.kind,
+      id: Number(el.dataset.id)
+    }));
+
+    // 1. Проверка попадания в центр папки (только при перетаскивании плитки на главной)
+    if (folderId === null && dragState.kind === "tile") {
+      for (const e of entries) {
+        if (e.kind !== "folder") continue;
+        const padX = e.rect.width * 0.22;
+        const padY = e.rect.height * 0.1;
+        if (
+          clientX >= e.rect.left + padX &&
+          clientX <= e.rect.right - padX &&
+          clientY >= e.rect.top + padY &&
+          clientY <= e.rect.bottom - padY
+        ) {
+          return { mode: "into", folderId: e.id, el: e.el };
+        }
+      }
+    }
+
+    // 2. Группировка плиток по горизонтальным строкам
+    const rows = [];
+    for (const e of entries) {
+      let row = rows.find((r) => Math.abs(e.rect.top - r.top) < Math.max(e.rect.height, r.height) * 0.5);
+      if (!row) {
+        row = { top: e.rect.top, bottom: e.rect.bottom, height: e.rect.height, items: [] };
+        rows.push(row);
+      }
+      row.top = Math.min(row.top, e.rect.top);
+      row.bottom = Math.max(row.bottom, e.rect.bottom);
+      row.height = row.bottom - row.top;
+      row.items.push(e);
+    }
+
+    // Выбираем ближайшую по Y строку
+    let bestRow = rows[0];
+    let bestDy = Infinity;
+    for (const r of rows) {
+      const dy = clientY < r.top ? r.top - clientY : (clientY > r.bottom ? clientY - r.bottom : 0);
+      if (dy < bestDy) {
+        bestDy = dy;
+        bestRow = r;
+      }
+    }
+    bestRow.items.sort((a, b) => a.rect.left - b.rect.left);
+
+    // Определяем точную позицию вставки по центрам карточек в выбранной строке
+    const rowItems = bestRow.items;
+    let slot = rowItems.length;
+    for (let i = 0; i < rowItems.length; i++) {
+      const midX = rowItems[i].rect.left + rowItems[i].rect.width * 0.5;
+      if (clientX < midX) {
+        slot = i;
+        break;
+      }
+    }
+
+    const gapPx = (state.settings && state.settings.gap != null) ? state.settings.gap : 16;
+    const halfGap = Math.max(4, Math.min(gapPx * 0.5, 20));
+    let insertIndex;
+    let lineX;
+    if (slot === 0) {
+      insertIndex = rowItems[0].index;
+      lineX = rowItems[0].rect.left - halfGap;
+    } else if (slot === rowItems.length) {
+      insertIndex = rowItems[rowItems.length - 1].index + 1;
+      lineX = rowItems[rowItems.length - 1].rect.right + halfGap;
+    } else {
+      insertIndex = rowItems[slot].index;
+      lineX = (rowItems[slot - 1].rect.right + rowItems[slot].rect.left) * 0.5;
+    }
+
+    let targetIdx = dragState.fromIndex < insertIndex ? insertIndex - 1 : insertIndex;
+    if (targetIdx === dragState.fromIndex) {
+      return { mode: "noop" };
+    }
+
+    return {
+      mode: "reorder",
+      folderId,
+      targetIdx: Math.max(0, targetIdx),
+      lineX: Math.max(4, Math.min(window.innerWidth - 6, lineX)),
+      lineTop: bestRow.top + 4,
+      lineHeight: Math.max(24, bestRow.height - 8)
+    };
+  }
+
+  function startPointerDrag(ptr, clientX, clientY) {
+    if (folderAnim && folderAnim.dir === "close") {
+      completeFolderAnim(folderAnim, true);
+    }
+    const scope = scopeKeyFor(ptr.folderId);
+    const key = ptr.item.kind + ":" + ptr.item.id;
+    finishFlightsForKey(scope, key);
+    const fullKey = scope + "|" + key;
+    if (gridSprings.has(fullKey)) {
+      gridSprings.delete(fullKey);
+      ptr.card.classList.remove("is-springing");
+      ptr.card.style.transform = "";
+    }
+
+    const rect = ptr.card.getBoundingClientRect();
+    const gridEl = gridElForScope(scope);
+    const modalEl = ptr.folderId != null ? elFolderBackdrop.querySelector(".folder-modal") : null;
+    const ghostEl = createDragGhost(ptr.card, rect);
+    ptr.card.classList.add("drag-placeholder");
+
+    const grabOx = clamp(ptr.startX - rect.left, 0, rect.width);
+    const grabOy = clamp(ptr.startY - rect.top, 0, rect.height);
+    const x = clientX - grabOx;
+    const y = clientY - grabOy;
+
+    dragState = {
+      pointerId: ptr.pointerId,
+      kind: ptr.item.kind,
+      id: ptr.item.id,
+      item: ptr.item,
+      fromFolderId: ptr.folderId,
+      fromIndex: ptr.index,
+      card: ptr.card,
+      ghostEl,
+      baseW: rect.width,
+      baseH: rect.height,
+      grabOx,
+      grabOy,
+      x,
+      y,
+      cx: x + rect.width * 0.5,
+      cy: y + rect.height * 0.5,
+      scale: 1.0,
+      targetScale: 1.045,
+      rot: 0,
+      targetRot: 0,
+      lastPtrX: clientX,
+      lastPtrY: clientY,
+      lastPtrTime: performance.now(),
+      gridEl,
+      modalEl
+    };
+    document.body.classList.add("is-dragging");
+    applyDragGhostTransform(dragState);
+    updatePointerDropTarget(clientX, clientY);
+    ensureAnimLoop();
+  }
+
+  function updatePointerDropTarget(clientX, clientY) {
+    if (!dragState) return;
+    document.querySelectorAll(".drop-into-folder").forEach((el) => el.classList.remove("drop-into-folder"));
+    document.querySelectorAll(".drop-target-slot").forEach((el) => el.classList.remove("drop-target-slot"));
+
+    // Перетаскивание вкладки внутри открытой папки: если курсор вышел за границы окна папки — вынос на главную
+    if (dragState.fromFolderId != null && dragState.modalEl) {
+      const mr = dragState.modalEl.getBoundingClientRect();
+      const insideModal =
+        clientX >= mr.left && clientX <= mr.right && clientY >= mr.top && clientY <= mr.bottom;
+      if (!insideModal && dragState.kind === "tile") {
+        elDropIndicator.classList.add("hidden");
+        elFolderBackdrop.classList.add("drag-outside");
+        activeDrop = { mode: "out-of-folder" };
+        dragState.targetScale = 0.96;
+        return;
+      }
+      elFolderBackdrop.classList.remove("drag-outside");
+    }
+
+    const drop = computeGridDrop(clientX, clientY, dragState.gridEl, dragState.fromFolderId);
+    if (!drop || drop.mode === "noop") {
+      activeDrop = null;
+      elDropIndicator.classList.add("hidden");
+      dragState.targetScale = 1.045;
+      return;
+    }
+
+    activeDrop = drop;
+    if (drop.mode === "into") {
+      elDropIndicator.classList.add("hidden");
+      drop.el.classList.add("drop-into-folder");
+      dragState.targetScale = 0.88;
+      // Подсвечиваем конкретную целевую ячейку внутри мини-окошка 2×2 папки
+      const folder = findFolderById(drop.folderId);
+      if (folder && !folder.locked && (folder.count || 0) >= 1 && (folder.count || 0) < 4) {
+        const slots = drop.el.querySelectorAll(".folder-preview .folder-mini");
+        if (slots[folder.count]) {
+          slots[folder.count].classList.add("drop-target-slot");
+        }
+      }
+    } else {
+      dragState.targetScale = 1.045;
+      elDropIndicator.style.left = (drop.lineX - 1.5) + "px";
+      elDropIndicator.style.top = drop.lineTop + "px";
+      elDropIndicator.style.height = drop.lineHeight + "px";
+      elDropIndicator.classList.remove("hidden");
+    }
+  }
+
+  function currentGhostPose(d) {
+    return {
+      cx: d.x + d.baseW * 0.5,
+      cy: d.y + d.baseH * 0.5,
+      baseW: d.baseW,
+      baseH: d.baseH,
+      scale: d.scale,
+      rot: d.rot
+    };
+  }
+
+  function flyGhostBack(d) {
+    const scope = scopeKeyFor(d.fromFolderId);
+    const key = d.kind + ":" + d.id;
+    const pose = currentGhostPose(d);
+    launchCardFlight({
+      ghostEl: d.ghostEl,
+      scope,
+      targetKey: key,
+      startCx: pose.cx,
+      startCy: pose.cy,
+      baseW: pose.baseW,
+      baseH: pose.baseH,
+      startScale: pose.scale,
+      startRot: pose.rot,
+      isCancel: true,
+      fadeBehindModal: false
+    });
+  }
+
+  function cancelActiveDrag() {
+    pendingPtr = null;
+    if (!dragState) return;
+    const d = dragState;
+    dragState = null;
+    clearDropMarkers();
+    elFolderBackdrop.classList.remove("drag-outside");
+    document.body.classList.remove("is-dragging");
+    suppressClickUntil = performance.now() + 260;
+    flyGhostBack(d);
+  }
+
+  function finishPointerDrag(clientX, clientY) {
+    if (!dragState) return;
+    updatePointerDropTarget(clientX, clientY);
+    const d = dragState;
+    const drop = activeDrop;
+    const ghostPose = currentGhostPose(d);
+
+    dragState = null;
+    suppressClickUntil = performance.now() + 260;
+    document.body.classList.remove("is-dragging");
+    elFolderBackdrop.classList.remove("drag-outside");
+    clearDropMarkers();
+
+    if (!drop || drop.mode === "noop") {
+      flyGhostBack(d);
+      return;
+    }
+
+    if (drop.mode === "out-of-folder" && d.kind === "tile" && d.fromFolderId != null) {
+      const oldFolderRects = captureGridRects(d.gridEl);
+      const oldMainRects = captureGridRects(elGrid);
+      const vacatedCenter = oldFolderRects.get("tile:" + d.id) || null;
+      const animObj = {
+        type: "out-of-folder",
+        tileId: d.id,
+        fromFolderId: d.fromFolderId,
+        ghostEl: d.ghostEl,
+        ghostPose,
+        oldFolderRects,
+        oldMainRects,
+        vacatedCenter
+      };
+      pendingAnim = animObj;
+      sendIpc("move_item", {
+        kind: "tile",
+        id: d.id,
+        from_folder_id: d.fromFolderId,
+        to_folder_id: null,
+        to_index: null
+      }).then((resp) => {
+        if (pendingAnim === animObj && (!resp || !resp.ok)) {
+          pendingAnim = null;
+          flyGhostBack(d);
+        }
+      });
+      return;
+    }
+
+    if (drop.mode === "into" && d.kind === "tile") {
+      const folder = findFolderById(drop.folderId);
+      if (!folder) {
+        flyGhostBack(d);
+        return;
+      }
+      if (folder.locked) {
+        // Возвращаем карточку на место на время ввода PIN, а после разблокировки
+        // красиво запускаем перелёт из её ячейки прямо в мини-окошко папки
+        flyGhostBack(d);
+        const tileId = d.id;
+        const fromFolderId = d.fromFolderId;
+        openPinModal({
+          targetKind: "folder",
+          id: folder.id,
+          folderId: null,
+          pinLen: folder.pin_len || 0,
+          purpose: "drop",
+          title: folder.title,
+          subtitle: tr().pinPromptDrop,
+          onUnlocked: async () => {
+            finishFlightsForKey("main", "tile:" + tileId);
+            const tileCard = findCardInGrid(elGrid, "tile:" + tileId);
+            const freshTile = findItemFresh("tile", tileId, null) || d.item;
+            const freshFolder = findFolderById(folder.id);
+            let animObj = null;
+            if (tileCard && freshFolder) {
+              const oldRects = captureGridRects(elGrid);
+              const tRect = tileCard.getBoundingClientRect();
+              const launchGhost = createDragGhost(tileCard, tRect);
+              animObj = {
+                type: "into-folder",
+                tileItem: freshTile,
+                tileId,
+                folderId: folder.id,
+                prevCount: freshFolder.count || 0,
+                ghostEl: launchGhost,
+                ghostPose: {
+                  cx: tRect.left + tRect.width * 0.5,
+                  cy: tRect.top + tRect.height * 0.5,
+                  baseW: tRect.width,
+                  baseH: tRect.height,
+                  scale: 1.0,
+                  rot: 0
+                },
+                oldRects,
+                vacatedCenter: oldRects.get("tile:" + tileId) || null
+              };
+              pendingAnim = animObj;
+            }
+            const resp = await sendIpc("move_item", {
+              kind: "tile",
+              id: tileId,
+              from_folder_id: fromFolderId,
+              to_folder_id: folder.id,
+              to_index: null
+            });
+            if (animObj && pendingAnim === animObj && (!resp || !resp.ok)) {
+              pendingAnim = null;
+              if (animObj.ghostEl && animObj.ghostEl.parentNode) animObj.ghostEl.remove();
+            }
+            sendIpc("lock_item", { target_kind: "folder", id: folder.id });
+          }
+        });
+        return;
+      }
+
+      const oldRects = captureGridRects(elGrid);
+      const vacatedCenter = oldRects.get("tile:" + d.id) || null;
+      const animObj = {
+        type: "into-folder",
+        tileItem: d.item,
+        tileId: d.id,
+        folderId: folder.id,
+        prevCount: folder.count || 0,
+        ghostEl: d.ghostEl,
+        ghostPose,
+        oldRects,
+        vacatedCenter
+      };
+      pendingAnim = animObj;
+      sendIpc("move_item", {
+        kind: "tile",
+        id: d.id,
+        from_folder_id: d.fromFolderId,
+        to_folder_id: folder.id,
+        to_index: null
+      }).then((resp) => {
+        if (pendingAnim === animObj && (!resp || !resp.ok)) {
+          pendingAnim = null;
+          flyGhostBack(d);
+        }
+      });
+      return;
+    }
+
+    if (drop.mode === "reorder") {
+      const oldRects = captureGridRects(d.gridEl);
+      const vacatedCenter = oldRects.get(d.kind + ":" + d.id) || null;
+      const animObj = {
+        type: "reorder",
+        kind: d.kind,
+        id: d.id,
+        folderId: d.fromFolderId,
+        ghostEl: d.ghostEl,
+        ghostPose,
+        oldRects,
+        vacatedCenter
+      };
+      pendingAnim = animObj;
+      sendIpc("move_item", {
+        kind: d.kind,
+        id: d.id,
+        from_folder_id: d.fromFolderId,
+        to_folder_id: d.fromFolderId,
+        to_index: drop.targetIdx
+      }).then((resp) => {
+        if (pendingAnim === animObj && (!resp || !resp.ok)) {
+          pendingAnim = null;
+          flyGhostBack(d);
+        }
+      });
+      return;
+    }
+
+    flyGhostBack(d);
+  }
+
+  function buildAddTile(folderId) {
+    const add = document.createElement("button");
+    add.type = "button";
+    add.className = "tile tile-add";
+    add.dataset.key = "add";
+    add.draggable = false;
+    add.title = folderId != null ? tr().addTile : tr().add;
+
+    const plus = document.createElement("div");
+    plus.className = "tile-add-plus";
+    plus.appendChild(svgEl(SVG.plus));
+    add.appendChild(plus);
+
+    const lab = document.createElement("div");
+    lab.className = "tile-add-label";
+    lab.textContent = tr().add;
+    add.appendChild(lab);
+
+    add.addEventListener("click", () => {
+      hideContextMenu();
+      openEditorModal({ mode: "create", kind: "tile", folderId });
+    });
+    return add;
+  }
+
+  function renderMainGrid() {
+    elGrid.innerHTML = "";
+    const items = state.items || [];
+    if (items.length === 0) {
+      elGrid.classList.add("hidden");
+      renderEmptyState();
+      elEmpty.classList.remove("hidden");
+      return;
+    }
+
+    elEmpty.classList.add("hidden");
+    elGrid.classList.remove("hidden");
+    items.forEach((item, idx) => {
+      elGrid.appendChild(buildTileCard(item, idx, null));
+    });
+    elGrid.appendChild(buildAddTile(null));
+  }
+
+  function renderEmptyState() {
+    const t = tr();
+    elEmpty.innerHTML = "";
+    const h = document.createElement("div");
+    h.className = "empty-title";
+    h.textContent = t.emptyTitle;
+    const p = document.createElement("div");
+    p.className = "empty-sub";
+    p.textContent = t.emptySub;
+    const acts = document.createElement("div");
+    acts.className = "empty-actions";
+
+    const b1 = document.createElement("button");
+    b1.type = "button";
+    b1.className = "btn btn-primary";
+    b1.append(svgEl(SVG.plus), document.createTextNode(t.addTile));
+    b1.addEventListener("click", () => openEditorModal({ mode: "create", kind: "tile", folderId: null }));
+
+    const b2 = document.createElement("button");
+    b2.type = "button";
+    b2.className = "btn";
+    b2.append(svgEl(SVG.folder), document.createTextNode(t.addFolder));
+    b2.addEventListener("click", () => openEditorModal({ mode: "create", kind: "folder", folderId: null }));
+
+    acts.append(b1, b2);
+    elEmpty.append(h, p, acts);
+  }
+
+  // ── Открытие плиток и папок ──
+  function handleOpenTile(item, folderId, newTab) {
+    if (item.locked) {
+      openPinModal({
+        targetKind: "tile",
+        id: item.id,
+        folderId,
+        pinLen: item.pin_len || 0,
+        purpose: "open",
+        newTab,
+        title: item.title,
+        subtitle: tr().pinPromptOpenTile
+      });
+      return;
+    }
+    sendIpc("open_url", {
+      item_id: item.id,
+      folder_id: folderId,
+      new_tab: !!newTab
+    });
+  }
+
+  function openFolderWithAnim(folderId, verifiedPin) {
+    finishFolderDiveFor(folderId);
+    if (folderAnim) {
+      completeFolderAnim(folderAnim, true);
+    }
+    const folder = findFolderById(folderId);
+    if (!folder || folder.locked) return;
+
+    openFolderId = folderId;
+    openFolderVerifiedPin = verifiedPin || null;
+    renderOpenFolder();
+
+    const modal = elFolderBackdrop.querySelector(".folder-modal");
+    const fc = findCardInGrid(elGrid, "folder:" + folderId);
+    const previewEl = fc ? fc.querySelector(".folder-preview") : null;
+    if (!modal || !previewEl) {
+      syncSourceFolderPreviewHidden();
+      return;
+    }
+
+    const anim = buildFolderMorphAnim({
+      folderId,
+      folder,
+      dir: "open",
+      modal,
+      previewEl,
+      verifiedPin,
+      lockOnClose: !!folder.has_pin
+    });
+    if (!anim) {
+      syncSourceFolderPreviewHidden();
+      return;
+    }
+
+    folderAnim = anim;
+    modal.style.visibility = "hidden";
+    elFolderBackdrop.style.opacity = "0";
+    elFolderBackdrop.style.pointerEvents = "";
+    syncSourceFolderPreviewHidden();
+    updateFolderAnimVisuals(anim);
+    ensureAnimLoop();
+  }
+
+  function handleOpenFolder(folder) {
+    if (folderAnim && folderAnim.dir === "close" && folderAnim.folderId === folder.id && !folder.locked) {
+      openFolderId = folder.id;
+      renderedOpenFolderId = folder.id;
+      openFolderVerifiedPin = folderAnim.verifiedPin;
+      folderAnim.dir = "open";
+      folderAnim.target = 1;
+      folderAnim.omega = FOLDER_OPEN_OMEGA * animSpeed();
+      folderAnim.zeta = FOLDER_OPEN_ZETA;
+      folderAnim.shellEl.style.pointerEvents = "auto";
+      elFolderBackdrop.style.pointerEvents = "";
+      if (!elFolderBackdrop.querySelector(".folder-modal")) {
+        renderOpenFolder();
+      }
+      syncSourceFolderPreviewHidden();
+      ensureAnimLoop();
+      return;
+    }
+    if (folderAnim) {
+      completeFolderAnim(folderAnim, true);
+    }
+    if (folder.locked) {
+      openPinModal({
+        targetKind: "folder",
+        id: folder.id,
+        folderId: null,
+        pinLen: folder.pin_len || 0,
+        purpose: "open",
+        title: folder.title,
+        subtitle: tr().pinPromptOpenFolder,
+        onUnlocked: (pinValue) => {
+          openFolderWithAnim(folder.id, pinValue);
+        }
+      });
+      return;
+    }
+    openFolderWithAnim(folder.id, null);
+  }
+
+  function findFolderById(fid) {
+    return (state.items || []).find((it) => it.kind === "folder" && it.id === fid) || null;
+  }
+
+  function renderOpenFolder() {
+    if (openFolderId == null) {
+      if (folderAnim && folderAnim.dir === "close") {
+        const closingFolder = findFolderById(folderAnim.folderId);
+        if (!closingFolder || closingFolder.locked) {
+          completeFolderAnim(folderAnim, true);
+        }
+        return;
+      }
+      renderedOpenFolderId = null;
+      elFolderBackdrop.classList.add("hidden");
+      elFolderBackdrop.classList.remove("drag-outside");
+      elFolderBackdrop.style.opacity = "";
+      elFolderBackdrop.style.pointerEvents = "";
+      elFolderBackdrop.innerHTML = "";
+      return;
+    }
+    const folder = findFolderById(openFolderId);
+    if (!folder || folder.locked) {
+      if (folderAnim) {
+        if (folderAnim.shellEl && folderAnim.shellEl.parentNode) folderAnim.shellEl.remove();
+        folderAnim = null;
+      }
+      openFolderId = null;
+      renderedOpenFolderId = null;
+      openFolderVerifiedPin = null;
+      elFolderBackdrop.classList.add("hidden");
+      elFolderBackdrop.classList.remove("drag-outside");
+      elFolderBackdrop.style.opacity = "";
+      elFolderBackdrop.style.pointerEvents = "";
+      elFolderBackdrop.innerHTML = "";
+      return;
+    }
+
+    const t = tr();
+    const isUpdate = renderedOpenFolderId === folder.id;
+    renderedOpenFolderId = folder.id;
+    elFolderBackdrop.classList.remove("hidden");
+    elFolderBackdrop.innerHTML = "";
+
+    const modal = document.createElement("div");
+    modal.className = "modal folder-modal" + (isUpdate ? " no-pop" : "");
+    if (folderAnim && folderAnim.dir === "open" && folderAnim.folderId === folder.id) {
+      modal.style.visibility = "hidden";
+    }
+    modal.addEventListener("click", (ev) => ev.stopPropagation());
+
+    const head = document.createElement("div");
+    head.className = "modal-head";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "modal-title-wrap";
+    const fIco = svgEl(SVG.folder);
+    fIco.style.width = "19px";
+    fIco.style.height = "19px";
+    fIco.style.color = folder.color || "#9F8FE0";
+    fIco.style.flexShrink = "0";
+    const titleEl = document.createElement("div");
+    titleEl.className = "modal-title";
+    titleEl.textContent = folder.title;
+    const badge = document.createElement("div");
+    badge.className = "modal-badge";
+    badge.textContent = t.itemsCount(folder.count || 0);
+    titleWrap.append(fIco, titleEl, badge);
+
+    const headActs = document.createElement("div");
+    headActs.className = "modal-head-actions";
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "btn";
+    addBtn.style.height = "30px";
+    addBtn.style.padding = "0 10px";
+    addBtn.style.fontSize = "12px";
+    addBtn.append(svgEl(SVG.plus), document.createTextNode(t.add));
+    addBtn.addEventListener("click", () => openEditorModal({ mode: "create", kind: "tile", folderId: folder.id }));
+    headActs.appendChild(addBtn);
+
+    if ((folder.children || []).length > 0) {
+      const openAllBtn = document.createElement("button");
+      openAllBtn.type = "button";
+      openAllBtn.className = "icon-btn";
+      openAllBtn.title = t.openAll;
+      openAllBtn.appendChild(svgEl(SVG.ext));
+      openAllBtn.addEventListener("click", () => sendIpc("open_folder_all", { folder_id: folder.id }));
+      headActs.appendChild(openAllBtn);
+    }
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "icon-btn";
+    editBtn.title = t.edit;
+    editBtn.appendChild(svgEl(SVG.edit));
+    editBtn.addEventListener("click", () => openEditorModal({
+      mode: "edit",
+      kind: "folder",
+      item: folder,
+      folderId: null,
+      verifiedPin: openFolderVerifiedPin,
+      lockOnClose: false
+    }));
+    headActs.appendChild(editBtn);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "icon-btn";
+    closeBtn.title = t.cancel;
+    closeBtn.appendChild(svgEl(SVG.close));
+    closeBtn.addEventListener("click", () => closeFolderModal());
+    headActs.appendChild(closeBtn);
+
+    head.append(titleWrap, headActs);
+    modal.appendChild(head);
+
+    const grid = document.createElement("div");
+    grid.className = "folder-grid";
+    const children = folder.children || [];
+    if (children.length === 0) {
+      const hint = document.createElement("div");
+      hint.className = "folder-empty-hint";
+      hint.textContent = t.folderEmpty;
+      grid.appendChild(hint);
+    } else {
+      children.forEach((ch, idx) => {
+        grid.appendChild(buildTileCard(ch, idx, folder.id));
+      });
+    }
+    grid.appendChild(buildAddTile(folder.id));
+
+    modal.appendChild(grid);
+
+    const banner = document.createElement("div");
+    banner.className = "drag-out-banner";
+    banner.textContent = t.dropOutsideHint;
+
+    elFolderBackdrop.append(modal, banner);
+  }
+
+  function closeFolderModal(immediate) {
+    if (dragState) cancelActiveDrag();
+
+    // Прерывание текущего раскрытия — плавно разворачиваем анимацию обратно в мини-окошко
+    if (folderAnim && folderAnim.dir === "open") {
+      const fid = folderAnim.folderId;
+      const folder = findFolderById(fid);
+      const hadPin = !!(folder && folder.has_pin);
+      if (immediate) {
+        if (folderAnim.shellEl && folderAnim.shellEl.parentNode) folderAnim.shellEl.remove();
+        folderAnim = null;
+        openFolderId = null;
+        renderedOpenFolderId = null;
+        openFolderVerifiedPin = null;
+        elFolderBackdrop.classList.add("hidden");
+        elFolderBackdrop.classList.remove("drag-outside");
+        elFolderBackdrop.style.opacity = "";
+        elFolderBackdrop.style.pointerEvents = "";
+        elFolderBackdrop.innerHTML = "";
+        syncSourceFolderPreviewHidden();
+        if (hadPin) sendIpc("lock_item", { target_kind: "folder", id: fid });
+        return;
+      }
+      folderAnim.verifiedPin = openFolderVerifiedPin;
+      folderAnim.lockOnClose = hadPin;
+      openFolderId = null;
+      renderedOpenFolderId = null;
+      openFolderVerifiedPin = null;
+      folderAnim.dir = "close";
+      folderAnim.target = 0;
+      folderAnim.omega = FOLDER_CLOSE_OMEGA * animSpeed();
+      folderAnim.zeta = FOLDER_CLOSE_ZETA;
+      folderAnim.shellEl.style.pointerEvents = "none";
+      elFolderBackdrop.style.pointerEvents = "none";
+      ensureAnimLoop();
+      return;
+    }
+
+    if (folderAnim && folderAnim.dir === "close") {
+      if (immediate) completeFolderAnim(folderAnim, true);
+      return;
+    }
+
+    const fid = openFolderId;
+    if (fid == null) return;
+    const folder = findFolderById(fid);
+    const hadPin = !!(folder && folder.has_pin);
+    const savedPin = openFolderVerifiedPin;
+
+    if (!immediate && folder) {
+      clearScopeAnimations("f" + fid);
+      const modal = elFolderBackdrop.querySelector(".folder-modal");
+      const fc = findCardInGrid(elGrid, "folder:" + fid);
+      const previewEl = fc ? fc.querySelector(".folder-preview") : null;
+      if (modal && previewEl) {
+        const anim = buildFolderMorphAnim({
+          folderId: fid,
+          folder,
+          dir: "close",
+          modal,
+          previewEl,
+          verifiedPin: savedPin,
+          lockOnClose: hadPin
+        });
+        if (anim) {
+          folderAnim = anim;
+          openFolderId = null;
+          renderedOpenFolderId = null;
+          openFolderVerifiedPin = null;
+          modal.style.visibility = "hidden";
+          elFolderBackdrop.classList.remove("drag-outside");
+          elFolderBackdrop.style.opacity = "1";
+          elFolderBackdrop.style.pointerEvents = "none";
+          syncSourceFolderPreviewHidden();
+          updateFolderAnimVisuals(anim);
+          ensureAnimLoop();
+          return;
+        }
+      }
+    }
+
+    openFolderId = null;
+    renderedOpenFolderId = null;
+    openFolderVerifiedPin = null;
+    elFolderBackdrop.classList.add("hidden");
+    elFolderBackdrop.classList.remove("drag-outside");
+    elFolderBackdrop.style.opacity = "";
+    elFolderBackdrop.style.pointerEvents = "";
+    elFolderBackdrop.innerHTML = "";
+    syncSourceFolderPreviewHidden();
+    if (hadPin) {
+      sendIpc("lock_item", { target_kind: "folder", id: fid });
+    }
+  }
+
+  // Глобальные обработчики перетаскивания на Pointer Events
+  window.addEventListener("pointermove", (ev) => {
+    if (pendingPtr && ev.pointerId === pendingPtr.pointerId) {
+      if ((ev.buttons & 1) === 0) {
+        pendingPtr = null;
+        return;
+      }
+      if (Math.hypot(ev.clientX - pendingPtr.startX, ev.clientY - pendingPtr.startY) >= DRAG_THRESHOLD_PX) {
+        const ptr = pendingPtr;
+        pendingPtr = null;
+        startPointerDrag(ptr, ev.clientX, ev.clientY);
+      }
+      return;
+    }
+
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    if ((ev.buttons & 1) === 0) {
+      finishPointerDrag(ev.clientX, ev.clientY);
+      return;
+    }
+
+    const now = performance.now();
+    const dtMs = Math.max(4, now - dragState.lastPtrTime);
+    const vx = (ev.clientX - dragState.lastPtrX) / (dtMs / 1000);
+    dragState.targetRot = clamp(vx * 0.0055, -5.5, 5.5);
+    dragState.lastPtrX = ev.clientX;
+    dragState.lastPtrY = ev.clientY;
+    dragState.lastPtrTime = now;
+    dragState.x = ev.clientX - dragState.grabOx;
+    dragState.y = ev.clientY - dragState.grabOy;
+    dragState.cx = dragState.x + dragState.baseW * 0.5;
+    dragState.cy = dragState.y + dragState.baseH * 0.5;
+    applyDragGhostTransform(dragState);
+    updatePointerDropTarget(ev.clientX, ev.clientY);
+  });
+
+  window.addEventListener("pointerup", (ev) => {
+    if (pendingPtr && ev.pointerId === pendingPtr.pointerId) {
+      pendingPtr = null;
+      return;
+    }
+    if (dragState && ev.pointerId === dragState.pointerId) {
+      finishPointerDrag(ev.clientX, ev.clientY);
+    }
+  });
+
+  window.addEventListener("pointercancel", (ev) => {
+    if (pendingPtr && ev.pointerId === pendingPtr.pointerId) {
+      pendingPtr = null;
+    }
+    if (dragState && ev.pointerId === dragState.pointerId) {
+      cancelActiveDrag();
+    }
+  });
+
+  window.addEventListener("blur", () => {
+    if (dragState || pendingPtr) cancelActiveDrag();
+  });
+
+  window.addEventListener("resize", () => {
+    if (dragState) cancelActiveDrag();
+    clearAllAnimations();
+  });
+
+  window.addEventListener("scroll", () => {
+    if (dragState) updatePointerDropTarget(dragState.lastPtrX, dragState.lastPtrY);
+  }, { passive: true });
+
+  elFolderBackdrop.addEventListener("click", () => {
+    if (performance.now() < suppressClickUntil) return;
+    closeFolderModal();
+  });
+
+  // ── Контекстное меню (только ПКМ) ──
+  function hideContextMenu() {
+    elCtx.classList.add("hidden");
+    elCtx.innerHTML = "";
+  }
+
+  function showContextMenu(x, y, item, folderId) {
+    if (folderAnim && folderAnim.dir === "close") {
+      completeFolderAnim(folderAnim, true);
+    }
+    const t = tr();
+    const isFolder = item.kind === "folder";
+    elCtx.innerHTML = "";
+
+    const addEntry = (iconMarkup, label, onClick, danger) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ctx-item" + (danger ? " danger" : "");
+      btn.append(svgEl(iconMarkup), document.createTextNode(label));
+      btn.addEventListener("click", () => {
+        hideContextMenu();
+        onClick();
+      });
+      elCtx.appendChild(btn);
+    };
+
+    const addSep = () => {
+      const sep = document.createElement("div");
+      sep.className = "ctx-sep";
+      elCtx.appendChild(sep);
+    };
+
+    if (isFolder) {
+      addEntry(SVG.folder, t.openFolder, () => handleOpenFolder(item));
+      if ((item.count || 0) > 0) {
+        addEntry(SVG.ext, t.openAll, () => {
+          if (item.locked) {
+            openPinModal({
+              targetKind: "folder",
+              id: item.id,
+              folderId: null,
+              pinLen: item.pin_len || 0,
+              purpose: "open_all",
+              title: item.title,
+              subtitle: t.pinPromptOpenAll
+            });
+          } else {
+            sendIpc("open_folder_all", { folder_id: item.id });
+          }
+        });
+      }
+      addSep();
+    }
+
+    addEntry(SVG.edit, t.edit, () => {
+      if (item.locked) {
+        openPinModal({
+          targetKind: item.kind,
+          id: item.id,
+          folderId,
+          pinLen: item.pin_len || 0,
+          purpose: "edit",
+          title: item.title,
+          subtitle: t.pinPromptEdit,
+          onUnlocked: (pinValue) => {
+            const fresh = findItemFresh(item.kind, item.id, folderId);
+            if (fresh) {
+              openEditorModal({
+                mode: "edit",
+                kind: item.kind,
+                item: fresh,
+                folderId,
+                verifiedPin: pinValue,
+                lockOnClose: true
+              });
+            }
+          }
+        });
+      } else {
+        openEditorModal({
+          mode: "edit",
+          kind: item.kind,
+          item,
+          folderId,
+          verifiedPin: isFolder && openFolderId === item.id ? openFolderVerifiedPin : null,
+          lockOnClose: false
+        });
+      }
+    });
+
+    if (!isFolder && folderId != null) {
+      addEntry(SVG.out, t.moveToRoot, () => {
+        sendIpc("move_item", {
+          kind: "tile",
+          id: item.id,
+          from_folder_id: folderId,
+          to_folder_id: null,
+          to_index: null
+        });
+      });
+    }
+
+    addSep();
+
+    addEntry(SVG.trash, t.del, () => {
+      const proceedDelete = () => {
+        if (isFolder && (item.count || 0) > 0) {
+          openDeleteFolderModal(item);
+        } else if (isFolder) {
+          if (openFolderId === item.id) closeFolderModal(true);
+          sendIpc("delete_folder", { id: item.id, keep_children: false });
+        } else {
+          sendIpc("delete_tile", { id: item.id, folder_id: folderId });
+        }
+      };
+
+      if (item.locked) {
+        openPinModal({
+          targetKind: item.kind,
+          id: item.id,
+          folderId,
+          pinLen: item.pin_len || 0,
+          purpose: "delete",
+          title: item.title,
+          subtitle: t.pinPromptDelete,
+          onUnlocked: proceedDelete
+        });
+      } else {
+        proceedDelete();
+      }
+    }, true);
+
+    elCtx.classList.remove("hidden");
+    const mw = elCtx.offsetWidth || 200;
+    const mh = elCtx.offsetHeight || 120;
+    const px = Math.max(8, Math.min(x, window.innerWidth - mw - 8));
+    const py = Math.max(8, Math.min(y, window.innerHeight - mh - 8));
+    elCtx.style.left = px + "px";
+    elCtx.style.top = py + "px";
+  }
+
+  function findItemFresh(kind, id, folderId) {
+    if (kind === "folder") return findFolderById(id);
+    if (folderId != null) {
+      const f = findFolderById(folderId);
+      return f && f.children ? f.children.find((c) => c.id === id) || null : null;
+    }
+    return (state.items || []).find((it) => it.kind === "tile" && it.id === id) || null;
+  }
+
+  // ── Закрытие верхней модалки ──
+  function closeTopModal(runCancelHook) {
+    const cancelHook = activeModalCancel;
+    activeModalCancel = null;
+    elModalBackdrop.classList.add("hidden");
+    elModalBackdrop.innerHTML = "";
+    if (runCancelHook && typeof cancelHook === "function") {
+      cancelHook();
+    }
+  }
+
+  // ── Модалка ввода PIN (единый дизайн с точками, автовходом и посимвольным стиранием для плиток и папок) ──
+  function openPinModal(opts) {
+    const t = tr();
+    activeModalCancel = null;
+    elModalBackdrop.classList.remove("hidden");
+    elModalBackdrop.innerHTML = "";
+
+    const knownLen = opts.pinLen || 0;
+    const isDynamic = knownLen === 0;
+
+    const modal = document.createElement("div");
+    modal.className = "modal pin-modal";
+    modal.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      focusInput();
+    });
+
+    const ico = document.createElement("div");
+    ico.className = "pin-hero-ico";
+    ico.appendChild(svgEl(SVG.lock));
+
+    const title = document.createElement("div");
+    title.className = "pin-modal-title";
+    title.textContent = opts.title || t.pinLabel;
+
+    const sub = document.createElement("div");
+    sub.className = "pin-modal-sub";
+    sub.textContent = opts.subtitle || t.pinPromptOpenTile;
+
+    const form = document.createElement("form");
+    const input = document.createElement("input");
+    input.type = "password";
+    input.autocomplete = "off";
+    input.className = "pin-hidden-input";
+    input.maxLength = knownLen > 0 ? knownLen : 32;
+
+    const dotsWrap = document.createElement("div");
+    dotsWrap.className = "pin-dots";
+    let dotEls = [];
+
+    function ensureDotSlots(count) {
+      dotsWrap.classList.toggle("compact", count > 6);
+      while (dotEls.length < count) {
+        const slot = document.createElement("div");
+        slot.className = "pin-dot";
+        const fill = document.createElement("div");
+        fill.className = "pin-dot-fill";
+        slot.appendChild(fill);
+        dotsWrap.appendChild(slot);
+        dotEls.push(slot);
+      }
+      while (dotEls.length > count) {
+        const last = dotEls.pop();
+        if (last) last.remove();
+      }
+    }
+
+    ensureDotSlots(isDynamic ? 4 : knownLen);
+    form.append(input, dotsWrap);
+
+    const errEl = document.createElement("div");
+    errEl.className = "form-error";
+    errEl.style.textAlign = "center";
+    errEl.style.marginTop = "6px";
+
+    const foot = document.createElement("div");
+    foot.className = "modal-foot";
+    foot.style.justifyContent = "center";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn";
+    cancelBtn.textContent = t.cancel;
+    cancelBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      closeTopModal(true);
+    });
+    foot.appendChild(cancelBtn);
+    form.append(errEl, foot);
+
+    let busy = false;
+    let closed = false;
+    let dynamicTimer = null;
+    activeModalCancel = () => {
+      closed = true;
+      if (dynamicTimer) clearTimeout(dynamicTimer);
+    };
+
+    function focusInput() {
+      if (!closed) input.focus();
+    }
+
+    function syncDots(len) {
+      if (isDynamic) {
+        ensureDotSlots(Math.max(4, len));
+      }
+      for (let i = 0; i < dotEls.length; i++) {
+        dotEls[i].classList.remove("erasing");
+        dotEls[i].classList.toggle("filled", i < len);
+        dotEls[i].classList.toggle("active", !busy && i === len);
+      }
+    }
+
+    function animateEraseOneByOne(totalChars) {
+      return new Promise((resolve) => {
+        const stepDelay = totalChars <= 6 ? 48 : 34;
+        let remain = totalChars;
+        setTimeout(function eraseStep() {
+          if (closed) {
+            resolve();
+            return;
+          }
+          if (remain <= 0) {
+            input.value = "";
+            setTimeout(resolve, 90);
+            return;
+          }
+          remain -= 1;
+          input.value = input.value.slice(0, remain);
+          if (dotEls[remain]) {
+            dotEls[remain].classList.remove("filled");
+            dotEls[remain].classList.add("erasing");
+          }
+          setTimeout(eraseStep, stepDelay);
+        }, 125);
+      });
+    }
+
+    async function verifyCurrentPin() {
+      if (busy || closed) return;
+      if (dynamicTimer) {
+        clearTimeout(dynamicTimer);
+        dynamicTimer = null;
+      }
+      const pin = input.value;
+      if (!pin.length) return;
+      busy = true;
+      errEl.textContent = "";
+      syncDots(pin.length);
+
+      const resp = await sendIpc("verify_pin", {
+        target_kind: opts.targetKind,
+        id: opts.id,
+        folder_id: opts.folderId != null ? opts.folderId : null,
+        pin,
+        purpose: opts.purpose,
+        new_tab: !!opts.newTab
+      });
+      if (closed) return;
+
+      if (resp && resp.ok) {
+        ico.classList.add("is-ok");
+        dotsWrap.classList.add("is-ok");
+        setTimeout(() => {
+          if (closed) return;
+          closeTopModal(false);
+          if (typeof opts.onUnlocked === "function") {
+            opts.onUnlocked(pin);
+          }
+        }, 85);
+        return;
+      }
+
+      // Неверный PIN: дрожание + плавное и быстрое стирание по одному символу
+      errEl.textContent = (resp && resp.error) || t.wrongPin;
+      ico.classList.add("is-err");
+      dotsWrap.classList.add("is-err");
+      modal.classList.remove("shake");
+      void modal.offsetWidth;
+      modal.classList.add("shake");
+
+      await animateEraseOneByOne(pin.length);
+      if (closed) return;
+
+      ico.classList.remove("is-err");
+      dotsWrap.classList.remove("is-err");
+      busy = false;
+      syncDots(0);
+      focusInput();
+    }
+
+    input.addEventListener("input", () => {
+      if (busy) {
+        input.value = input.value.slice(0, knownLen || 32);
+        return;
+      }
+      if (knownLen > 0 && input.value.length > knownLen) {
+        input.value = input.value.slice(0, knownLen);
+      }
+      if (dynamicTimer) {
+        clearTimeout(dynamicTimer);
+        dynamicTimer = null;
+      }
+      errEl.textContent = "";
+      syncDots(input.value.length);
+      if (knownLen > 0 && input.value.length === knownLen) {
+        verifyCurrentPin();
+      } else if (isDynamic && input.value.length >= 4) {
+        // Для старых записей без сохранённой длины проверяем автоматически после короткой паузы
+        dynamicTimer = setTimeout(() => {
+          dynamicTimer = null;
+          verifyCurrentPin();
+        }, 320);
+      }
+    });
+
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      if (!busy && input.value.length > 0) {
+        verifyCurrentPin();
+      }
+    });
+
+    modal.append(ico, title, sub, form);
+    elModalBackdrop.appendChild(modal);
+    syncDots(0);
+    setTimeout(focusInput, 10);
+  }
+
+  // ── Модалка создания / редактирования (PIN — простая строка ввода) ──
+  function openEditorModal(opts) {
+    const t = tr();
+    const isEdit = opts.mode === "edit";
+    let kind = opts.kind || "tile";
+    const item = opts.item || null;
+    const palette = state.palette || ["#9F8FE0", "#5CA8FF", "#4CD8E8", "#4ED68A", "#F4BE4F", "#F2825A", "#EC689A", "#9B95AB"];
+    let chosenColor = (item && item.color) || palette[0];
+    let urlVal = (item && item.url) || "";
+    let titleVal = (item && item.title) || "";
+    let selectedFolderId = opts.folderId != null ? opts.folderId : null;
+    const initialVerifiedPin = (isEdit && item && item.has_pin && typeof opts.verifiedPin === "string")
+      ? opts.verifiedPin
+      : "";
+    let pinVal = initialVerifiedPin;
+
+    // Если редактировали заблокированный элемент и отменили/закрыли — сразу снова блокируем его
+    activeModalCancel = () => {
+      if (isEdit && item && item.has_pin && opts.lockOnClose) {
+        sendIpc("lock_item", { target_kind: item.kind, id: item.id });
+      }
+    };
+
+    elModalBackdrop.classList.remove("hidden");
+
+    function renderForm() {
+      elModalBackdrop.innerHTML = "";
+      const modal = document.createElement("div");
+      modal.className = "modal";
+      modal.addEventListener("click", (ev) => ev.stopPropagation());
+
+      const head = document.createElement("div");
+      head.className = "modal-head";
+      const mt = document.createElement("div");
+      mt.className = "modal-title";
+      mt.textContent = isEdit
+        ? (kind === "folder" ? t.editFolderTitle : t.editTileTitle)
+        : t.createTitle;
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "icon-btn";
+      closeBtn.appendChild(svgEl(SVG.close));
+      closeBtn.addEventListener("click", () => closeTopModal(true));
+      head.append(mt, closeBtn);
+      modal.appendChild(head);
+
+      if (!isEdit && opts.folderId == null) {
+        const seg = document.createElement("div");
+        seg.className = "seg";
+        const bTile = document.createElement("button");
+        bTile.type = "button";
+        bTile.className = "seg-btn" + (kind === "tile" ? " active" : "");
+        bTile.textContent = t.tabTypeTile;
+        bTile.addEventListener("click", () => {
+          if (kind !== "tile") { kind = "tile"; renderForm(); }
+        });
+        const bFolder = document.createElement("button");
+        bFolder.type = "button";
+        bFolder.className = "seg-btn" + (kind === "folder" ? " active" : "");
+        bFolder.textContent = t.tabTypeFolder;
+        bFolder.addEventListener("click", () => {
+          if (kind !== "folder") { kind = "folder"; renderForm(); }
+        });
+        seg.append(bTile, bFolder);
+        modal.appendChild(seg);
+      }
+
+      const form = document.createElement("form");
+      let urlInput = null;
+      let titleInput = null;
+      let folderSelect = null;
+
+      if (kind === "tile") {
+        const fUrl = document.createElement("div");
+        fUrl.className = "field";
+        const lUrl = document.createElement("label");
+        lUrl.textContent = t.urlLabel;
+        urlInput = document.createElement("input");
+        urlInput.type = "text";
+        urlInput.className = "input";
+        urlInput.placeholder = t.urlPlaceholder;
+        urlInput.value = urlVal;
+        urlInput.addEventListener("input", () => { urlVal = urlInput.value; });
+        fUrl.append(lUrl, urlInput);
+        form.appendChild(fUrl);
+
+        const openTabs = state.open_tabs || [];
+        if (!isEdit && openTabs.length > 0) {
+          const wrap = document.createElement("div");
+          wrap.className = "open-tabs-wrap";
+          const lbl = document.createElement("div");
+          lbl.className = "open-tabs-label";
+          lbl.textContent = t.openTabsLabel;
+          const chips = document.createElement("div");
+          chips.className = "open-tabs-chips";
+          openTabs.forEach((ot) => {
+            const chip = document.createElement("button");
+            chip.type = "button";
+            chip.className = "tab-chip";
+            chip.textContent = ot.title || ot.host;
+            chip.title = ot.url;
+            chip.addEventListener("click", () => {
+              urlVal = ot.url;
+              urlInput.value = ot.url;
+              if (!titleInput.value.trim()) {
+                titleVal = ot.title || "";
+                titleInput.value = titleVal;
+              }
+            });
+            chips.appendChild(chip);
+          });
+          wrap.append(lbl, chips);
+          form.appendChild(wrap);
+        }
+      }
+
+      const fTitle = document.createElement("div");
+      fTitle.className = "field";
+      const lTitle = document.createElement("label");
+      lTitle.textContent = t.titleLabel;
+      titleInput = document.createElement("input");
+      titleInput.type = "text";
+      titleInput.className = "input";
+      titleInput.maxLength = 80;
+      titleInput.placeholder = kind === "folder" ? t.titleFolderPlaceholder : t.titleTilePlaceholder;
+      titleInput.value = titleVal;
+      titleInput.addEventListener("input", () => { titleVal = titleInput.value; });
+      fTitle.append(lTitle, titleInput);
+      form.appendChild(fTitle);
+
+      if (kind === "tile") {
+        const folders = (state.items || []).filter((it) => it.kind === "folder" && (!it.locked || it.id === selectedFolderId));
+        if (folders.length > 0) {
+          const fFol = document.createElement("div");
+          fFol.className = "field";
+          const lFol = document.createElement("label");
+          lFol.textContent = t.folderLabel;
+          folderSelect = document.createElement("select");
+          folderSelect.className = "select";
+          const optRoot = document.createElement("option");
+          optRoot.value = "";
+          optRoot.textContent = t.rootFolder;
+          folderSelect.appendChild(optRoot);
+          folders.forEach((fl) => {
+            const opt = document.createElement("option");
+            opt.value = String(fl.id);
+            opt.textContent = fl.title + (fl.has_pin ? " 🔒" : "");
+            folderSelect.appendChild(opt);
+          });
+          folderSelect.value = selectedFolderId != null ? String(selectedFolderId) : "";
+          folderSelect.addEventListener("change", () => {
+            selectedFolderId = folderSelect.value ? Number(folderSelect.value) : null;
+          });
+          fFol.append(lFol, folderSelect);
+          form.appendChild(fFol);
+        }
+      }
+
+      const fCol = document.createElement("div");
+      fCol.className = "field";
+      const lCol = document.createElement("label");
+      lCol.textContent = t.colorLabel;
+      const swatches = document.createElement("div");
+      swatches.className = "swatches";
+      palette.forEach((hex) => {
+        const sw = document.createElement("button");
+        sw.type = "button";
+        sw.className = "swatch" + (chosenColor.toUpperCase() === hex.toUpperCase() ? " active" : "");
+        sw.style.background = hex;
+        sw.addEventListener("click", () => {
+          chosenColor = hex;
+          swatches.querySelectorAll(".swatch").forEach((b) => b.classList.remove("active"));
+          sw.classList.add("active");
+        });
+        swatches.appendChild(sw);
+      });
+      fCol.append(lCol, swatches);
+      form.appendChild(fCol);
+
+      // Простая строка для PIN-кода: есть текст → PIN активен, пусто → PIN выключен
+      const fPin = document.createElement("div");
+      fPin.className = "field";
+      const lPin = document.createElement("label");
+      lPin.textContent = t.pinLabel;
+      const pinRow = document.createElement("div");
+      pinRow.className = "input-row";
+      const pinInput = document.createElement("input");
+      pinInput.type = "password";
+      pinInput.className = "input with-two-btns";
+      pinInput.maxLength = 32;
+      pinInput.autocomplete = "new-password";
+      pinInput.placeholder = t.pinPlaceholder;
+      pinInput.value = pinVal;
+
+      const pinActs = document.createElement("div");
+      pinActs.className = "input-actions";
+
+      const clearPinBtn = document.createElement("button");
+      clearPinBtn.type = "button";
+      clearPinBtn.className = "eye-btn" + (pinVal ? "" : " hidden");
+      clearPinBtn.appendChild(svgEl(SVG.close));
+      clearPinBtn.addEventListener("click", () => {
+        pinVal = "";
+        pinInput.value = "";
+        clearPinBtn.classList.add("hidden");
+        pinInput.focus();
+      });
+
+      const eyeBtn = document.createElement("button");
+      eyeBtn.type = "button";
+      eyeBtn.className = "eye-btn";
+      eyeBtn.appendChild(svgEl(SVG.eye));
+      eyeBtn.addEventListener("click", () => {
+        pinInput.type = pinInput.type === "password" ? "text" : "password";
+        pinInput.focus();
+      });
+
+      pinInput.addEventListener("input", () => {
+        pinVal = pinInput.value;
+        clearPinBtn.classList.toggle("hidden", !pinVal);
+      });
+
+      pinActs.append(clearPinBtn, eyeBtn);
+      pinRow.append(pinInput, pinActs);
+      const pinHint = document.createElement("div");
+      pinHint.className = "field-hint";
+      pinHint.textContent = t.pinHint;
+      fPin.append(lPin, pinRow, pinHint);
+      form.appendChild(fPin);
+
+      const errEl = document.createElement("div");
+      errEl.className = "form-error";
+      form.appendChild(errEl);
+
+      const foot = document.createElement("div");
+      foot.className = "modal-foot" + (isEdit ? " split" : "");
+
+      if (isEdit) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger";
+        delBtn.textContent = t.del;
+        delBtn.addEventListener("click", () => {
+          closeTopModal(false);
+          if (kind === "folder") {
+            if ((item.count || 0) > 0) openDeleteFolderModal(item);
+            else {
+              if (openFolderId === item.id) closeFolderModal(true);
+              sendIpc("delete_folder", { id: item.id, keep_children: false });
+            }
+          } else {
+            sendIpc("delete_tile", { id: item.id, folder_id: opts.folderId != null ? opts.folderId : null });
+          }
+        });
+        foot.appendChild(delBtn);
+      }
+
+      const rightBtns = document.createElement("div");
+      rightBtns.style.display = "flex";
+      rightBtns.style.gap = "8px";
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn";
+      cancelBtn.textContent = t.cancel;
+      cancelBtn.addEventListener("click", () => closeTopModal(true));
+
+      const okBtn = document.createElement("button");
+      okBtn.type = "submit";
+      okBtn.className = "btn btn-primary";
+      okBtn.textContent = isEdit ? t.save : t.create;
+
+      rightBtns.append(cancelBtn, okBtn);
+      foot.appendChild(rightBtns);
+      form.appendChild(foot);
+
+      let busy = false;
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        if (busy) return;
+        errEl.textContent = "";
+
+        const pinRaw = pinInput.value.trim();
+        let pinAction = "keep";
+        if (isEdit) {
+          const hadPin = !!(item && item.has_pin);
+          if (!pinRaw) {
+            pinAction = hadPin ? "clear" : "keep";
+          } else if (hadPin && initialVerifiedPin && pinRaw === initialVerifiedPin) {
+            pinAction = "keep";
+          } else {
+            pinAction = "set";
+          }
+        }
+
+        busy = true;
+        okBtn.disabled = true;
+        let resp;
+        if (!isEdit && kind === "tile") {
+          resp = await sendIpc("create_tile", {
+            title: titleInput.value,
+            url: urlInput.value,
+            color: chosenColor,
+            folder_id: selectedFolderId,
+            pin: pinRaw
+          });
+        } else if (!isEdit && kind === "folder") {
+          resp = await sendIpc("create_folder", {
+            title: titleInput.value,
+            color: chosenColor,
+            pin: pinRaw
+          });
+        } else if (isEdit && kind === "tile") {
+          resp = await sendIpc("update_tile", {
+            id: item.id,
+            folder_id: opts.folderId != null ? opts.folderId : null,
+            target_folder_id: selectedFolderId,
+            title: titleInput.value,
+            url: urlInput.value,
+            color: chosenColor,
+            pin_action: pinAction,
+            pin: pinRaw
+          });
+        } else {
+          resp = await sendIpc("update_folder", {
+            id: item.id,
+            title: titleInput.value,
+            color: chosenColor,
+            pin_action: pinAction,
+            pin: pinRaw
+          });
+        }
+        busy = false;
+        okBtn.disabled = false;
+
+        if (resp && resp.ok) {
+          if (isEdit && kind === "folder" && openFolderId === item.id) {
+            openFolderVerifiedPin = pinRaw || null;
+          }
+          // Если у отредактированного элемента есть PIN (и это не открытая сейчас папка) — сразу снова блокируем
+          const stillHasPin = !!pinRaw;
+          const keepOpenFolder = isEdit && kind === "folder" && openFolderId === item.id && pinAction === "keep";
+          closeTopModal(false);
+          if (isEdit && stillHasPin && !keepOpenFolder) {
+            sendIpc("lock_item", { target_kind: kind, id: item.id });
+          }
+        } else {
+          errEl.textContent = (resp && resp.error) || "Error";
+        }
+      });
+
+      modal.appendChild(form);
+      elModalBackdrop.appendChild(modal);
+      setTimeout(() => {
+        if (urlInput) urlInput.focus();
+        else if (titleInput) titleInput.focus();
+      }, 10);
+    }
+
+    renderForm();
+  }
+
+  // ── Подтверждение удаления непустой папки ──
+  function openDeleteFolderModal(folder) {
+    const t = tr();
+    activeModalCancel = () => {
+      if (folder.has_pin && openFolderId !== folder.id) {
+        sendIpc("lock_item", { target_kind: "folder", id: folder.id });
+      }
+    };
+    elModalBackdrop.classList.remove("hidden");
+    elModalBackdrop.innerHTML = "";
+
+    const modal = document.createElement("div");
+    modal.className = "modal";
+    modal.style.maxWidth = "420px";
+    modal.addEventListener("click", (ev) => ev.stopPropagation());
+
+    const head = document.createElement("div");
+    head.className = "modal-head";
+    const mt = document.createElement("div");
+    mt.className = "modal-title";
+    mt.textContent = t.deleteFolderTitle;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "icon-btn";
+    closeBtn.appendChild(svgEl(SVG.close));
+    closeBtn.addEventListener("click", () => closeTopModal(true));
+    head.append(mt, closeBtn);
+
+    const sub = document.createElement("div");
+    sub.style.color = "var(--text-dim)";
+    sub.style.fontSize = "13px";
+    sub.style.marginBottom = "18px";
+    sub.textContent = t.deleteFolderSub;
+
+    const foot = document.createElement("div");
+    foot.className = "modal-foot";
+    foot.style.flexWrap = "wrap";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn";
+    cancelBtn.textContent = t.cancel;
+    cancelBtn.addEventListener("click", () => closeTopModal(true));
+
+    const keepBtn = document.createElement("button");
+    keepBtn.type = "button";
+    keepBtn.className = "btn btn-primary";
+    keepBtn.textContent = t.deleteKeepChildren;
+    keepBtn.addEventListener("click", async () => {
+      if (openFolderId === folder.id) closeFolderModal(true);
+      await sendIpc("delete_folder", { id: folder.id, keep_children: true });
+      closeTopModal(false);
+    });
+
+    const delAllBtn = document.createElement("button");
+    delAllBtn.type = "button";
+    delAllBtn.className = "btn btn-danger";
+    delAllBtn.textContent = t.deleteWithChildren;
+    delAllBtn.addEventListener("click", async () => {
+      if (openFolderId === folder.id) closeFolderModal(true);
+      await sendIpc("delete_folder", { id: folder.id, keep_children: false });
+      closeTopModal(false);
+    });
+
+    foot.append(cancelBtn, keepBtn, delAllBtn);
+    modal.append(head, sub, foot);
+    elModalBackdrop.appendChild(modal);
+  }
+
+  // ── Глобальные события ──
+  elModalBackdrop.addEventListener("click", () => closeTopModal(true));
+
+  document.addEventListener("click", (ev) => {
+    if (!elCtx.classList.contains("hidden") && !elCtx.contains(ev.target)) {
+      hideContextMenu();
+    }
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      if (dragState || pendingPtr) {
+        cancelActiveDrag();
+      } else if (!elCtx.classList.contains("hidden")) {
+        hideContextMenu();
+      } else if (!elModalBackdrop.classList.contains("hidden")) {
+        closeTopModal(true);
+      } else if (openFolderId != null) {
+        closeFolderModal();
+      }
+    }
+  });
+
+  applyThemeSettings();
+  renderAll();
+})();
+</script>
 </body>
 </html>

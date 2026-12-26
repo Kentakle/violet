@@ -265,14 +265,19 @@ struct LayerTex {
 // ───────────────────────────── Текст ─────────────────────────────
 
 /// Шрифты грузим точечно (а не всю папку Fonts) — экономия памяти и времени старта.
-pub fn make_font_system() -> FontSystem {
+pub fn make_font_system_with_locale(locale: &str) -> FontSystem {
     let mut db = glyphon::fontdb::Database::new();
     let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
     for f in ["segoeui.ttf", "seguisb.ttf", "SegoeIcons.ttf", "segmdl2.ttf"] {
         let _ = db.load_font_file(format!("{dir}{f}"));
     }
     db.set_sans_serif_family("Segoe UI");
-    FontSystem::new_with_locale_and_db("ru-RU".into(), db)
+    FontSystem::new_with_locale_and_db(locale.into(), db)
+}
+
+#[cfg(test)]
+pub fn make_font_system() -> FontSystem {
+    make_font_system_with_locale("ru-RU")
 }
 
 /// Имя семейства иконок: Win11 — Segoe Fluent Icons, Win10 — Segoe MDL2 Assets.
@@ -855,7 +860,10 @@ impl Gfx {
         if self.layer.as_ref().is_some_and(|l| l.size.0 >= w && l.size.1 >= h) {
             return;
         }
-        let (w, h) = self.layer.as_ref().map_or((w, h), |l| (l.size.0.max(w), l.size.1.max(h)));
+        // Округляем высоту вверх шагом 256 px (в пределах окна), чтобы при плавном
+        // растяжении панели по вертикали не пересоздавать GPU-текстуру на каждом кадре.
+        let alloc_h = h.next_multiple_of(256).min(self.config.height.max(h));
+        let (w, h) = self.layer.as_ref().map_or((w, alloc_h), |l| (l.size.0.max(w), l.size.1.max(alloc_h)));
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("settings layer"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },

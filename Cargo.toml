@@ -1,6 +1,6 @@
 [package]
 name = "violet"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Violet — лёгкий браузер: интерфейс на Rust + GPU, страницы через WebView2"
 
@@ -13,11 +13,14 @@ wgpu = { version = "30", default-features = false, features = ["std", "parking_l
 glyphon = "0.12"
 # Движок страниц — системный WebView2
 wry = "0.58"
-# DWM: прячем окно, пока не отрисован первый кадр (без белой вспышки)
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+# DWM: прячем окно, пока не отрисован первый кадр (без белой вспышки); WinHTTP — скачивание CRX; Registry — автозапуск; CNG/DPAPI/WinRT Hello/Clipboard/Shell — менеджер паролей
+windows = { version = "0.62", features = ["Security_Credentials_UI", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 # Прямой доступ к WebView2 (уже тянется через wry): перехват хоткеев, когда фокус в странице
 webview2-com = "0.39"
 windows-core = "0.62"
+windows-future = "0.3"
+# Уже в дереве зависимостей (через glyphon/swash): распаковка Deflate в CRX/ZIP
+yazi = "0.2"
 arboard = { version = "3", default-features = false }
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "1.0"
