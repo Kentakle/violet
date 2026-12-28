@@ -9,6 +9,11 @@
 
 use std::path::PathBuf;
 
+use crate::context_menu::{
+    CONTEXT_MENU_RADIUS_MAX, CONTEXT_MENU_RADIUS_MIN, ContextMenuDensity, ContextMenuStyle,
+    PageMenuItem, PageMenuMode, TabMenuItem, format_page_menu_items, format_tab_menu_items,
+    parse_page_menu_items, parse_tab_menu_items,
+};
 use crate::hotkeys::{self, Action, HotkeyBindings};
 use crate::i18n::Lang;
 use crate::theme;
@@ -447,6 +452,8 @@ pub struct Settings {
     pub home_tile_labels: HomeTileLabels,
     /// Радиус скругления углов плиток на главной странице, px (0–28)
     pub home_tile_radius: u32,
+    /// Автоматически подбирать цвет акцента закреплённых плиток и папок по иконке сайта
+    pub home_auto_accent: bool,
     /// Уровень размытия (блюра) для защищённых PIN-кодом плиток и папок, 0–100 %
     pub home_pin_blur: u32,
 
@@ -469,6 +476,20 @@ pub struct Settings {
     pub clipboard_clear_secs: u32,
     /// Предлагать сохранить новый или обновлённый пароль после входа на сайт
     pub offer_save_passwords: bool,
+
+    // ── Контекстное меню (ПКМ) ──
+    /// Режим контекстного меню внутри веб-страницы (Violet / системное WebView2)
+    pub page_menu_mode: PageMenuMode,
+    /// Активные пункты контекстного меню страницы в порядке отображения
+    pub page_menu_items: Vec<PageMenuItem>,
+    /// Визуальные настройки контекстного меню страницы
+    pub page_menu_style: ContextMenuStyle,
+    /// Показывать контекстное меню по ПКМ на верхних вкладках
+    pub tab_menu_enabled: bool,
+    /// Активные пункты контекстного меню вкладок в порядке отображения
+    pub tab_menu_items: Vec<TabMenuItem>,
+    /// Визуальные настройки контекстного меню верхних вкладок
+    pub tab_menu_style: ContextMenuStyle,
 
     // ── Горячие клавиши ──
     /// Пользовательские сочетания клавиш (в `settings.ini` пишутся только отличия от умолчаний)
@@ -497,6 +518,7 @@ impl Default for Settings {
             home_tile_style: HomeTileStyle::Cards,
             home_tile_labels: HomeTileLabels::WithUrl,
             home_tile_radius: HOME_TILE_RADIUS_DEFAULT,
+            home_auto_accent: true,
             home_pin_blur: HOME_PIN_BLUR_DEFAULT,
             save_memory: true,
             tracking_prevention: TrackingPrevention::Balanced,
@@ -506,6 +528,12 @@ impl Default for Settings {
             vault_lock_minutes: 15,
             clipboard_clear_secs: 30,
             offer_save_passwords: true,
+            page_menu_mode: PageMenuMode::Violet,
+            page_menu_items: PageMenuItem::DEFAULTS.to_vec(),
+            page_menu_style: ContextMenuStyle::default(),
+            tab_menu_enabled: true,
+            tab_menu_items: TabMenuItem::DEFAULTS.to_vec(),
+            tab_menu_style: ContextMenuStyle::default(),
             hotkeys: HotkeyBindings::defaults(),
         }
     }
@@ -650,6 +678,7 @@ impl Settings {
                         s.home_tile_radius = n.clamp(HOME_TILE_RADIUS_MIN, HOME_TILE_RADIUS_MAX);
                     }
                 }
+                "home_auto_accent" => s.home_auto_accent = v != "false",
                 "home_pin_blur" => {
                     if let Ok(n) = v.parse::<u32>() {
                         s.home_pin_blur = n.min(HOME_PIN_BLUR_MAX);
@@ -674,6 +703,42 @@ impl Settings {
                 "clear_cookies_on_exit" => s.clear_cookies_on_exit = v == "true",
                 "save_history" => s.save_history = v != "false",
                 "clear_history_on_exit" => s.clear_history_on_exit = v == "true",
+                "page_menu_mode" => {
+                    if let Some(m) = PageMenuMode::from_key(v) {
+                        s.page_menu_mode = m;
+                    }
+                }
+                "page_menu_items" => s.page_menu_items = parse_page_menu_items(v),
+                "page_menu_density" => {
+                    if let Some(d) = ContextMenuDensity::from_key(v) {
+                        s.page_menu_style.density = d;
+                    }
+                }
+                "page_menu_radius" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        s.page_menu_style.corner_radius =
+                            n.clamp(CONTEXT_MENU_RADIUS_MIN, CONTEXT_MENU_RADIUS_MAX);
+                    }
+                }
+                "page_menu_icons" => s.page_menu_style.show_icons = v != "false",
+                "page_menu_shortcuts" => s.page_menu_style.show_shortcuts = v != "false",
+                "page_menu_dividers" => s.page_menu_style.show_dividers = v != "false",
+                "tab_menu_enabled" => s.tab_menu_enabled = v != "false",
+                "tab_menu_items" => s.tab_menu_items = parse_tab_menu_items(v),
+                "tab_menu_density" => {
+                    if let Some(d) = ContextMenuDensity::from_key(v) {
+                        s.tab_menu_style.density = d;
+                    }
+                }
+                "tab_menu_radius" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        s.tab_menu_style.corner_radius =
+                            n.clamp(CONTEXT_MENU_RADIUS_MIN, CONTEXT_MENU_RADIUS_MAX);
+                    }
+                }
+                "tab_menu_icons" => s.tab_menu_style.show_icons = v != "false",
+                "tab_menu_shortcuts" => s.tab_menu_style.show_shortcuts = v != "false",
+                "tab_menu_dividers" => s.tab_menu_style.show_dividers = v != "false",
                 _ => {}
             }
         }
@@ -704,6 +769,7 @@ impl Settings {
              home_tile_style = {}\n\
              home_tile_labels = {}\n\
              home_tile_radius = {}\n\
+             home_auto_accent = {}\n\
              home_pin_blur = {}\n\
              restore_tabs = {}\n\
              vault_lock_minutes = {}\n\
@@ -712,7 +778,21 @@ impl Settings {
              tracking_prevention = {}\n\
              clear_cookies_on_exit = {}\n\
              save_history = {}\n\
-             clear_history_on_exit = {}\n",
+             clear_history_on_exit = {}\n\
+             page_menu_mode = {}\n\
+             page_menu_items = {}\n\
+             page_menu_density = {}\n\
+             page_menu_radius = {}\n\
+             page_menu_icons = {}\n\
+             page_menu_shortcuts = {}\n\
+             page_menu_dividers = {}\n\
+             tab_menu_enabled = {}\n\
+             tab_menu_items = {}\n\
+             tab_menu_density = {}\n\
+             tab_menu_radius = {}\n\
+             tab_menu_icons = {}\n\
+             tab_menu_shortcuts = {}\n\
+             tab_menu_dividers = {}\n",
             self.search.key(),
             self.lang.key(),
             self.remember_minutes,
@@ -731,6 +811,7 @@ impl Settings {
             self.home_tile_style.key(),
             self.home_tile_labels.key(),
             self.home_tile_radius,
+            self.home_auto_accent,
             self.home_pin_blur,
             self.restore_tabs,
             self.vault_lock_minutes,
@@ -740,6 +821,20 @@ impl Settings {
             self.clear_cookies_on_exit,
             self.save_history,
             self.clear_history_on_exit,
+            self.page_menu_mode.key(),
+            format_page_menu_items(&self.page_menu_items),
+            self.page_menu_style.density.key(),
+            self.page_menu_style.corner_radius,
+            self.page_menu_style.show_icons,
+            self.page_menu_style.show_shortcuts,
+            self.page_menu_style.show_dividers,
+            self.tab_menu_enabled,
+            format_tab_menu_items(&self.tab_menu_items),
+            self.tab_menu_style.density.key(),
+            self.tab_menu_style.corner_radius,
+            self.tab_menu_style.show_icons,
+            self.tab_menu_style.show_shortcuts,
+            self.tab_menu_style.show_dividers,
         );
         for (action_key, value) in self.hotkeys.serialize_overrides() {
             out.push_str("hotkey.");
@@ -791,6 +886,116 @@ impl Settings {
         }
         self.toolbar_buttons.clear();
         true
+    }
+
+    // ── Редактирование пунктов контекстного меню страницы ──
+
+    pub fn toggle_page_menu_item(&mut self, item: PageMenuItem) -> bool {
+        if let Some(pos) = self.page_menu_items.iter().position(|&x| x == item) {
+            self.page_menu_items.remove(pos);
+            false
+        } else {
+            self.page_menu_items.push(item);
+            true
+        }
+    }
+
+    pub fn move_page_menu_item(&mut self, item: PageMenuItem, delta: i32) -> bool {
+        let Some(pos) = self.page_menu_items.iter().position(|&x| x == item) else {
+            return false;
+        };
+        let next = pos as isize + delta.signum() as isize;
+        if next < 0 || next as usize >= self.page_menu_items.len() || next as usize == pos {
+            return false;
+        }
+        self.page_menu_items.swap(pos, next as usize);
+        true
+    }
+
+    pub fn enable_all_page_menu_items(&mut self) -> bool {
+        let mut changed = false;
+        for item in PageMenuItem::ALL {
+            if !self.page_menu_items.contains(&item) {
+                self.page_menu_items.push(item);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn clear_page_menu_items(&mut self) -> bool {
+        if self.page_menu_items.is_empty() {
+            return false;
+        }
+        self.page_menu_items.clear();
+        true
+    }
+
+    pub fn reset_page_menu_items(&mut self) -> bool {
+        if self.page_menu_items == PageMenuItem::DEFAULTS {
+            return false;
+        }
+        self.page_menu_items = PageMenuItem::DEFAULTS.to_vec();
+        true
+    }
+
+    pub fn is_page_menu_default(&self) -> bool {
+        self.page_menu_items == PageMenuItem::DEFAULTS
+    }
+
+    // ── Редактирование пунктов контекстного меню верхних вкладок ──
+
+    pub fn toggle_tab_menu_item(&mut self, item: TabMenuItem) -> bool {
+        if let Some(pos) = self.tab_menu_items.iter().position(|&x| x == item) {
+            self.tab_menu_items.remove(pos);
+            false
+        } else {
+            self.tab_menu_items.push(item);
+            true
+        }
+    }
+
+    pub fn move_tab_menu_item(&mut self, item: TabMenuItem, delta: i32) -> bool {
+        let Some(pos) = self.tab_menu_items.iter().position(|&x| x == item) else {
+            return false;
+        };
+        let next = pos as isize + delta.signum() as isize;
+        if next < 0 || next as usize >= self.tab_menu_items.len() || next as usize == pos {
+            return false;
+        }
+        self.tab_menu_items.swap(pos, next as usize);
+        true
+    }
+
+    pub fn enable_all_tab_menu_items(&mut self) -> bool {
+        let mut changed = false;
+        for item in TabMenuItem::ALL {
+            if !self.tab_menu_items.contains(&item) {
+                self.tab_menu_items.push(item);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn clear_tab_menu_items(&mut self) -> bool {
+        if self.tab_menu_items.is_empty() {
+            return false;
+        }
+        self.tab_menu_items.clear();
+        true
+    }
+
+    pub fn reset_tab_menu_items(&mut self) -> bool {
+        if self.tab_menu_items == TabMenuItem::DEFAULTS {
+            return false;
+        }
+        self.tab_menu_items = TabMenuItem::DEFAULTS.to_vec();
+        true
+    }
+
+    pub fn is_tab_menu_default(&self) -> bool {
+        self.tab_menu_items == TabMenuItem::DEFAULTS
     }
 }
 
@@ -948,6 +1153,7 @@ mod tests {
         assert_eq!(s.home_tile_style, HomeTileStyle::Cards);
         assert_eq!(s.home_tile_labels, HomeTileLabels::WithUrl);
         assert_eq!(s.home_tile_radius, HOME_TILE_RADIUS_DEFAULT);
+        assert!(s.home_auto_accent);
         assert_eq!(s.home_pin_blur, HOME_PIN_BLUR_DEFAULT);
 
         s.home_max_cols = 8;
@@ -957,6 +1163,7 @@ mod tests {
         s.home_tile_style = HomeTileStyle::Compact;
         s.home_tile_labels = HomeTileLabels::Hidden;
         s.home_tile_radius = 22;
+        s.home_auto_accent = false;
         s.home_pin_blur = 35;
 
         let ini = s.serialize();
@@ -968,6 +1175,7 @@ mod tests {
         assert_eq!(loaded.home_tile_style, HomeTileStyle::Compact);
         assert_eq!(loaded.home_tile_labels, HomeTileLabels::Hidden);
         assert_eq!(loaded.home_tile_radius, 22);
+        assert!(!loaded.home_auto_accent);
         assert_eq!(loaded.home_pin_blur, 35);
 
         let clamped = Settings::parse(
@@ -980,7 +1188,77 @@ mod tests {
         assert_eq!(clamped.home_max_cols, HOME_MAX_COLS_MAX);
         assert_eq!(clamped.home_tile_gap, HOME_TILE_GAP_MIN);
         assert_eq!(clamped.home_tile_radius, HOME_TILE_RADIUS_MAX);
+        assert!(clamped.home_auto_accent);
         assert_eq!(clamped.home_pin_blur, HOME_PIN_BLUR_MAX);
         assert_eq!(clamped.home_tile_style, HomeTileStyle::Cards);
+    }
+
+    #[test]
+    fn context_menu_settings_roundtrip_clamp_and_edit_operations() {
+        let mut s = Settings::default();
+        assert_eq!(s.page_menu_mode, PageMenuMode::Violet);
+        assert!(s.is_page_menu_default());
+        assert!(s.tab_menu_enabled);
+        assert!(s.is_tab_menu_default());
+
+        // Независимая кастомизация страницы и вкладок
+        s.page_menu_mode = PageMenuMode::System;
+        s.page_menu_style.density = ContextMenuDensity::Compact;
+        s.page_menu_style.corner_radius = 4;
+        s.page_menu_style.show_icons = false;
+        s.page_menu_style.show_shortcuts = false;
+        s.page_menu_style.show_dividers = false;
+        s.page_menu_items = vec![PageMenuItem::Inspect, PageMenuItem::Copy];
+
+        s.tab_menu_enabled = false;
+        s.tab_menu_style.density = ContextMenuDensity::Comfortable;
+        s.tab_menu_style.corner_radius = 18;
+        s.tab_menu_style.show_icons = true;
+        s.tab_menu_style.show_shortcuts = false;
+        s.tab_menu_style.show_dividers = true;
+        s.tab_menu_items = vec![TabMenuItem::Duplicate, TabMenuItem::CloseTab];
+
+        let ini = s.serialize();
+        let loaded = Settings::parse(&ini);
+        assert_eq!(loaded.page_menu_mode, PageMenuMode::System);
+        assert_eq!(loaded.page_menu_style, s.page_menu_style);
+        assert_eq!(loaded.page_menu_items, vec![PageMenuItem::Inspect, PageMenuItem::Copy]);
+        assert!(!loaded.tab_menu_enabled);
+        assert_eq!(loaded.tab_menu_style, s.tab_menu_style);
+        assert_eq!(loaded.tab_menu_items, vec![TabMenuItem::Duplicate, TabMenuItem::CloseTab]);
+
+        // Операции редактирования и перестановки
+        assert!(s.move_page_menu_item(PageMenuItem::Copy, -1));
+        assert_eq!(s.page_menu_items, vec![PageMenuItem::Copy, PageMenuItem::Inspect]);
+        assert!(!s.move_page_menu_item(PageMenuItem::Copy, -1));
+        assert!(s.enable_all_page_menu_items());
+        assert_eq!(s.page_menu_items.len(), PageMenuItem::COUNT);
+        assert!(s.clear_page_menu_items());
+        assert!(s.page_menu_items.is_empty());
+        assert!(s.reset_page_menu_items());
+        assert!(s.is_page_menu_default());
+
+        assert!(s.move_tab_menu_item(TabMenuItem::CloseTab, -1));
+        assert_eq!(s.tab_menu_items, vec![TabMenuItem::CloseTab, TabMenuItem::Duplicate]);
+        assert!(s.enable_all_tab_menu_items());
+        assert_eq!(s.tab_menu_items.len(), TabMenuItem::COUNT);
+        assert!(s.clear_tab_menu_items());
+        assert!(s.tab_menu_items.is_empty());
+        assert!(s.reset_tab_menu_items());
+        assert!(s.is_tab_menu_default());
+
+        // Валидация диапазонов и legacy INI
+        let clamped = Settings::parse(
+            "page_menu_radius = 999\n\
+             tab_menu_radius = 999\n\
+             page_menu_mode = invalid\n\
+             page_menu_density = bogus\n\
+             tab_menu_items = none\n",
+        );
+        assert_eq!(clamped.page_menu_style.corner_radius, CONTEXT_MENU_RADIUS_MAX);
+        assert_eq!(clamped.tab_menu_style.corner_radius, CONTEXT_MENU_RADIUS_MAX);
+        assert_eq!(clamped.page_menu_mode, PageMenuMode::Violet);
+        assert_eq!(clamped.page_menu_style.density, ContextMenuDensity::Normal);
+        assert!(clamped.tab_menu_items.is_empty());
     }
 }

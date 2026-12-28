@@ -1,11 +1,16 @@
-//! Снимок окна для размытого фона под окном параметров.
+//! Снимок окна для размытого фона под окнами меню и живое обновление снимка страницы.
 //!
 //! Страница — отдельное окно WebView2, рисовать поверх него мы не можем.
-//! Поэтому: снимаем то, что сейчас на экране в нашем окне, прячем страницу
-//! и рисуем вместо неё снимок, который плавно перетекает в размытую версию
-//! (размытие считает GPU, см. gfx.rs).
+//! Поэтому:
+//! - при открытии меню снимаем то, что сейчас на экране в нашем окне (`capture`),
+//!   прячем страницу и кладём область страницы под живой интерфейс браузера;
+//! - когда при открытом меню меняется содержимое страницы (настройки главной,
+//!   язык, размер окна, перезагрузка), асинхронно забираем свежий кадр через
+//!   `ICoreWebView2::CapturePreview` и декодируем его в BGRA на фоновом потоке (WIC).
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use std::sync::{OnceLock, mpsc};
+
+use windows::Win32::Foundation::{HGLOBAL, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
@@ -39,6 +44,13 @@ impl Drop for Shot {
             let _ = DeleteDC(self.dc);
         }
     }
+}
+
+/// Декодированный кадр страницы (пиксели BGRA8, строки сверху вниз) для живого обновления фона меню.
+pub struct PageFrame {
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Vec<u8>,
 }
 
 /// Снимок клиентской области окна (как она видна на экране сейчас)
@@ -94,5 +106,249 @@ pub fn capture(hwnd: HWND) -> Option<Shot> {
         // GDI мог отложить копирование — до чтения пикселей оно должно завершиться
         let _ = GdiFlush();
         ok.then_some(shot)
+    }
+}
+
+/// Асинхронно снимает текущую отрисованную страницу WebView2 (`CapturePreview` в PNG)
+/// и декодирует её в BGRA8 на выделенном фоновом потоке WIC, не блокируя интерфейс.
+pub fn capture_webview_preview(
+    webview: &wry::WebView,
+    on_done: impl FnOnce(Option<PageFrame>) + Send + 'static,
+) -> bool {
+    use std::cell::Cell;
+    use webview2_com::CapturePreviewCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use wry::WebViewExtWindows;
+
+    let Ok(stream) = (unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }) else {
+        return false;
+    };
+    let stream_for_cb = stream.clone();
+    let cb = Cell::new(Some(Box::new(on_done) as Box<dyn FnOnce(Option<PageFrame>) + Send>));
+    let handler = CapturePreviewCompletedHandler::create(Box::new(move |res| {
+        let Some(done) = cb.take() else {
+            return Ok(());
+        };
+        if res.is_err() {
+            done(None);
+            return Ok(());
+        }
+        let Some(bytes) = read_istream_all(&stream_for_cb) else {
+            done(None);
+            return Ok(());
+        };
+        if decode_worker().send(DecodeJob { bytes, done }).is_err() {
+            // Канал недоступен — уведомление уже утрачено вместе с задачей
+        }
+        Ok(())
+    }));
+
+    let res = unsafe {
+        webview
+            .webview()
+            .CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler)
+    };
+    res.is_ok()
+}
+
+fn read_istream_all(stream: &windows::Win32::System::Com::IStream) -> Option<Vec<u8>> {
+    use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+
+    const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+    unsafe {
+        let mut stat = STATSTG::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
+        let total = usize::try_from(stat.cbSize).ok()?;
+        if total == 0 || total > MAX_CAPTURE_BYTES {
+            return None;
+        }
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut buf = vec![0u8; total];
+        let mut offset = 0usize;
+        while offset < total {
+            let mut read = 0u32;
+            let want = (total - offset).min(u32::MAX as usize) as u32;
+            let hr = stream.Read(buf[offset..].as_mut_ptr().cast(), want, Some(&mut read));
+            if hr.is_err() || read == 0 {
+                break;
+            }
+            offset += read as usize;
+        }
+        buf.truncate(offset);
+        (!buf.is_empty()).then_some(buf)
+    }
+}
+
+/// Декодирует изображение (PNG, ICO, JPEG, GIF, BMP, WebP) в BGRA8 через общий фоновый поток WIC.
+/// Для многокадровых контейнеров (например, `.ico`) выбирается наибольший по площади кадр.
+pub fn decode_image_bgra(bytes: &[u8]) -> Option<PageFrame> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    decode_worker()
+        .send(DecodeJob {
+            bytes: bytes.to_vec(),
+            done: Box::new(move |frame| {
+                let _ = tx.send(frame);
+            }),
+        })
+        .ok()?;
+    rx.recv().ok()?
+}
+
+struct DecodeJob {
+    bytes: Vec<u8>,
+    done: Box<dyn FnOnce(Option<PageFrame>) + Send>,
+}
+
+/// Постоянный фоновый поток WIC: COM и фабрика `IWICImagingFactory` инициализируются один раз.
+fn decode_worker() -> &'static mpsc::Sender<DecodeJob> {
+    static TX: OnceLock<mpsc::Sender<DecodeJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<DecodeJob>();
+        let _ = std::thread::Builder::new().name("violet-wic-decode".into()).spawn(move || {
+            use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+            use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            let factory: Option<IWICImagingFactory> = unsafe {
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+            };
+            while let Ok(job) = rx.recv() {
+                let frame = factory.as_ref().and_then(|f| decode_with_factory(f, &job.bytes));
+                (job.done)(frame);
+            }
+            drop(factory);
+            if com_ok {
+                unsafe { CoUninitialize() };
+            }
+        });
+        tx
+    })
+}
+
+fn decode_with_factory(
+    factory: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    bytes: &[u8],
+) -> Option<PageFrame> {
+    use windows::Win32::Graphics::Imaging::{
+        GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnDemand,
+    };
+
+    if bytes.is_empty() {
+        return None;
+    }
+    unsafe {
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let count = decoder.GetFrameCount().unwrap_or(1).clamp(1, 32);
+        let mut frame = decoder.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if count > 1 {
+            let mut best_area = (w as u64).saturating_mul(h as u64);
+            for i in 1..count {
+                if let Ok(cand) = decoder.GetFrame(i) {
+                    let (mut cw, mut ch) = (0u32, 0u32);
+                    if cand.GetSize(&mut cw, &mut ch).is_ok() && cw > 0 && ch > 0 && cw <= 16384 && ch <= 16384 {
+                        let area = (cw as u64).saturating_mul(ch as u64);
+                        if area > best_area {
+                            best_area = area;
+                            w = cw;
+                            h = ch;
+                            frame = cand;
+                        }
+                    }
+                }
+            }
+        }
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return None;
+        }
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        let stride = w.checked_mul(4)?;
+        let len = (stride as usize).checked_mul(h as usize)?;
+        let mut pixels = vec![0u8; len];
+        converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+        Some(PageFrame { w, h, pixels })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wic_decodes_png_to_bgra() {
+        let (tx, rx) = mpsc::channel();
+        let png = make_test_png_1x1(0x9F, 0x8F, 0xE0);
+        decode_worker()
+            .send(DecodeJob {
+                bytes: png,
+                done: Box::new(move |frame| {
+                    let _ = tx.send(frame);
+                }),
+            })
+            .unwrap();
+        let frame = rx.recv().unwrap().expect("WIC should decode PNG");
+        assert_eq!((frame.w, frame.h), (1, 1));
+        assert_eq!(frame.pixels, vec![0xE0, 0x8F, 0x9F, 0xFF]); // BGRA
+    }
+
+    fn make_test_png_1x1(r: u8, g: u8, b: u8) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &byte in data {
+                crc ^= byte as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+        fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(ty);
+            out.extend_from_slice(data);
+            let mut buf = Vec::with_capacity(4 + data.len());
+            buf.extend_from_slice(ty);
+            buf.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&buf).to_be_bytes());
+        }
+        fn adler32(data: &[u8]) -> u32 {
+            let (mut s1, mut s2) = (1u32, 0u32);
+            for &b in data {
+                s1 = (s1 + b as u32) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            (s2 << 16) | s1
+        }
+        let mut out = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0];
+        chunk(&mut out, b"IHDR", &ihdr);
+        let raw = [0u8, r, g, b]; // filter=0, RGB
+        // Несжатый zlib-блок (CM=8, CINFO=7, FCHECK=1; BFINAL=1, BTYPE=00; LEN=4, NLEN=!4)
+        let mut zlib = vec![0x78, 0x01, 0x01, 0x04, 0x00, 0xFB, 0xFF];
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+        chunk(&mut out, b"IDAT", &zlib);
+        chunk(&mut out, b"IEND", &[]);
+        out
     }
 }

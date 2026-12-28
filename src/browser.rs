@@ -1,7 +1,7 @@
 //! Состояние интерфейса: вкладки, адресная строка, кнопки.
 //! Раскладка в логических пикселях (×scale → физические при отрисовке).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glyphon::FontSystem;
 use winit::window::ResizeDirection;
@@ -40,6 +40,10 @@ const TAB_OMEGA: f32 = 26.0;
 const TAB_WIDTH_EPS: f32 = 0.05;
 const TAB_OPEN_EPS: f32 = 0.0005;
 const TAB_FADE_W: f32 = 18.0;
+/// Порог сдвига курсора (логические px), после которого нажатие на вкладку переходит в перетаскивание
+const TAB_DRAG_THRESHOLD: f32 = 4.0;
+/// Доля ширины соседней вкладки, за которую должен зайти край перетаскиваемой, чтобы поменять их местами
+const TAB_SWAP_OVERLAP: f32 = 0.55;
 /// Доля ширины плитки вкладки для верхней центральной линии подсветки угасания
 pub const TAB_TRACE_WIDTH_FRAC: f32 = 0.95;
 
@@ -161,12 +165,166 @@ pub struct TabReveal {
     pub watch_d3d_until: Option<Instant>,
 }
 
+/// Задержка после `DOMContentLoaded`, в течение которой ещё ждём штатный `NavigationCompleted`
+/// (`window.onload`). На быстрых сайтах `NavigationCompleted` приходит за доли секунды;
+/// на тяжёлых сайтах с повисшими рекламными/сторонними `<iframe>` (как Genius и т.п.)
+/// полоска загрузки не будет крутиться вечно — сама страница уже отрисована и интерактивна.
+pub const DOM_READY_GRACE: Duration = Duration::from_millis(1200);
+
+/// Страховочный таймаут ожидания `NavigationStarting` после программного `load_url` / `reload`:
+/// WebView2 шлёт `NavigationStarting` практически мгновенно; если оно так и не пришло
+/// (например, переход на тот же URL/якорь или внешнюю схему вроде `mailto:`),
+/// сбрасываем индикатор, чтобы полоска не залипла навсегда.
+pub const NAV_START_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Состояние индикатора загрузки вкладки с отслеживанием `NavigationId` WebView2.
+#[derive(Clone, Debug, Default)]
+pub struct TabLoad {
+    loading: bool,
+    active_nav_id: Option<u64>,
+    settled_nav_id: Option<u64>,
+    pending_start_deadline: Option<Instant>,
+    dom_ready_deadline: Option<Instant>,
+}
+
+impl TabLoad {
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    /// Программный старт навигации (`load_url` / `reload`) до прихода `NavigationStarting`.
+    pub fn begin_request(&mut self, now: Instant) {
+        self.loading = true;
+        self.active_nav_id = None;
+        self.pending_start_deadline = Some(now + NAV_START_TIMEOUT);
+        self.dom_ready_deadline = None;
+    }
+
+    /// WebView2 `NavigationStarting`: начинает новую навигацию или продолжает редирект с тем же `nav_id`.
+    /// Возвращает `false`, если событие относится к уже завершённой/остановленной навигации.
+    pub fn on_navigation_starting(&mut self, nav_id: u64) -> bool {
+        if self.settled_nav_id == Some(nav_id) {
+            return false;
+        }
+        self.active_nav_id = Some(nav_id);
+        self.loading = true;
+        self.pending_start_deadline = None;
+        self.dom_ready_deadline = None;
+        true
+    }
+
+    /// WebView2 `ContentLoading`: получен ответ сервера, начинается загрузка документа.
+    pub fn on_content_loading(&mut self, nav_id: u64) -> bool {
+        if self.settled_nav_id == Some(nav_id) {
+            return false;
+        }
+        if self.active_nav_id.is_some_and(|cur| cur != nav_id) {
+            return false;
+        }
+        self.active_nav_id = Some(nav_id);
+        self.loading = true;
+        self.pending_start_deadline = None;
+        true
+    }
+
+    /// WebView2 `DOMContentLoaded`: HTML разобран и DOM готов — даём короткую грацию `DOM_READY_GRACE`
+    /// на догрузку остальных ресурсов, после чего гасим индикатор даже при повисших `<iframe>`.
+    pub fn on_dom_content_loaded(&mut self, nav_id: u64, now: Instant) -> bool {
+        if self.settled_nav_id == Some(nav_id) {
+            return false;
+        }
+        if self.active_nav_id.is_some_and(|cur| cur != nav_id) {
+            return false;
+        }
+        self.active_nav_id = Some(nav_id);
+        self.pending_start_deadline = None;
+        if self.loading && self.dom_ready_deadline.is_none() {
+            self.dom_ready_deadline = Some(now + DOM_READY_GRACE);
+        }
+        true
+    }
+
+    /// WebView2 `NavigationCompleted`: полная загрузка (`window.onload`) или отмена/ошибка.
+    /// Игнорирует устаревшие завершения отменённых навигаций, если уже запущена более новая.
+    pub fn on_navigation_completed(&mut self, nav_id: u64) -> bool {
+        if self.active_nav_id.is_some_and(|cur| cur != nav_id) {
+            return false;
+        }
+        self.active_nav_id = Some(nav_id);
+        self.settled_nav_id = Some(nav_id);
+        self.loading = false;
+        self.pending_start_deadline = None;
+        self.dom_ready_deadline = None;
+        true
+    }
+
+    /// Ручная остановка загрузки пользователем (кнопка «Стоп» или `Esc`).
+    pub fn stop(&mut self) {
+        self.loading = false;
+        self.pending_start_deadline = None;
+        self.dom_ready_deadline = None;
+        if let Some(id) = self.active_nav_id {
+            self.settled_nav_id = Some(id);
+        }
+    }
+
+    /// Полный сброс состояния (например, при переходе на встроенную «Главную»).
+    pub fn reset_idle(&mut self) {
+        self.loading = false;
+        self.active_nav_id = None;
+        self.settled_nav_id = None;
+        self.pending_start_deadline = None;
+        self.dom_ready_deadline = None;
+    }
+
+    /// Проверяет истечение таймеров (`DOMContentLoaded`-грация и таймаут старта).
+    /// Возвращает `true`, если индикатор загрузки перешёл из `true` в `false`.
+    pub fn poll_timers(&mut self, now: Instant) -> bool {
+        if !self.loading {
+            self.pending_start_deadline = None;
+            self.dom_ready_deadline = None;
+            return false;
+        }
+        if let Some(dl) = self.dom_ready_deadline
+            && now >= dl
+        {
+            self.loading = false;
+            self.dom_ready_deadline = None;
+            self.pending_start_deadline = None;
+            if let Some(id) = self.active_nav_id {
+                self.settled_nav_id = Some(id);
+            }
+            return true;
+        }
+        if let Some(dl) = self.pending_start_deadline
+            && now >= dl
+        {
+            self.loading = false;
+            self.pending_start_deadline = None;
+            return true;
+        }
+        false
+    }
+
+    /// Ближайший дедлайн таймеров этой вкладки (для `ControlFlow::WaitUntil`).
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if !self.loading {
+            return None;
+        }
+        match (self.dom_ready_deadline, self.pending_start_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+}
+
 pub struct Tab {
     pub id: u64,
     pub webview: WebView,
     pub title: String,
     pub url: String,
-    pub loading: bool,
+    pub load: TabLoad,
     label: Label,
     width: Spring,
     /// Присутствие вкладки (0..1): плавно растит/схлопывает зазор и прозрачность,
@@ -186,7 +344,189 @@ pub struct Tab {
     /// Ошибка TLS-сертификата на этой вкладке (сбрасывается при переходе на другой хост)
     pub cert_error: Option<CertErrorInfo>,
     pub reveal: TabReveal,
+    /// Раскладная позиция слота X (логические px)
     x: f32,
+    /// Визуальное смещение по X относительно слота `x` (для перетаскивания и плавного переезда)
+    drag_offset: Spring,
+    /// Плавное приподнимание перетаскиваемой вкладки (0..1)
+    drag_lift: Anim,
+}
+
+impl Tab {
+    fn visual_x(&self) -> f32 {
+        self.x + self.drag_offset.value
+    }
+}
+
+trait StripTab {
+    fn id(&self) -> u64;
+    fn closing(&self) -> bool;
+    fn width_val(&self) -> f32;
+    fn open_val(&self) -> f32;
+    fn slot_x(&self) -> f32;
+    fn set_slot_x(&mut self, x: f32);
+    fn drag_offset(&self) -> &Spring;
+    fn drag_offset_mut(&mut self) -> &mut Spring;
+    fn visual_x(&self) -> f32 {
+        self.slot_x() + self.drag_offset().value
+    }
+}
+
+impl StripTab for Tab {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn closing(&self) -> bool {
+        self.closing
+    }
+    fn width_val(&self) -> f32 {
+        self.width.value
+    }
+    fn open_val(&self) -> f32 {
+        self.open.value
+    }
+    fn slot_x(&self) -> f32 {
+        self.x
+    }
+    fn set_slot_x(&mut self, x: f32) {
+        self.x = x;
+    }
+    fn drag_offset(&self) -> &Spring {
+        &self.drag_offset
+    }
+    fn drag_offset_mut(&mut self) -> &mut Spring {
+        &mut self.drag_offset
+    }
+}
+
+/// Состояние перетаскивания вкладки в верхней полосе
+#[derive(Clone, Copy, Debug)]
+struct TabDrag {
+    id: u64,
+    /// Координата X курсора в момент нажатия (логические px)
+    start_x: f32,
+    /// Текущая координата X курсора (логические px)
+    cursor_x: f32,
+    /// Смещение точки захвата от левого края вкладки (логические px)
+    grab_offset: f32,
+    /// Исходный индекс среди открытых вкладок (для отмены по Esc)
+    origin_open_idx: usize,
+    /// Преодолён ли порог сдвига `TAB_DRAG_THRESHOLD`
+    active: bool,
+    /// Происходила ли перестановка вкладок во время перетаскивания
+    reordered: bool,
+}
+
+/// Логический порядок вкладок в текущем сеансе (открытые + «следы» закрытых).
+/// Позволяет возвращать закрытую вкладку точно между теми же вкладками, даже если
+/// соседние вкладки тоже закрывались, возвращались в произвольном порядке или
+/// другие вкладки перетаскивались / открывались заново.
+#[derive(Default, Debug, Clone)]
+pub struct TabOrder {
+    slots: Vec<u64>,
+}
+
+impl TabOrder {
+    pub fn push(&mut self, id: u64) {
+        if !self.slots.contains(&id) {
+            self.slots.push(id);
+        }
+    }
+
+    /// Вставляет новую вкладку сразу после `after_id` и возвращает её индекс среди открытых.
+    pub fn insert_after(&mut self, after_id: u64, new_id: u64, open_ids: &[u64]) -> usize {
+        self.slots.retain(|&x| x != new_id);
+        let open_idx = open_ids
+            .iter()
+            .position(|&x| x == after_id)
+            .map_or(open_ids.len(), |i| i + 1);
+        if let Some(pos) = self.slots.iter().position(|&x| x == after_id) {
+            self.slots.insert(pos + 1, new_id);
+        } else {
+            self.insert_at_open_index(new_id, open_idx, open_ids);
+        }
+        open_idx
+    }
+
+    /// Вычисляет индекс среди текущих открытых вкладок `open_ids`, куда нужно вернуть
+    /// закрытую вкладку `closed_tab_id`, и заменяет её след новым `new_id`.
+    /// Если след не найден — использует запасной индекс `fallback_open_idx` (или конец полосы).
+    pub fn reopen(
+        &mut self,
+        closed_tab_id: u64,
+        fallback_open_idx: Option<usize>,
+        new_id: u64,
+        open_ids: &[u64],
+    ) -> usize {
+        self.slots.retain(|&x| x != new_id);
+        if closed_tab_id != 0
+            && !open_ids.contains(&closed_tab_id)
+            && let Some(pos) = self.slots.iter().position(|&x| x == closed_tab_id)
+        {
+            let open_idx = self.slots[..pos]
+                .iter()
+                .filter(|id| open_ids.contains(id))
+                .count();
+            self.slots[pos] = new_id;
+            return open_idx;
+        }
+        let open_idx = fallback_open_idx.map_or(open_ids.len(), |i| i.min(open_ids.len()));
+        self.insert_at_open_index(new_id, open_idx, open_ids);
+        open_idx
+    }
+
+    fn insert_at_open_index(&mut self, new_id: u64, open_idx: usize, open_ids: &[u64]) {
+        if open_idx >= open_ids.len() {
+            self.slots.push(new_id);
+            return;
+        }
+        let right_open_id = open_ids[open_idx];
+        if let Some(pos) = self.slots.iter().position(|&x| x == right_open_id) {
+            self.slots.insert(pos, new_id);
+        } else {
+            self.slots.push(new_id);
+        }
+    }
+
+    /// Синхронизирует `moved_id` после перестановки вкладок перетаскиванием.
+    /// `open_ids` — актуальный порядок открытых вкладок после перестановки.
+    pub fn on_tab_moved(&mut self, moved_id: u64, open_ids: &[u64]) {
+        let Some(new_open_idx) = open_ids.iter().position(|&x| x == moved_id) else {
+            return;
+        };
+        let Some(old_slot_pos) = self.slots.iter().position(|&x| x == moved_id) else {
+            self.insert_at_open_index(moved_id, new_open_idx, open_ids);
+            return;
+        };
+        let old_open_idx = self.slots[..old_slot_pos]
+            .iter()
+            .filter(|id| open_ids.contains(id))
+            .count();
+        if new_open_idx == old_open_idx {
+            return;
+        }
+        self.slots.remove(old_slot_pos);
+        if new_open_idx > old_open_idx {
+            let left_open = open_ids[new_open_idx - 1];
+            if let Some(pos) = self.slots.iter().position(|&x| x == left_open) {
+                self.slots.insert(pos + 1, moved_id);
+            } else {
+                self.slots.push(moved_id);
+            }
+        } else {
+            let right_open = open_ids[new_open_idx + 1];
+            if let Some(pos) = self.slots.iter().position(|&x| x == right_open) {
+                self.slots.insert(pos, moved_id);
+            } else {
+                self.slots.insert(0, moved_id);
+            }
+        }
+    }
+
+    /// Оставляет в порядке только открытые вкладки и те закрытые, которые ещё есть в истории.
+    pub fn prune(&mut self, open_ids: &[u64], keep_closed_ids: &[u64]) {
+        self.slots.retain(|id| open_ids.contains(id) || keep_closed_ids.contains(id));
+    }
 }
 
 /// Метка активной вкладки.
@@ -300,6 +640,8 @@ pub struct Browser {
     pub active: u64,
     /// История посещения открытых вкладок (от самой недавней в начале к старым)
     visit_history: Vec<u64>,
+    /// Логический порядок открытых и недавно закрытых вкладок для возврата между теми же вкладками
+    tab_order: TabOrder,
     pub tab_traces_enabled: bool,
     pub tab_trace_limit: usize,
     pub tab_trace_color: Rgba,
@@ -314,6 +656,10 @@ pub struct Browser {
     pub pressed: Option<Hit>,
     pub middle_pressed: Option<MiddleAction>,
     pub hover: Hit,
+    /// Активное или ожидающее порога перетаскивание верхней вкладки
+    tab_drag: Option<TabDrag>,
+    /// Вкладка, рисуемая поверх остальных (пока её тянут или пока она доезжает в свой слот)
+    floating_tab: Option<u64>,
     /// Метка активной вкладки
     ind: Indicator,
     load_vis: Anim,
@@ -325,6 +671,7 @@ pub struct Browser {
     ic_back: Label,
     ic_fwd: Label,
     ic_reload: Label,
+    ic_stop: Label,
     ic_add: Label,
     tb_icons: [Label; ToolbarButton::COUNT],
     ic_min: Label,
@@ -379,6 +726,7 @@ impl Browser {
             retired: Vec::new(),
             active: 0,
             visit_history: Vec::new(),
+            tab_order: TabOrder::default(),
             tab_traces_enabled: true,
             tab_trace_limit: crate::settings::TAB_TRACE_DEFAULT_LIMIT as usize,
             tab_trace_color: theme::ACCENT,
@@ -402,6 +750,8 @@ impl Browser {
             pressed: None,
             middle_pressed: None,
             hover: Hit::Nothing,
+            tab_drag: None,
+            floating_tab: None,
             ind: Indicator {
                 tab: 0,
                 settle: Spring::new(0.0, TAB_OMEGA).with_eps(TAB_WIDTH_EPS),
@@ -416,6 +766,7 @@ impl Browser {
             ic_back: Label::icon(fs, 14.0, "\u{E72B}", s),
             ic_fwd: Label::icon(fs, 14.0, "\u{E72A}", s),
             ic_reload: Label::icon(fs, 13.0, "\u{E72C}", s),
+            ic_stop: Label::icon(fs, 12.0, "\u{E711}", s),
             ic_add: Label::icon(fs, 12.0, "\u{E710}", s),
             tb_icons: std::array::from_fn(|i| {
                 let b = ToolbarButton::ALL[i];
@@ -455,31 +806,221 @@ impl Browser {
     }
 
     pub fn add_tab(&mut self, fs: &mut FontSystem, id: u64, webview: WebView, title: &str) {
+        self.insert_tab_at_vec_idx(fs, self.tabs.len(), id, webview, title);
+        self.tab_order.push(id);
+    }
+
+    /// Вставляет новую вкладку сразу справа от `after_id`.
+    pub fn add_tab_after(
+        &mut self,
+        fs: &mut FontSystem,
+        after_id: u64,
+        id: u64,
+        webview: WebView,
+        title: &str,
+    ) {
+        let open_ids = self.open_ids();
+        let open_idx = self.tab_order.insert_after(after_id, id, &open_ids);
+        let vec_idx = vec_index_for_open_index_in(&self.tabs, open_idx);
+        self.insert_tab_at_vec_idx(fs, vec_idx, id, webview, title);
+    }
+
+    /// Плавно сдвигает открытую вкладку на одну позицию влево (`delta < 0`) или вправо (`delta > 0`).
+    pub fn move_tab_by(&mut self, id: u64, delta: i32) -> bool {
+        let open_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (!t.closing).then_some(i))
+            .collect();
+        let Some(pos) = open_indices.iter().position(|&i| self.tabs[i].id == id) else {
+            return false;
+        };
+        let next = pos as isize + delta.signum() as isize;
+        if next < 0 || next as usize >= open_indices.len() || next as usize == pos {
+            return false;
+        }
+        swap_tabs_preserving_visual(&mut self.tabs, open_indices[pos], open_indices[next as usize]);
+        let open_ids = self.open_ids();
+        self.tab_order.on_tab_moved(id, &open_ids);
+        true
+    }
+
+    /// Вставляет возвращённую закрытую вкладку между теми же вкладками, где она была до закрытия.
+    pub fn add_reopened_tab(
+        &mut self,
+        fs: &mut FontSystem,
+        id: u64,
+        webview: WebView,
+        title: &str,
+        closed_tab_id: u64,
+        fallback_open_idx: Option<usize>,
+    ) {
+        let open_ids = self.open_ids();
+        let open_idx = self.tab_order.reopen(closed_tab_id, fallback_open_idx, id, &open_ids);
+        let vec_idx = vec_index_for_open_index_in(&self.tabs, open_idx);
+        self.insert_tab_at_vec_idx(fs, vec_idx, id, webview, title);
+    }
+
+    /// Синхронизирует сохранённые следы закрытых вкладок с актуальным списком `closed_tabs`.
+    pub fn prune_tab_order(&mut self, keep_closed_tab_ids: &[u64]) {
+        let open_ids = self.open_ids();
+        self.tab_order.prune(&open_ids, keep_closed_tab_ids);
+    }
+
+    fn insert_tab_at_vec_idx(
+        &mut self,
+        fs: &mut FontSystem,
+        vec_idx: usize,
+        id: u64,
+        webview: WebView,
+        title: &str,
+    ) {
         let mut label = Label::new(fs, 12.5);
         label.set(fs, title, self.scale);
-        let x = self.tabs_end();
         let open_count = self.tabs.iter().filter(|t| !t.closing).count() + 1;
         let close_slot = if self.tab_target_w_for(open_count) > 72.0 { 1.0 } else { 0.0 };
-        self.tabs.push(Tab {
+        let idx = vec_idx.min(self.tabs.len());
+        self.tabs.insert(
+            idx,
+            Tab {
+                id,
+                webview,
+                title: title.to_string(),
+                url: String::new(),
+                load: TabLoad::default(),
+                label,
+                width: Spring::new(0.0, TAB_OMEGA).with_eps(TAB_WIDTH_EPS),
+                open: Spring::new(0.0, TAB_OMEGA).with_eps(TAB_OPEN_EPS),
+                close_slot: Anim::new(close_slot, FAST),
+                hover: Anim::new(0.0, FAST),
+                close_hover: Anim::new(0.0, FAST),
+                active: Anim::new(0.0, FAST),
+                trace: Anim::new(0.0, NORMAL),
+                closing: false,
+                pending: None,
+                cert_error: None,
+                reveal: TabReveal::default(),
+                x: TAB_X0,
+                drag_offset: Spring::new(0.0, TAB_OMEGA).with_eps(TAB_WIDTH_EPS),
+                drag_lift: Anim::new(0.0, FAST),
+            },
+        );
+        layout_tab_slots(&mut self.tabs);
+    }
+
+    pub fn has_tab_drag(&self) -> bool {
+        self.tab_drag.is_some()
+    }
+
+    pub fn is_dragging_tab(&self) -> bool {
+        self.tab_drag.is_some_and(|d| d.active)
+    }
+
+    pub fn dragging_tab_id(&self) -> Option<u64> {
+        self.tab_drag.filter(|d| d.active).map(|d| d.id)
+    }
+
+    pub fn tab_drag_id(&self) -> Option<u64> {
+        self.tab_drag.map(|d| d.id)
+    }
+
+    /// Начинает отслеживание перетаскивания вкладки после нажатия ЛКМ.
+    /// Возвращает `false`, если перетаскивать нечего (вкладка одна или уже закрывается).
+    pub fn begin_tab_drag(&mut self, id: u64, cursor_x: f32) -> bool {
+        let mut open_count = 0usize;
+        let mut found: Option<(usize, f32, f32)> = None;
+        for t in &self.tabs {
+            if t.closing {
+                continue;
+            }
+            if t.id == id {
+                found = Some((open_count, t.visual_x(), t.width.value.max(0.0)));
+            }
+            open_count += 1;
+        }
+        let Some((origin_open_idx, vis_x, width)) = found else {
+            return false;
+        };
+        if open_count < 2 {
+            return false;
+        }
+        let grab_offset = (cursor_x - vis_x).clamp(0.0, width);
+        self.tab_drag = Some(TabDrag {
             id,
-            webview,
-            title: title.to_string(),
-            url: String::new(),
-            loading: false,
-            label,
-            width: Spring::new(0.0, TAB_OMEGA).with_eps(TAB_WIDTH_EPS),
-            open: Spring::new(0.0, TAB_OMEGA).with_eps(TAB_OPEN_EPS),
-            close_slot: Anim::new(close_slot, FAST),
-            hover: Anim::new(0.0, FAST),
-            close_hover: Anim::new(0.0, FAST),
-            active: Anim::new(0.0, FAST),
-            trace: Anim::new(0.0, NORMAL),
-            closing: false,
-            pending: None,
-            cert_error: None,
-            reveal: TabReveal::default(),
-            x,
+            start_x: cursor_x,
+            cursor_x,
+            grab_offset,
+            origin_open_idx,
+            active: false,
+            reordered: false,
         });
+        true
+    }
+
+    /// Обновляет позицию перетаскиваемой вкладки по координате X курсора.
+    /// Возвращает `true`, если вкладка сдвинулась и нужна перерисовка.
+    pub fn update_tab_drag(&mut self, cursor_x: f32) -> bool {
+        let Some(mut drag) = self.tab_drag else {
+            return false;
+        };
+        drag.cursor_x = cursor_x;
+        if !drag.active {
+            if (cursor_x - drag.start_x).abs() < TAB_DRAG_THRESHOLD {
+                self.tab_drag = Some(drag);
+                return false;
+            }
+            drag.active = true;
+            self.floating_tab = Some(drag.id);
+            self.hover = Hit::Tab(drag.id);
+            self.pressed = None;
+            self.middle_pressed = None;
+        }
+        if apply_drag_to_strip(&mut self.tabs, &mut drag) {
+            self.tab_drag = Some(drag);
+            self.floating_tab = Some(drag.id);
+            self.hover = Hit::Tab(drag.id);
+        } else {
+            self.tab_drag = None;
+            if drag.active && drag.reordered {
+                let open_ids = self.open_ids();
+                self.tab_order.on_tab_moved(drag.id, &open_ids);
+            }
+        }
+        true
+    }
+
+    /// Завершает перетаскивание вкладки (при отпускании ЛКМ или потере фокуса).
+    /// Возвращает `true`, если итоговый порядок открытых вкладок изменился.
+    pub fn finish_tab_drag(&mut self) -> bool {
+        let Some(drag) = self.tab_drag.take() else {
+            return false;
+        };
+        if let Some(t) = self.tab_mut(drag.id) {
+            t.drag_offset.target = 0.0;
+        }
+        if !drag.active || !drag.reordered {
+            return false;
+        }
+        let open_ids = self.open_ids();
+        self.tab_order.on_tab_moved(drag.id, &open_ids);
+        let cur_open_idx = open_ids.iter().position(|&id| id == drag.id);
+        cur_open_idx.is_some_and(|i| i != drag.origin_open_idx)
+    }
+
+    /// Отменяет перетаскивание по Esc и плавно возвращает вкладки на исходные места.
+    /// Возвращает `true`, если перетаскивание было активно.
+    pub fn cancel_tab_drag(&mut self) -> bool {
+        let Some(drag) = self.tab_drag.take() else {
+            return false;
+        };
+        if !drag.active {
+            return false;
+        }
+        restore_dragged_tab_to_origin(&mut self.tabs, &drag);
+        let open_ids = self.open_ids();
+        self.tab_order.on_tab_moved(drag.id, &open_ids);
+        true
     }
 
     pub fn strip_busy(&self) -> bool {
@@ -581,12 +1122,40 @@ impl Browser {
         )
     }
 
+    /// Показываем ли индикатор загрузки (полоска и кнопка «Стоп») для активной вкладки.
+    /// «Главная» — встроенная страница, открывается мгновенно: полоса загрузки ей ни к чему.
+    pub fn active_loading(&self) -> bool {
+        self.active_tab().is_some_and(|t| t.load.is_loading() && !is_home(&t.url))
+    }
+
+    /// Проверяет таймеры загрузки всех вкладок (`DOMContentLoaded`-грация и таймаут старта).
+    /// Возвращает `true`, если хотя бы у одной вкладки сбросился индикатор загрузки.
+    pub fn poll_load_timers(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for t in &mut self.tabs {
+            if !t.closing && t.load.poll_timers(now) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Ближайший дедлайн таймеров загрузки среди всех вкладок (для `ControlFlow::WaitUntil`).
+    pub fn next_load_timer(&self) -> Option<Instant> {
+        self.tabs
+            .iter()
+            .filter(|t| !t.closing)
+            .filter_map(|t| t.load.next_deadline())
+            .min()
+    }
+
     pub fn set_scale(&mut self, fs: &mut FontSystem, scale: f32) {
         self.scale = scale;
         for l in [
             &mut self.ic_back,
             &mut self.ic_fwd,
             &mut self.ic_reload,
+            &mut self.ic_stop,
             &mut self.ic_add,
             &mut self.ic_min,
             &mut self.ic_max,
@@ -728,7 +1297,7 @@ impl Browser {
     }
 
     fn tab_rect(t: &Tab) -> R {
-        R { x: t.x, y: TAB_Y, w: t.width.value.max(0.0), h: TAB_H }
+        R { x: t.visual_x(), y: TAB_Y, w: t.width.value.max(0.0), h: TAB_H }
     }
 
     /// Зона, где вкладка ловит курсор. Шире самой вкладки: по высоте — вся полоса,
@@ -737,12 +1306,13 @@ impl Browser {
     fn tab_hit_rect(&self, t: &Tab, first: bool) -> R {
         // У обычного окна верхние пиксели — растягивание окна
         let top = if self.maximized { 0.0 } else { 4.0 };
-        let mut x = t.x - TAB_GAP * 0.5;
-        if first && self.maximized {
+        let vx = t.visual_x();
+        let mut x = vx - TAB_GAP * 0.5;
+        if first && self.maximized && vx <= TAB_X0 + 1.0 {
             x = 0.0;
         }
-        let right = t.x + t.width.value + TAB_GAP * 0.5;
-        R { x, y: top, w: right - x, h: STRIP_H - top }
+        let right = vx + t.width.value + TAB_GAP * 0.5;
+        R { x, y: top, w: (right - x).max(0.0), h: STRIP_H - top }
     }
 
     fn tab_close_rect_for(r: R) -> R {
@@ -826,6 +1396,15 @@ impl Browser {
         if self.field_rect().contains(p) {
             return Hit::Address;
         }
+        if let Some(fid) = self.floating_tab
+            && let Some((i, t)) = self.tabs.iter().filter(|t| !t.closing).enumerate().find(|(_, t)| t.id == fid)
+            && self.tab_hit_rect(t, i == 0).contains(p)
+        {
+            if self.close_visible(t) && Self::tab_close_rect(t).contains(p) {
+                return Hit::TabClose(t.id);
+            }
+            return Hit::Tab(t.id);
+        }
         for (i, t) in self.tabs.iter().filter(|t| !t.closing).enumerate() {
             if self.tab_hit_rect(t, i == 0).contains(p) {
                 if self.close_visible(t) && Self::tab_close_rect(t).contains(p) {
@@ -854,13 +1433,15 @@ impl Browser {
         let mut strip_busy = false;
         let target_w = self.tab_target_w();
         let active = self.active;
-        let hover = self.hover;
+        let active_drag_id = self.dragging_tab_id();
+        let hover = if let Some(id) = active_drag_id { Hit::Tab(id) } else { self.hover };
         let pressed = self.pressed;
         let trace_enabled = self.tab_traces_enabled;
         let trace_limit = self.tab_trace_limit;
 
         // 1. Шаг анимаций вкладок
         for t in &mut self.tabs {
+            let is_dragged = active_drag_id == Some(t.id) && !t.closing;
             t.width.target = if t.closing { 0.0 } else { target_w };
             t.open.target = if t.closing { 0.0 } else { 1.0 };
             if !t.closing {
@@ -870,15 +1451,23 @@ impl Browser {
             t.close_hover.set(if !t.closing && hover == Hit::TabClose(t.id) { 1.0 } else { 0.0 });
             t.active.set(if t.id == active && !t.closing { 1.0 } else { 0.0 });
             t.trace.set(trace_target_for(&self.visit_history, active, trace_enabled, trace_limit, t.id, t.closing));
+            t.drag_lift.set(if is_dragged { 1.0 } else { 0.0 });
             let w_busy = t.width.step(dt);
             let o_busy = t.open.step(dt);
             let c_busy = t.close_slot.step(dt);
-            strip_busy |= w_busy || o_busy || c_busy;
-            busy |= w_busy || o_busy || c_busy;
+            let d_busy = if is_dragged {
+                false
+            } else {
+                t.drag_offset.target = 0.0;
+                t.drag_offset.step(dt)
+            };
+            strip_busy |= w_busy || o_busy || c_busy || d_busy;
+            busy |= w_busy || o_busy || c_busy || d_busy;
             busy |= t.hover.step(dt);
             busy |= t.close_hover.step(dt);
             busy |= t.active.step(dt);
             busy |= t.trace.step(dt);
+            busy |= t.drag_lift.step(dt);
         }
         // 2. Убираем закрытые вкладки только после полного схлопывания в ноль — без скачка.
         //    WebView откладываем в `retired`, чтобы не тормозить кадр синхронным Close/DestroyWindow.
@@ -892,16 +1481,55 @@ impl Browser {
                 && t.open.velocity == 0.0
             {
                 let tab = self.tabs.remove(idx);
+                if self.floating_tab == Some(tab.id) {
+                    self.floating_tab = None;
+                }
                 self.retired.push(tab.webview);
             } else {
                 idx += 1;
             }
         }
         // 3. Раскладка позиций X по актуальному списку вкладок
-        let mut x = TAB_X0;
-        for t in &mut self.tabs {
-            t.x = x;
-            x += tab_slot_advance(t.width.value, t.open.value);
+        layout_tab_slots(&mut self.tabs);
+
+        // 3.5. Поддержка активного перетаскивания (при ресайзе или изменении ширин вкладок)
+        if let Some(mut drag) = self.tab_drag {
+            let open_count = self.tabs.iter().filter(|t| !t.closing).count();
+            let valid = open_count >= 2 && self.tabs.iter().any(|t| t.id == drag.id && !t.closing);
+            if !valid {
+                self.tab_drag = None;
+                if drag.active && drag.reordered {
+                    let open_ids = self.open_ids();
+                    self.tab_order.on_tab_moved(drag.id, &open_ids);
+                }
+                if let Some(t) = self.tab_mut(drag.id) {
+                    t.drag_offset.target = 0.0;
+                }
+            } else if drag.active {
+                if apply_drag_to_strip(&mut self.tabs, &mut drag) {
+                    self.tab_drag = Some(drag);
+                    self.floating_tab = Some(drag.id);
+                } else {
+                    self.tab_drag = None;
+                    if drag.reordered {
+                        let open_ids = self.open_ids();
+                        self.tab_order.on_tab_moved(drag.id, &open_ids);
+                    }
+                }
+            }
+        }
+        if let Some(fid) = self.floating_tab
+            && self.dragging_tab_id() != Some(fid)
+        {
+            let keep = self.tab(fid).is_some_and(|t| {
+                !t.closing
+                    && (t.drag_offset.value != 0.0
+                        || t.drag_offset.velocity != 0.0
+                        || t.drag_lift.value > 0.001)
+            });
+            if !keep {
+                self.floating_tab = None;
+            }
         }
 
         let ind_busy = self.step_indicator(dt, target_w);
@@ -940,7 +1568,7 @@ impl Browser {
         busy |= self.save_dismiss_hover.step(dt);
 
         // «Главная» — встроенная страница, открывается мгновенно: полоса загрузки ей ни к чему
-        let loading = self.active_tab().is_some_and(|t| t.loading && !is_home(&t.url));
+        let loading = self.active_loading();
         self.load_vis.set(if loading { 1.0 } else { 0.0 });
         busy |= self.load_vis.step(dt);
 
@@ -958,9 +1586,9 @@ impl Browser {
         let active = self.active;
         let mut open = self.tabs.iter().filter(|t| !t.closing).enumerate();
         let Some((i, t)) = open.find(|(_, t)| t.id == active) else { return false };
-        // Центр вкладки сейчас, его текущая скорость и итоговое положение
-        let live = t.x + t.width.value.max(0.0) * 0.5;
-        let mut live_vel = 0.0;
+        // Центр вкладки сейчас (с учётом визуального смещения перетаскивания), его текущая скорость и итоговое положение
+        let live = t.visual_x() + t.width.value.max(0.0) * 0.5;
+        let mut live_vel = t.drag_offset.velocity;
         for tab in &self.tabs {
             if tab.id == active {
                 live_vel += tab.width.velocity * 0.5;
@@ -1051,7 +1679,16 @@ impl Browser {
 
     // ─────────── Отрисовка ───────────
 
-    pub fn build<'a>(&'a self, time: f32, bg: &mut Vec<Quad>, fg: &mut Vec<Quad>, texts: &mut Vec<Text<'a>>) {
+    pub fn build<'a>(
+        &'a self,
+        time: f32,
+        bg: &mut Vec<Quad>,
+        fg: &mut Vec<Quad>,
+        texts: &mut Vec<Text<'a>>,
+        fbg: &mut Vec<Quad>,
+        ffg: &mut Vec<Quad>,
+        ftexts: &mut Vec<Text<'a>>,
+    ) {
         let s = self.scale;
         let (w, h) = self.size;
 
@@ -1061,8 +1698,12 @@ impl Browser {
         let (px, py, pw, ph) = self.page_rect();
         bg.push(Quad::new(R { x: px, y: py, w: pw, h: ph }.px(s), theme::PAGE_BG, 0.0));
 
-        // Вкладки
+        // Вкладки: перетаскиваемую (или доезжающую в слот) рисуем отдельным слоем поверх остальных
+        let floating_id = self.floating_tab.filter(|&id| self.tabs.iter().any(|t| t.id == id && !t.closing));
         for t in &self.tabs {
+            if Some(t.id) == floating_id {
+                continue;
+            }
             self.build_tab(
                 TabVisual {
                     r: Self::tab_rect(t),
@@ -1072,11 +1713,32 @@ impl Browser {
                     close_slot: t.close_slot.value,
                     close_hover: t.close_hover.value,
                     trace: t.trace.value,
+                    lift: t.drag_lift.value,
                     label: &t.label,
                 },
                 bg,
                 fg,
                 texts,
+            );
+        }
+        if let Some(fid) = floating_id
+            && let Some(t) = self.tab(fid)
+        {
+            self.build_tab(
+                TabVisual {
+                    r: Self::tab_rect(t),
+                    vis: t.open.value.clamp(0.0, 1.0),
+                    hover: t.hover.value,
+                    active: t.active.value,
+                    close_slot: t.close_slot.value,
+                    close_hover: t.close_hover.value,
+                    trace: t.trace.value,
+                    lift: t.drag_lift.value,
+                    label: &t.label,
+                },
+                fbg,
+                ffg,
+                ftexts,
             );
         }
 
@@ -1087,7 +1749,8 @@ impl Browser {
         if r - l > 0.5 {
             let y = ((TAB_Y + TAB_H - 3.0) * s).round();
             let h = (2.0 * s).round().max(1.0);
-            fg.push(Quad::new([l * s, y, (r - l) * s, h], theme::ACCENT, h * 0.5));
+            let ind_fg: &mut Vec<Quad> = if floating_id == Some(self.active) { ffg } else { fg };
+            ind_fg.push(Quad::new([l * s, y, (r - l) * s, h], theme::ACCENT, h * 0.5));
         }
 
         // Кнопки
@@ -1108,6 +1771,7 @@ impl Browser {
             let icon = match b {
                 Btn::Back => &self.ic_back,
                 Btn::Forward => &self.ic_fwd,
+                Btn::Reload if self.active_loading() => &self.ic_stop,
                 Btn::Reload => &self.ic_reload,
                 Btn::NewTab => &self.ic_add,
                 Btn::Min => &self.ic_min,
@@ -1288,9 +1952,21 @@ impl Browser {
             return;
         }
         let vis = tv.vis.clamp(0.0, 1.0);
+        let lift = tv.lift.clamp(0.0, 1.0) * vis;
+        if lift > 0.001 {
+            // Мягкая тень под приподнятой перетаскиваемой вкладкой — остаётся в пределах полосы вкладок
+            let s2 = R { x: r.x - 5.0, y: r.y - 1.0, w: r.w + 10.0, h: r.h + 5.0 };
+            let s1 = R { x: r.x - 2.0, y: r.y - 1.0, w: r.w + 4.0, h: r.h + 3.0 };
+            bg.push(Quad::new(s2.px(s), [0.0, 0.0, 0.0, 0.14 * lift], 11.0 * s));
+            bg.push(Quad::new(s1.px(s), [0.0, 0.0, 0.0, 0.24 * lift], 9.5 * s));
+        }
         let (bg_c, under) = tab_bg_colors(tv.hover, tv.active, vis);
         if bg_c[3] > 0.001 {
-            bg.push(Quad::new(r.px(s), bg_c, 8.0 * s));
+            let mut q = Quad::new(r.px(s), bg_c, 8.0 * s);
+            if lift > 0.001 {
+                q = q.with_border(1.0 * s, with_alpha(theme::ACCENT_DIM, 0.55 * lift));
+            }
+            bg.push(q);
         }
 
         let right_pad = 10.0 + 20.0 * tv.close_slot;
@@ -1372,7 +2048,126 @@ struct TabVisual<'a> {
     close_slot: f32,
     close_hover: f32,
     trace: f32,
+    lift: f32,
     label: &'a Label,
+}
+
+fn layout_tab_slots<T: StripTab>(tabs: &mut [T]) {
+    let mut x = TAB_X0;
+    for t in tabs.iter_mut() {
+        t.set_slot_x(x);
+        x += tab_slot_advance(t.width_val(), t.open_val());
+    }
+}
+
+/// Переводит индекс среди открытых вкладок (`0..=open_count`) в индекс вставки в `tabs`
+/// (с учётом ещё схлопывающихся закрытых вкладок). Вставляет сразу после левого открытого
+/// соседа, чтобы возвращённая вкладка плавно раскрывалась прямо со своего итогового левого края.
+fn vec_index_for_open_index_in<T: StripTab>(tabs: &[T], open_idx: usize) -> usize {
+    if open_idx == 0 {
+        return 0;
+    }
+    let mut seen_open = 0usize;
+    for (i, t) in tabs.iter().enumerate() {
+        if !t.closing() {
+            seen_open += 1;
+            if seen_open == open_idx {
+                return i + 1;
+            }
+        }
+    }
+    tabs.len()
+}
+
+fn swap_tabs_preserving_visual<T: StripTab>(tabs: &mut [T], a: usize, b: usize) {
+    if a == b {
+        return;
+    }
+    let mut old_vis: Vec<f32> = tabs.iter().map(StripTab::visual_x).collect();
+    tabs.swap(a, b);
+    old_vis.swap(a, b);
+    layout_tab_slots(tabs);
+    for (t, old_x) in tabs.iter_mut().zip(old_vis) {
+        let new_off = old_x - t.slot_x();
+        let spring = t.drag_offset_mut();
+        if (new_off - spring.value).abs() > 1e-5 {
+            spring.value = new_off;
+            spring.target = 0.0;
+        }
+    }
+}
+
+fn apply_drag_to_strip<T: StripTab>(tabs: &mut [T], drag: &mut TabDrag) -> bool {
+    let open_indices: Vec<usize> = tabs.iter().enumerate().filter_map(|(i, t)| (!t.closing()).then_some(i)).collect();
+    if open_indices.len() < 2 {
+        return false;
+    }
+    let Some(mut pos) = open_indices.iter().position(|&i| tabs[i].id() == drag.id) else {
+        return false;
+    };
+    let drag_w = tabs[open_indices[pos]].width_val().max(0.0);
+    let first_open = &tabs[*open_indices.first().unwrap()];
+    let last_open = &tabs[*open_indices.last().unwrap()];
+    let min_x = first_open.slot_x();
+    let max_x = (last_open.slot_x() + last_open.width_val().max(0.0) - drag_w).max(min_x);
+    let eff_grab = drag.grab_offset.clamp(0.0, drag_w);
+    let drag_x = (drag.cursor_x - eff_grab).clamp(min_x, max_x);
+
+    for _ in 0..open_indices.len() {
+        let cur_idx = open_indices[pos];
+        if pos + 1 < open_indices.len() {
+            let right_idx = open_indices[pos + 1];
+            let right = &tabs[right_idx];
+            let threshold = right.slot_x() + right.width_val().max(0.0) * TAB_SWAP_OVERLAP;
+            if drag_x + drag_w > threshold {
+                swap_tabs_preserving_visual(tabs, cur_idx, right_idx);
+                pos += 1;
+                drag.reordered = true;
+                continue;
+            }
+        }
+        if pos > 0 {
+            let left_idx = open_indices[pos - 1];
+            let left = &tabs[left_idx];
+            let threshold = left.slot_x() + left.width_val().max(0.0) * (1.0 - TAB_SWAP_OVERLAP);
+            if drag_x < threshold {
+                swap_tabs_preserving_visual(tabs, cur_idx, left_idx);
+                pos -= 1;
+                drag.reordered = true;
+                continue;
+            }
+        }
+        break;
+    }
+
+    let cur_idx = open_indices[pos];
+    let slot_x = tabs[cur_idx].slot_x();
+    tabs[cur_idx].drag_offset_mut().snap(drag_x - slot_x);
+    true
+}
+
+fn restore_dragged_tab_to_origin<T: StripTab>(tabs: &mut [T], drag: &TabDrag) -> bool {
+    let open_indices: Vec<usize> = tabs.iter().enumerate().filter_map(|(i, t)| (!t.closing()).then_some(i)).collect();
+    if open_indices.is_empty() {
+        return false;
+    }
+    let Some(mut pos) = open_indices.iter().position(|&i| tabs[i].id() == drag.id) else {
+        return false;
+    };
+    let target = drag.origin_open_idx.min(open_indices.len() - 1);
+    let mut moved = false;
+    while pos < target {
+        swap_tabs_preserving_visual(tabs, open_indices[pos], open_indices[pos + 1]);
+        pos += 1;
+        moved = true;
+    }
+    while pos > target {
+        swap_tabs_preserving_visual(tabs, open_indices[pos], open_indices[pos - 1]);
+        pos -= 1;
+        moved = true;
+    }
+    tabs[open_indices[pos]].drag_offset_mut().target = 0.0;
+    moved
 }
 
 /// Непрозрачность подсветки угасающей вкладки по её позиции `rank` (0 — самая недавняя)
@@ -1607,10 +2402,14 @@ mod tests {
         let mut bg = Vec::new();
         let mut fg = Vec::new();
         let mut texts = Vec::new();
-        b.build(0.0, &mut bg, &mut fg, &mut texts);
+        let mut fbg = Vec::new();
+        let mut ffg = Vec::new();
+        let mut ftexts = Vec::new();
+        b.build(0.0, &mut bg, &mut fg, &mut texts, &mut fbg, &mut ffg, &mut ftexts);
         let (px, py, pw, ph) = b.page_rect();
         let expected = [px * 1.25, py * 1.25, pw * 1.25, ph * 1.25];
         assert!(bg.iter().any(|q| q.color0 == theme::PAGE_BG && q.rect == expected));
+        assert!(fbg.is_empty() && ffg.is_empty() && ftexts.is_empty());
     }
 
     #[test]
@@ -1872,6 +2671,7 @@ mod tests {
                         close_slot: 1.0,
                         close_hover,
                         trace: trace_a,
+                        lift: 0.0,
                         label: &label,
                     },
                     &mut bg,
@@ -1902,5 +2702,534 @@ mod tests {
                 );
             }
         }
+    }
+
+    struct MockTab {
+        id: u64,
+        closing: bool,
+        width: f32,
+        open: f32,
+        x: f32,
+        drag_offset: Spring,
+    }
+
+    impl MockTab {
+        fn new(id: u64, width: f32) -> Self {
+            Self {
+                id,
+                closing: false,
+                width,
+                open: 1.0,
+                x: 0.0,
+                drag_offset: Spring::new(0.0, TAB_OMEGA).with_eps(TAB_WIDTH_EPS),
+            }
+        }
+        fn closing(id: u64, width: f32, open: f32) -> Self {
+            Self { closing: true, open, ..Self::new(id, width) }
+        }
+    }
+
+    impl StripTab for MockTab {
+        fn id(&self) -> u64 {
+            self.id
+        }
+        fn closing(&self) -> bool {
+            self.closing
+        }
+        fn width_val(&self) -> f32 {
+            self.width
+        }
+        fn open_val(&self) -> f32 {
+            self.open
+        }
+        fn slot_x(&self) -> f32 {
+            self.x
+        }
+        fn set_slot_x(&mut self, x: f32) {
+            self.x = x;
+        }
+        fn drag_offset(&self) -> &Spring {
+            &self.drag_offset
+        }
+        fn drag_offset_mut(&mut self) -> &mut Spring {
+            &mut self.drag_offset
+        }
+    }
+
+    #[test]
+    fn tab_drag_reorders_across_strip_clamps_bounds_and_avoids_oscillation() {
+        let mut tabs = vec![
+            MockTab::new(1, TAB_MAX),
+            MockTab::new(2, TAB_MAX),
+            MockTab::new(3, TAB_MAX),
+        ];
+        layout_tab_slots(&mut tabs);
+        let step = TAB_MAX + TAB_GAP;
+        assert_eq!(tabs[0].x, TAB_X0);
+        assert_eq!(tabs[1].x, TAB_X0 + step);
+        assert_eq!(tabs[2].x, TAB_X0 + 2.0 * step);
+
+        // Захватываем вкладку 1 за середину и тянем вправо до упора
+        let grab = TAB_MAX * 0.5;
+        let mut drag = TabDrag {
+            id: 1,
+            start_x: TAB_X0 + grab,
+            cursor_x: TAB_X0 + grab,
+            grab_offset: grab,
+            origin_open_idx: 0,
+            active: true,
+            reordered: false,
+        };
+
+        // Небольшой сдвиг до порога пересечения не меняет порядок, но сдвигает визуально
+        drag.cursor_x = TAB_X0 + grab + 60.0;
+        assert!(apply_drag_to_strip(&mut tabs, &mut drag));
+        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!(!drag.reordered);
+        assert!((tabs[0].visual_x() - (TAB_X0 + 60.0)).abs() < 1e-4);
+
+        // Пересекаем порог обмена со 2-й вкладкой — вкладка 2 сохраняет текущую визуальную позицию и едет влево
+        let right_trigger_x = tabs[1].x + TAB_MAX * TAB_SWAP_OVERLAP - TAB_MAX + 1.0;
+        drag.cursor_x = right_trigger_x + grab;
+        assert!(apply_drag_to_strip(&mut tabs, &mut drag));
+        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![2, 1, 3]);
+        assert!(drag.reordered);
+        assert!((tabs[0].visual_x() - (TAB_X0 + step)).abs() < 1e-4, "neighbor must not jump on swap");
+        assert!((tabs[0].drag_offset.value - step).abs() < 1e-4);
+        assert_eq!(tabs[0].drag_offset.target, 0.0);
+
+        // Дрожание курсора возле точки обмена не вызывает обратной перестановки (гистерезис)
+        for dx in [-4.0_f32, -2.0, 0.0, 2.0, -6.0] {
+            drag.cursor_x = right_trigger_x + grab + dx;
+            assert!(apply_drag_to_strip(&mut tabs, &mut drag));
+            assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![2, 1, 3]);
+        }
+
+        // Тянем далеко вправо за пределы полосы — вкладка 1 доходит до последнего слота и зажимается по правому краю
+        drag.cursor_x = 5000.0;
+        assert!(apply_drag_to_strip(&mut tabs, &mut drag));
+        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![2, 3, 1]);
+        assert!((tabs[2].visual_x() - (TAB_X0 + 2.0 * step)).abs() < 1e-4);
+
+        // Резкий рывок далеко влево одним кадром — вкладка 1 перелетает в самый первый слот и зажимается на TAB_X0
+        drag.cursor_x = -500.0;
+        assert!(apply_drag_to_strip(&mut tabs, &mut drag));
+        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!((tabs[0].visual_x() - TAB_X0).abs() < 1e-4);
+
+        // Отпускаем: пружины всех вкладок плавно сходятся в 0
+        for t in &mut tabs {
+            t.drag_offset.target = 0.0;
+        }
+        for _ in 0..240 {
+            for t in &mut tabs {
+                t.drag_offset.step(1.0 / 160.0);
+            }
+        }
+        for t in &tabs {
+            assert_eq!(t.drag_offset.value, 0.0);
+            assert_eq!(t.drag_offset.velocity, 0.0);
+        }
+    }
+
+    #[test]
+    fn tab_drag_handles_closing_tabs_unequal_widths_and_escape_cancel() {
+        let mut tabs = vec![
+            MockTab::new(1, 140.0),
+            MockTab::closing(99, 60.0, 0.5),
+            MockTab::new(2, 224.0),
+            MockTab::new(3, 180.0),
+        ];
+        layout_tab_slots(&mut tabs);
+        let vis_before: Vec<(u64, f32)> = tabs.iter().map(|t| (t.id, t.visual_x())).collect();
+
+        let mut drag = TabDrag {
+            id: 1,
+            start_x: TAB_X0 + 40.0,
+            cursor_x: 1000.0,
+            grab_offset: 40.0,
+            origin_open_idx: 0,
+            active: true,
+            reordered: false,
+        };
+        assert!(apply_drag_to_strip(&mut tabs, &mut drag));
+        // Закрывающаяся вкладка 99 остаётся на месте, открытые переставились в [2, 3, 1]
+        let open_ids: Vec<u64> = tabs.iter().filter(|t| !t.closing).map(|t| t.id).collect();
+        assert_eq!(open_ids, vec![2, 3, 1]);
+        assert_eq!(tabs[1].id, 99);
+        assert!(tabs[1].closing);
+        // Неперетаскиваемые вкладки не прыгнули в момент перестановки
+        for &(id, old_x) in &vis_before {
+            if id != 1 {
+                let t = tabs.iter().find(|t| t.id == id).unwrap();
+                assert!((t.visual_x() - old_x).abs() < 1e-4, "tab {id} jumped on swap");
+            }
+        }
+
+        // Отмена по Esc возвращает вкладку 1 на исходный индекс 0 без визуального скачка
+        let dragged_vis_before_cancel = tabs.iter().find(|t| t.id == 1).unwrap().visual_x();
+        assert!(restore_dragged_tab_to_origin(&mut tabs, &drag));
+        let open_after: Vec<u64> = tabs.iter().filter(|t| !t.closing).map(|t| t.id).collect();
+        assert_eq!(open_after, vec![1, 2, 3]);
+        let dragged_after = tabs.iter().find(|t| t.id == 1).unwrap();
+        assert!((dragged_after.visual_x() - dragged_vis_before_cancel).abs() < 1e-4);
+        assert_eq!(dragged_after.drag_offset.target, 0.0);
+    }
+
+    #[test]
+    fn lifted_dragged_tab_emits_shadow_and_border_within_strip() {
+        let mut fs = gfx::make_font_system();
+        let b = Browser::new(&mut fs, 1.0);
+        let mut label = Label::new(&mut fs, 12.5);
+        label.set(&mut fs, "Dragged tab", 1.0);
+        let r = R { x: 120.0, y: TAB_Y, w: TAB_MAX, h: TAB_H };
+
+        let mut bg = Vec::new();
+        let mut fg = Vec::new();
+        let mut texts = Vec::new();
+        b.build_tab(
+            TabVisual {
+                r,
+                vis: 1.0,
+                hover: 1.0,
+                active: 1.0,
+                close_slot: 1.0,
+                close_hover: 0.0,
+                trace: 0.0,
+                lift: 1.0,
+                label: &label,
+            },
+            &mut bg,
+            &mut fg,
+            &mut texts,
+        );
+        assert_eq!(bg.len(), 3, "expected 2 shadow quads + 1 lifted tab card");
+        for q in &bg {
+            assert!(q.rect[1] >= 0.0, "quad bled above strip: {:?}", q.rect);
+            assert!(q.rect[1] + q.rect[3] <= STRIP_H, "quad bled below strip: {:?}", q.rect);
+        }
+        assert!(bg[2].params[1] > 0.0 && bg[2].border[3] > 0.0, "lifted tab card should have a subtle border");
+    }
+
+    #[test]
+    fn tab_load_normal_lifecycle() {
+        let t0 = Instant::now();
+        let mut load = TabLoad::default();
+        assert!(!load.is_loading());
+        assert!(load.next_deadline().is_none());
+
+        load.begin_request(t0);
+        assert!(load.is_loading());
+        assert_eq!(load.next_deadline(), Some(t0 + NAV_START_TIMEOUT));
+
+        assert!(load.on_navigation_starting(1));
+        assert!(load.is_loading());
+        assert!(load.next_deadline().is_none());
+
+        assert!(load.on_content_loading(1));
+        assert!(load.is_loading());
+
+        let t1 = t0 + Duration::from_millis(200);
+        assert!(load.on_dom_content_loaded(1, t1));
+        assert!(load.is_loading());
+        assert_eq!(load.next_deadline(), Some(t1 + DOM_READY_GRACE));
+
+        assert!(load.on_navigation_completed(1));
+        assert!(!load.is_loading());
+        assert!(load.next_deadline().is_none());
+    }
+
+    #[test]
+    fn tab_load_dom_ready_grace_clears_stalled_subresources() {
+        let t0 = Instant::now();
+        let mut load = TabLoad::default();
+        assert!(load.on_navigation_starting(5));
+        assert!(load.on_content_loading(5));
+        assert!(load.on_dom_content_loaded(5, t0));
+        assert!(load.is_loading());
+
+        // До истечения DOM_READY_GRACE полоска ещё видна
+        assert!(!load.poll_timers(t0 + DOM_READY_GRACE - Duration::from_millis(1)));
+        assert!(load.is_loading());
+
+        // После DOM_READY_GRACE индикатор сбрасывается даже при повисших рекламных iframe
+        assert!(load.poll_timers(t0 + DOM_READY_GRACE));
+        assert!(!load.is_loading());
+        assert!(load.next_deadline().is_none());
+
+        // Запоздалые промежуточные события той же навигации не включают полоску обратно
+        assert!(!load.on_content_loading(5));
+        assert!(!load.on_dom_content_loaded(5, t0 + DOM_READY_GRACE));
+        assert!(!load.is_loading());
+
+        // Поздний NavigationCompleted всё равно принимается для финализации вкладки
+        assert!(load.on_navigation_completed(5));
+        assert!(!load.is_loading());
+
+        // Следующая навигация с новым NavigationId запускает загрузку штатно
+        assert!(load.on_navigation_starting(6));
+        assert!(load.is_loading());
+    }
+
+    #[test]
+    fn tab_load_ignores_stale_completed_after_superseded_navigation() {
+        let mut load = TabLoad::default();
+        assert!(load.on_navigation_starting(10));
+        assert!(load.on_navigation_starting(11));
+
+        // Завершение отменённой навигации #10 не должно гасить загрузку #11
+        assert!(!load.on_navigation_completed(10));
+        assert!(load.is_loading());
+
+        assert!(load.on_navigation_completed(11));
+        assert!(!load.is_loading());
+    }
+
+    #[test]
+    fn tab_load_pending_start_timeout_prevents_stuck_indicator() {
+        let t0 = Instant::now();
+        let mut load = TabLoad::default();
+        load.begin_request(t0);
+        assert!(load.is_loading());
+
+        assert!(!load.poll_timers(t0 + NAV_START_TIMEOUT - Duration::from_millis(1)));
+        assert!(load.is_loading());
+
+        assert!(load.poll_timers(t0 + NAV_START_TIMEOUT));
+        assert!(!load.is_loading());
+        assert!(load.next_deadline().is_none());
+    }
+
+    #[test]
+    fn tab_load_manual_stop_suppresses_late_events_and_allows_next_nav() {
+        let t0 = Instant::now();
+        let mut load = TabLoad::default();
+        assert!(load.on_navigation_starting(20));
+        load.stop();
+        assert!(!load.is_loading());
+        assert!(load.next_deadline().is_none());
+
+        assert!(!load.on_navigation_starting(20));
+        assert!(!load.on_content_loading(20));
+        assert!(!load.on_dom_content_loaded(20, t0));
+        assert!(!load.is_loading());
+
+        // Новая навигация работает нормально
+        assert!(load.on_navigation_starting(21));
+        assert!(load.is_loading());
+    }
+
+    #[test]
+    fn tab_load_redirect_keeps_same_navigation_id() {
+        let t0 = Instant::now();
+        let mut load = TabLoad::default();
+        assert!(load.on_navigation_starting(30));
+        assert!(load.on_navigation_starting(30));
+        assert!(load.on_content_loading(30));
+        assert!(load.on_dom_content_loaded(30, t0));
+        assert!(load.on_navigation_completed(30));
+        assert!(!load.is_loading());
+    }
+
+    #[test]
+    fn tab_order_reopens_between_same_neighbors_for_single_and_repeated_close() {
+        let mut order = TabOrder::default();
+        let mut open = vec![1, 2, 3, 4];
+        for &id in &open {
+            order.push(id);
+        }
+
+        // Закрыли вкладку 2 между 1 и 3 → возвращается между 1 и 3
+        open.retain(|&id| id != 2);
+        let idx = order.reopen(2, Some(1), 5, &open);
+        assert_eq!(idx, 1);
+        open.insert(idx, 5);
+        assert_eq!(open, vec![1, 5, 3, 4]);
+
+        // Повторное закрытие уже возвращённой вкладки 5 и возврат снова кладут её между 1 и 3
+        open.retain(|&id| id != 5);
+        let idx2 = order.reopen(5, Some(1), 6, &open);
+        assert_eq!(idx2, 1);
+        open.insert(idx2, 6);
+        assert_eq!(open, vec![1, 6, 3, 4]);
+
+        // Крайняя левая (1) и крайняя правая (4) возвращаются на края
+        open.retain(|&id| id != 1);
+        let left_idx = order.reopen(1, Some(0), 7, &open);
+        assert_eq!(left_idx, 0);
+        open.insert(left_idx, 7);
+        assert_eq!(open, vec![7, 6, 3, 4]);
+
+        open.retain(|&id| id != 4);
+        // Даже если в конец добавили новую вкладку 8, закрытая 4 вернётся сразу после 3 (перед 8)
+        open.push(8);
+        order.push(8);
+        let right_idx = order.reopen(4, Some(3), 9, &open);
+        assert_eq!(right_idx, 3);
+        open.insert(right_idx, 9);
+        assert_eq!(open, vec![7, 6, 3, 9, 8]);
+    }
+
+    #[test]
+    fn tab_order_reopens_multiple_adjacent_closed_tabs_in_any_order() {
+        // Случай 1: закрыли слева направо (2, 3), возвращаем в LIFO (3, затем 2)
+        {
+            let mut order = TabOrder::default();
+            let mut open = vec![1, 2, 3, 4];
+            for &id in &open {
+                order.push(id);
+            }
+            open.retain(|&id| id != 2 && id != 3);
+            let i3 = order.reopen(3, Some(1), 13, &open);
+            open.insert(i3, 13);
+            let i2 = order.reopen(2, Some(1), 12, &open);
+            open.insert(i2, 12);
+            assert_eq!(open, vec![1, 12, 13, 4]);
+        }
+
+        // Случай 2: закрыли слева направо (2, 3), возвращаем из истории в обратном порядке (2, затем 3)
+        {
+            let mut order = TabOrder::default();
+            let mut open = vec![1, 2, 3, 4];
+            for &id in &open {
+                order.push(id);
+            }
+            open.retain(|&id| id != 2 && id != 3);
+            let i2 = order.reopen(2, Some(1), 12, &open);
+            open.insert(i2, 12);
+            let i3 = order.reopen(3, Some(1), 13, &open);
+            open.insert(i3, 13);
+            assert_eq!(open, vec![1, 12, 13, 4]);
+        }
+
+        // Случай 3: закрыли 3, потом 2, потом 4 из [1, 2, 3, 4, 5], возвращаем 4 → 2 → 3
+        {
+            let mut order = TabOrder::default();
+            let mut open = vec![1, 2, 3, 4, 5];
+            for &id in &open {
+                order.push(id);
+            }
+            open.retain(|&id| id != 3 && id != 2 && id != 4);
+            let i4 = order.reopen(4, Some(1), 14, &open);
+            open.insert(i4, 14);
+            assert_eq!(open, vec![1, 14, 5]);
+            let i2 = order.reopen(2, Some(1), 12, &open);
+            open.insert(i2, 12);
+            assert_eq!(open, vec![1, 12, 14, 5]);
+            let i3 = order.reopen(3, Some(2), 13, &open);
+            open.insert(i3, 13);
+            assert_eq!(open, vec![1, 12, 13, 14, 5]);
+        }
+    }
+
+    #[test]
+    fn tab_order_preserves_neighbors_across_tab_drags_and_pruning() {
+        let mut order = TabOrder::default();
+        let mut open = vec![1, 2, 3, 4];
+        for &id in &open {
+            order.push(id);
+        }
+
+        // Закрыли 2 между 1 и 3
+        open.retain(|&id| id != 2);
+
+        // Перетащили вкладку 4 в самое начало (влево от 1): [4, 1, 3]
+        open = vec![4, 1, 3];
+        order.on_tab_moved(4, &open);
+
+        // Возврат 2 всё равно вставляет её точно между 1 и 3: [4, 1, 20, 3]
+        let idx = order.reopen(2, Some(1), 20, &open);
+        assert_eq!(idx, 2);
+        open.insert(idx, 20);
+        assert_eq!(open, vec![4, 1, 20, 3]);
+
+        // Снова закрыли 20, затем перетащили 3 вправо за новую вкладку 5: [4, 1, 5, 3]
+        open.retain(|&id| id != 20);
+        open.push(5);
+        order.push(5);
+        open = vec![4, 1, 5, 3];
+        order.on_tab_moved(3, &open);
+        let idx2 = order.reopen(20, Some(2), 21, &open);
+        assert_eq!(idx2, 2);
+        open.insert(idx2, 21);
+        assert_eq!(open, vec![4, 1, 21, 5, 3]);
+
+        // Очистка следов оставляет только открытые и актуальные закрытые; при отсутствии следа работает запасной индекс
+        open.retain(|&id| id != 21);
+        order.prune(&open, &[]);
+        let fallback_idx = order.reopen(21, Some(2), 22, &open);
+        assert_eq!(fallback_idx, 2);
+        open.insert(fallback_idx, 22);
+        assert_eq!(open, vec![4, 1, 22, 5, 3]);
+
+        // Запасной индекс без позиции кладёт вкладку в конец
+        let end_idx = order.reopen(0, None, 23, &open);
+        assert_eq!(end_idx, open.len());
+    }
+
+    #[test]
+    fn vec_index_for_open_index_skips_closing_tabs_cleanly() {
+        let tabs = vec![
+            MockTab::closing(90, 40.0, 0.4),
+            MockTab::new(1, 224.0),
+            MockTab::closing(91, 80.0, 0.7),
+            MockTab::new(2, 224.0),
+            MockTab::closing(92, 50.0, 0.5),
+        ];
+        // Открытые вкладки: [1, 2]
+        assert_eq!(vec_index_for_open_index_in(&tabs, 0), 0);
+        assert_eq!(vec_index_for_open_index_in(&tabs, 1), 2);
+        assert_eq!(vec_index_for_open_index_in(&tabs, 2), 4);
+        assert_eq!(vec_index_for_open_index_in(&tabs, 99), 5);
+    }
+
+    #[test]
+    fn reopening_tab_in_middle_of_full_strip_keeps_new_tab_button_stationary() {
+        let dt = 1.0 / 160.0;
+        let avail = 1280.0 - TAB_X0 - 3.0 * CTRL_W - NEW_BTN - 24.0;
+        let w7 = (avail / 7.0 - TAB_GAP).clamp(TAB_MIN, TAB_MAX);
+        let w8 = (avail / 8.0 - TAB_GAP).clamp(TAB_MIN, TAB_MAX);
+        let expected_end = TAB_X0 + 7.0 * (w7 + TAB_GAP);
+
+        let mut existing: Vec<Spring> = (0..7)
+            .map(|_| {
+                let mut s = Spring::new(w7, TAB_OMEGA).with_eps(TAB_WIDTH_EPS);
+                s.target = w8;
+                s
+            })
+            .collect();
+        let mut reopened_w = Spring::new(0.0, TAB_OMEGA).with_eps(TAB_WIDTH_EPS);
+        let mut reopened_o = Spring::new(0.0, TAB_OMEGA).with_eps(TAB_OPEN_EPS);
+        reopened_w.target = w8;
+        reopened_o.target = 1.0;
+
+        for frame in 0..160 {
+            let mut x = TAB_X0;
+            for (i, t) in existing.iter_mut().enumerate() {
+                if i == 3 {
+                    reopened_w.step(dt);
+                    reopened_o.step(dt);
+                    x += tab_slot_advance(reopened_w.value, reopened_o.value);
+                }
+                t.step(dt);
+                x += tab_slot_advance(t.value, 1.0);
+            }
+            assert!(
+                (x - expected_end).abs() < 0.35,
+                "frame {frame}: strip end drifted from {expected_end} to {x}"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_order_insert_after_places_new_tab_next_to_target() {
+        let mut order = TabOrder::default();
+        order.push(1);
+        order.push(2);
+        order.push(3);
+        let idx = order.insert_after(1, 10, &[1, 2, 3]);
+        assert_eq!(idx, 1);
+        let idx2 = order.insert_after(3, 11, &[1, 10, 2, 3]);
+        assert_eq!(idx2, 4);
     }
 }

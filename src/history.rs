@@ -68,6 +68,11 @@ pub struct ClosedTab {
     pub url: String,
     pub title: String,
     pub closed_at: i64,
+    /// Исходный `Tab::id` закрытой вкладки для точного возврата между теми же вкладками
+    /// через `Browser::tab_order` (0 — если позиция неизвестна).
+    pub tab_id: u64,
+    /// Индекс среди открытых вкладок в момент закрытия (запасная позиция, если след не найден).
+    pub tab_index: Option<usize>,
 }
 
 impl ClosedTab {
@@ -448,33 +453,49 @@ impl HistoryStore {
     }
 
     /// Добавляет закрытую вкладку в список «Недавно закрытые» (для UI и `Ctrl + Shift + T`).
-    pub fn record_closed_tab(&mut self, url: &str, title: &str) {
-        self.record_closed_tab_at(url, title, now_unix_secs());
+    /// Сохраняет исходный `tab_id` и индекс `tab_index`, чтобы вернуть вкладку между теми же вкладками.
+    /// Возвращает `true`, если вкладка добавлена в список.
+    pub fn record_closed_tab(&mut self, url: &str, title: &str, tab_id: u64, tab_index: usize) -> bool {
+        self.record_closed_tab_with_pos_at(url, title, tab_id, Some(tab_index), now_unix_secs())
     }
 
-    pub fn record_closed_tab_at(&mut self, url: &str, title: &str, now: i64) {
+    #[cfg(test)]
+    pub fn record_closed_tab_at(&mut self, url: &str, title: &str, now: i64) -> bool {
+        self.record_closed_tab_with_pos_at(url, title, 0, None, now)
+    }
+
+    pub fn record_closed_tab_with_pos_at(
+        &mut self,
+        url: &str,
+        title: &str,
+        tab_id: u64,
+        tab_index: Option<usize>,
+        now: i64,
+    ) -> bool {
         let url = url.trim();
         if !is_recordable_url(url) || self.is_url_excluded(url) {
-            return;
+            return false;
         }
         let clean_title = {
             let t = clean_field(title);
             if is_placeholder_title(&t) { String::new() } else { t }
         };
-        if self.closed_tabs.first().is_some_and(|c| c.url == url) {
-            if let Some(first) = self.closed_tabs.first_mut() {
-                first.closed_at = now;
-                if !clean_title.is_empty() {
-                    first.title = clean_title;
-                }
-            }
-            return;
-        }
         let id = self.alloc_closed_id();
-        self.closed_tabs.insert(0, ClosedTab { id, url: url.to_string(), title: clean_title, closed_at: now });
+        self.closed_tabs.insert(
+            0,
+            ClosedTab {
+                id,
+                url: url.to_string(),
+                title: clean_title,
+                closed_at: now,
+                tab_id,
+                tab_index,
+            },
+        );
         if self.closed_tabs.len() > MAX_CLOSED_TABS {
             self.closed_tabs.truncate(MAX_CLOSED_TABS);
         }
+        true
     }
 
     /// Извлекает последнюю закрытую вкладку (`Ctrl + Shift + T`).
@@ -1266,10 +1287,18 @@ mod tests {
     #[test]
     fn closed_tabs_stack_and_date_formatting() {
         let mut store = HistoryStore::empty();
-        store.record_closed_tab_at("https://a.com", "A", 100);
-        store.record_closed_tab_at("https://b.com", "B", 200);
-        assert_eq!(store.pop_closed_tab().unwrap().url, "https://b.com");
-        assert_eq!(store.pop_closed_tab().unwrap().url, "https://a.com");
+        assert!(store.record_closed_tab_with_pos_at("https://a.com", "A", 10, Some(1), 100));
+        assert!(store.record_closed_tab_with_pos_at("https://b.com", "B", 20, Some(2), 200));
+        // Две подряд закрытые вкладки с одинаковым URL сохраняют обе свои позиции в стеке
+        assert!(store.record_closed_tab_with_pos_at("https://b.com", "B2", 30, Some(4), 300));
+        assert!(!store.record_closed_tab_with_pos_at("about:blank", "Главная", 40, Some(0), 400));
+
+        let c3 = store.pop_closed_tab().unwrap();
+        assert_eq!((c3.url.as_str(), c3.tab_id, c3.tab_index), ("https://b.com", 30, Some(4)));
+        let c2 = store.pop_closed_tab().unwrap();
+        assert_eq!((c2.url.as_str(), c2.tab_id, c2.tab_index), ("https://b.com", 20, Some(2)));
+        let c1 = store.pop_closed_tab().unwrap();
+        assert_eq!((c1.url.as_str(), c1.tab_id, c1.tab_index), ("https://a.com", 10, Some(1)));
         assert!(store.pop_closed_tab().is_none());
 
         // Проверка форматирования дней и UTC+5 смещения

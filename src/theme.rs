@@ -105,13 +105,31 @@ pub fn with_alpha(c: Rgba, a: f32) -> Rgba {
     [c[0], c[1], c[2], c[3] * a]
 }
 
+/// Смешивание двух цветов в премультиплицированном альфа (возвращает не премультиплицированный `Rgba`).
+/// При разной прозрачности `a` и `b` покомпонентное смешивание RGB и альфы даёт паразитную
+/// яркую вспышку посередине перехода (например, `[1, 1, 1, 0.025]` → тёмный непрозрачный фон);
+/// в премультиплицированном пространстве переход линеен и монотонен поверх любого фона.
 pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let w0 = 1.0 - t;
+    let a0 = a[3].clamp(0.0, 1.0);
+    let a1 = b[3].clamp(0.0, 1.0);
+    let alpha = a0 * w0 + a1 * t;
+    if alpha <= 1e-6 {
+        return [a[0] * w0 + b[0] * t, a[1] * w0 + b[1] * t, a[2] * w0 + b[2] * t, 0.0];
+    }
+    let inv = 1.0 / alpha;
     [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-        a[3] + (b[3] - a[3]) * t,
+        (a[0] * a0 * w0 + b[0] * a1 * t) * inv,
+        (a[1] * a0 * w0 + b[1] * a1 * t) * inv,
+        (a[2] * a0 * w0 + b[2] * a1 * t) * inv,
+        alpha,
     ]
 }
 
@@ -142,5 +160,51 @@ mod tests {
         assert_eq!(parse_hex("#12345"), None);
         assert_eq!(parse_hex("#1234567"), None);
         assert_eq!(parse_hex("#GGGGGG"), None);
+    }
+
+    #[test]
+    fn mix_transitions_linearly_over_background_without_alpha_flash() {
+        let over = |fg: Rgba, bg: Rgba| -> [f32; 3] {
+            let a = fg[3].clamp(0.0, 1.0);
+            [
+                fg[0] * a + bg[0] * (1.0 - a),
+                fg[1] * a + bg[1] * (1.0 - a),
+                fg[2] * a + bg[2] * (1.0 - a),
+            ]
+        };
+
+        let cases = [
+            ([1.0, 1.0, 1.0, 0.025], TAB_HOVER, FIELD_BG),
+            ([1.0, 1.0, 1.0, 0.025], TOOLBAR_BG, FIELD_BG),
+            ([1.0, 1.0, 1.0, 0.06], with_alpha(ACCENT_DIM, 0.80), FIELD_BG),
+            ([1.0, 1.0, 1.0, 0.0], with_alpha(ACCENT_DIM, 0.45), STRIP_BG),
+            (FIELD_BG, with_alpha(CLOSE_RED, 0.22), TOOLBAR_BG),
+        ];
+
+        for (a, b, bg) in cases {
+            assert_eq!(mix(a, b, 0.0), a);
+            assert_eq!(mix(a, b, 1.0), b);
+            let start = over(a, bg);
+            let end = over(b, bg);
+            for step in 1..20 {
+                let t = step as f32 / 20.0;
+                let c = mix(a, b, t);
+                assert!(c.iter().all(|v| v.is_finite()), "non-finite color at t={t}: {c:?}");
+                let got = over(c, bg);
+                for ch in 0..3 {
+                    let expected = start[ch] + (end[ch] - start[ch]) * t;
+                    assert!(
+                        (got[ch] - expected).abs() < 1e-5,
+                        "non-linear transition at t={t}, ch={ch}: got={}, expected={expected} (a={a:?}, b={b:?})",
+                        got[ch]
+                    );
+                }
+            }
+        }
+
+        // Оба цвета полностью прозрачны — без деления на ноль и NaN
+        let zero = mix([1.0, 1.0, 1.0, 0.0], [0.2, 0.3, 0.4, 0.0], 0.5);
+        assert!(zero.iter().all(|v| v.is_finite()));
+        assert_eq!(zero[3], 0.0);
     }
 }

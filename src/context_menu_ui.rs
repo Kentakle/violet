@@ -1,0 +1,1005 @@
+//! Всплывающее контекстное меню Violet (для ПКМ внутри страницы и ПКМ по верхним вкладкам).
+//!
+//! Рисуется на GPU поверх чёткого снимка страницы (без размытия и затемнения экрана),
+//! с привязкой к физическим пикселям, плавной пружиной появления, поддержкой
+//! пользовательской плотности, скругления, иконок, горячих клавиш, разделителей,
+//! подменю 1-го уровня и полной клавиатурной навигации.
+
+use glyphon::FontSystem;
+
+use crate::anim::{Anim, FAST, NORMAL, Spring};
+use crate::context_menu::{
+    ContextMenuScope, ContextMenuStyle, RuntimeMenuAction, RuntimeMenuEntry,
+};
+use crate::gfx::{Label, Quad, Text};
+use crate::panel::{Anchor, BR, El, Font, HIDDEN, Lay, Place, Q, R, Rule, SHOW_OMEGA, TL, anim_id, contains, vcut};
+use crate::theme::{self, Rgba, mix, with_alpha};
+
+const MENU_MIN_W: f32 = 196.0;
+const MENU_MAX_W: f32 = 340.0;
+const SUBMENU_GAP: f32 = 4.0;
+const MARGIN: f32 = 8.0;
+const DIVIDER_COLOR: Rgba = [1.0, 1.0, 1.0, 0.08];
+const PANEL_BORDER: Rgba = [1.0, 1.0, 1.0, 0.10];
+const ICON_CHECK: &str = "\u{E73E}";
+const ICON_SUBMENU: &str = "\u{E76C}";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ContextMenuHit {
+    None,
+    Outside,
+    Panel,
+    Item(usize),
+    SubItem(usize, usize),
+}
+
+impl ContextMenuHit {
+    pub fn clickable(self) -> bool {
+        matches!(self, ContextMenuHit::Item(_) | ContextMenuHit::SubItem(_, _))
+    }
+}
+
+pub struct ContextMenuUi {
+    open: bool,
+    show: Spring,
+    scope: ContextMenuScope,
+    /// Идентификатор отложенного запроса WebView2 (если открыто меню страницы)
+    page_req_id: Option<u64>,
+    style: ContextMenuStyle,
+    anchor: (f32, f32),
+    entries: Vec<RuntimeMenuEntry>,
+    hover: ContextMenuHit,
+    pressed: Option<ContextMenuHit>,
+    /// Активный индекс при клавиатурной навигации по основному списку
+    kbd_idx: Option<usize>,
+    /// Открытое подменю (индекс родительского элемента в `entries`)
+    open_submenu: Option<usize>,
+    /// Активный индекс при клавиатурной навигации по подменю
+    kbd_sub_idx: Option<usize>,
+    scroll: Anim,
+    scroll_max: f32,
+    scroll_rect: R,
+    labels: Vec<(String, f32, Font, Label)>,
+    anims: Vec<(u64, Anim)>,
+    els: Vec<El<ContextMenuHit>>,
+    anchors: Vec<Anchor>,
+    /// Границы всех нарисованных панелей (основная + подменю) в логических px
+    content_bounds: R,
+    busy: bool,
+    scale: f32,
+    win: (f32, f32),
+}
+
+impl ContextMenuUi {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            show: Spring::new(0.0, SHOW_OMEGA).with_eps(0.003),
+            scope: ContextMenuScope::Tab,
+            page_req_id: None,
+            style: ContextMenuStyle::default(),
+            anchor: (0.0, 0.0),
+            entries: Vec::new(),
+            hover: ContextMenuHit::None,
+            pressed: None,
+            kbd_idx: None,
+            open_submenu: None,
+            kbd_sub_idx: None,
+            scroll: Anim::new(0.0, NORMAL),
+            scroll_max: 0.0,
+            scroll_rect: [0.0; 4],
+            labels: Vec::new(),
+            anims: Vec::new(),
+            els: Vec::new(),
+            anchors: Vec::new(),
+            content_bounds: [0.0; 4],
+            busy: false,
+            scale: 1.0,
+            win: (0.0, 0.0),
+        }
+    }
+
+    pub fn open_menu(
+        &mut self,
+        scope: ContextMenuScope,
+        page_req_id: Option<u64>,
+        anchor: (f32, f32),
+        style: ContextMenuStyle,
+        entries: Vec<RuntimeMenuEntry>,
+        from_show: Option<f32>,
+    ) {
+        self.open = true;
+        self.scope = scope;
+        self.page_req_id = page_req_id;
+        self.anchor = anchor;
+        self.style = style;
+        self.entries = entries;
+        self.hover = ContextMenuHit::None;
+        self.pressed = None;
+        self.kbd_idx = None;
+        self.open_submenu = None;
+        self.kbd_sub_idx = None;
+        self.scroll.snap(0.0);
+        self.scroll_max = 0.0;
+        self.anims.clear();
+        if let Some(v) = from_show {
+            self.show.snap(v);
+        } else {
+            self.show.snap(0.0);
+        }
+        self.show.target = 1.0;
+    }
+
+    pub fn take_page_req_id(&mut self) -> Option<u64> {
+        self.page_req_id.take()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn visible(&self) -> bool {
+        self.open || self.show.value > HIDDEN
+    }
+
+    pub fn alpha(&self) -> f32 {
+        self.show.value.clamp(0.0, 1.0)
+    }
+
+    pub fn finished_closing(&self) -> bool {
+        !self.open && self.show.value <= HIDDEN
+    }
+
+    pub fn close(&mut self) {
+        if self.open {
+            self.open = false;
+            self.hover = ContextMenuHit::None;
+            self.pressed = None;
+            self.kbd_idx = None;
+            self.open_submenu = None;
+            self.kbd_sub_idx = None;
+        }
+    }
+
+    pub fn snap_closed(&mut self) {
+        self.open = false;
+        self.show.snap(0.0);
+        self.page_req_id = None;
+        self.entries.clear();
+        self.anims.clear();
+        self.els.clear();
+        self.anchors.clear();
+        self.hover = ContextMenuHit::None;
+        self.pressed = None;
+        self.kbd_idx = None;
+        self.open_submenu = None;
+        self.kbd_sub_idx = None;
+        self.scroll.snap(0.0);
+        self.scroll_max = 0.0;
+        self.scroll_rect = [0.0; 4];
+        self.content_bounds = [0.0; 4];
+        if self.labels.len() > 256 {
+            self.labels.clear();
+        }
+    }
+
+    pub fn hover(&self) -> ContextMenuHit {
+        self.hover
+    }
+
+    pub fn set_hover(&mut self, h: ContextMenuHit) {
+        if self.hover == h {
+            return;
+        }
+        self.hover = h;
+        match h {
+            ContextMenuHit::Item(idx) => {
+                self.kbd_idx = None;
+                self.kbd_sub_idx = None;
+                let has_sub = matches!(
+                    self.entries.get(idx),
+                    Some(RuntimeMenuEntry::Item(it)) if it.enabled && !it.children.is_empty()
+                );
+                self.open_submenu = if has_sub { Some(idx) } else { None };
+            }
+            ContextMenuHit::SubItem(parent_idx, _) => {
+                self.kbd_sub_idx = None;
+                self.open_submenu = Some(parent_idx);
+            }
+            ContextMenuHit::Panel => {}
+            ContextMenuHit::Outside | ContextMenuHit::None => {}
+        }
+    }
+
+    pub fn set_pressed(&mut self, h: Option<ContextMenuHit>) {
+        self.pressed = h;
+    }
+
+    pub fn take_pressed(&mut self) -> Option<ContextMenuHit> {
+        self.pressed.take()
+    }
+
+    pub fn hit(&self, p: (f32, f32)) -> ContextMenuHit {
+        if !self.open {
+            return ContextMenuHit::None;
+        }
+        self.els
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                El::Hit { r, hit } if contains(*r, p) => Some(*hit),
+                _ => None,
+            })
+            .unwrap_or(ContextMenuHit::None)
+    }
+
+    pub fn scroll_at(&mut self, p: (f32, f32), d: f32) -> bool {
+        if !self.open || self.scroll_max <= 0.5 || !contains(self.scroll_rect, p) {
+            return false;
+        }
+        let t = (self.scroll.target + d).clamp(0.0, self.scroll_max);
+        if (t - self.scroll.target).abs() > 1e-4 {
+            self.scroll.set(t);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Возвращает действие по клику на пункт меню (если пункт активен и не является подменю).
+    pub fn action_for_hit(&self, hit: ContextMenuHit) -> Option<RuntimeMenuAction> {
+        match hit {
+            ContextMenuHit::Item(idx) => match self.entries.get(idx) {
+                Some(RuntimeMenuEntry::Item(it)) if it.enabled && it.children.is_empty() => {
+                    (!matches!(it.action, RuntimeMenuAction::None)).then(|| it.action.clone())
+                }
+                _ => None,
+            },
+            ContextMenuHit::SubItem(pidx, cidx) => match self.entries.get(pidx) {
+                Some(RuntimeMenuEntry::Item(parent)) => match parent.children.get(cidx) {
+                    Some(RuntimeMenuEntry::Item(it)) if it.enabled => {
+                        (!matches!(it.action, RuntimeMenuAction::None)).then(|| it.action.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // ─────────── Клавиатурная навигация ───────────
+
+    fn enabled_indices(entries: &[RuntimeMenuEntry]) -> Vec<usize> {
+        entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                RuntimeMenuEntry::Item(it) if it.enabled => Some(i),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn move_selection(&mut self, delta: i32) -> bool {
+        if !self.open {
+            return false;
+        }
+        if let (Some(pidx), Some(cur_sub)) = (self.open_submenu, self.kbd_sub_idx)
+            && let Some(RuntimeMenuEntry::Item(parent)) = self.entries.get(pidx)
+        {
+            let ids = Self::enabled_indices(&parent.children);
+            if ids.is_empty() {
+                return false;
+            }
+            let pos = ids.iter().position(|&i| i == cur_sub).unwrap_or(0) as i32;
+            let next = ids[(pos + delta).rem_euclid(ids.len() as i32) as usize];
+            self.kbd_sub_idx = Some(next);
+            self.hover = ContextMenuHit::SubItem(pidx, next);
+            return true;
+        }
+
+        let ids = Self::enabled_indices(&self.entries);
+        if ids.is_empty() {
+            return false;
+        }
+        let cur = self.kbd_idx.or_else(|| match self.hover {
+            ContextMenuHit::Item(i) => Some(i),
+            _ => None,
+        });
+        let next = match cur.and_then(|c| ids.iter().position(|&i| i == c)) {
+            Some(pos) => ids[(pos as i32 + delta).rem_euclid(ids.len() as i32) as usize],
+            None => {
+                if delta >= 0 {
+                    ids[0]
+                } else {
+                    *ids.last().unwrap()
+                }
+            }
+        };
+        self.kbd_idx = Some(next);
+        self.kbd_sub_idx = None;
+        self.open_submenu = None;
+        self.hover = ContextMenuHit::Item(next);
+        true
+    }
+
+    pub fn open_selected_submenu(&mut self) -> bool {
+        let Some(idx) = self.kbd_idx.or_else(|| match self.hover {
+            ContextMenuHit::Item(i) => Some(i),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(RuntimeMenuEntry::Item(parent)) = self.entries.get(idx) else {
+            return false;
+        };
+        if !parent.enabled || parent.children.is_empty() {
+            return false;
+        }
+        let ids = Self::enabled_indices(&parent.children);
+        let first = ids.first().copied();
+        self.open_submenu = Some(idx);
+        self.kbd_idx = Some(idx);
+        self.kbd_sub_idx = first;
+        if let Some(c) = first {
+            self.hover = ContextMenuHit::SubItem(idx, c);
+        }
+        true
+    }
+
+    pub fn close_submenu(&mut self) -> bool {
+        if let Some(pidx) = self.open_submenu.take() {
+            self.kbd_sub_idx = None;
+            self.kbd_idx = Some(pidx);
+            self.hover = ContextMenuHit::Item(pidx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn activate_selected(&mut self) -> Option<RuntimeMenuAction> {
+        if let (Some(pidx), Some(cidx)) = (self.open_submenu, self.kbd_sub_idx) {
+            return self.action_for_hit(ContextMenuHit::SubItem(pidx, cidx));
+        }
+        let idx = self.kbd_idx.or_else(|| match self.hover {
+            ContextMenuHit::Item(i) => Some(i),
+            _ => None,
+        })?;
+        if let Some(RuntimeMenuEntry::Item(it)) = self.entries.get(idx)
+            && it.enabled
+            && !it.children.is_empty()
+        {
+            self.open_selected_submenu();
+            return None;
+        }
+        self.action_for_hit(ContextMenuHit::Item(idx))
+    }
+
+    // ─────────── Кэш подписей и анимаций ───────────
+
+    fn label_of(&mut self, fs: &mut FontSystem, text: &str, size: f32, font: Font) -> usize {
+        let scale = self.scale;
+        let i = match self
+            .labels
+            .iter()
+            .position(|(t, sz, f, _)| t == text && (*sz - size).abs() < 0.01 && *f == font)
+        {
+            Some(i) => i,
+            None => {
+                let mut l = match font {
+                    Font::Normal => Label::new(fs, size),
+                    Font::Bold => Label::bold(fs, size),
+                    Font::Icon => Label::icon(fs, size, text, scale),
+                };
+                l.set(fs, text, scale);
+                self.labels.push((text.to_string(), size, font, l));
+                self.labels.len() - 1
+            }
+        };
+        self.labels[i].3.set(fs, text, scale);
+        i
+    }
+
+    fn text_w(&self, label: usize) -> f32 {
+        self.labels[label].3.width() / self.scale
+    }
+
+    fn fit_label(&mut self, fs: &mut FontSystem, text: &str, size: f32, max_w: f32) -> usize {
+        let lab = self.label_of(fs, text, size, Font::Normal);
+        if self.text_w(lab) <= max_w {
+            return lab;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let mut s: String = chars[..mid].iter().collect();
+            s.push('…');
+            let l = self.label_of(fs, &s, size, Font::Normal);
+            if self.text_w(l) <= max_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let mut s: String = chars[..lo].iter().collect();
+        s.push('…');
+        self.label_of(fs, &s, size, Font::Normal)
+    }
+
+    fn anim(&mut self, id: u64, target: f32, rate: f32, dt: f32) -> f32 {
+        let i = match self.anims.iter().position(|(k, _)| *k == id) {
+            Some(i) => i,
+            None => {
+                self.anims.push((id, Anim::new(target, rate)));
+                self.anims.len() - 1
+            }
+        };
+        let a = &mut self.anims[i].1;
+        a.set(target);
+        self.busy |= a.step(dt);
+        a.value
+    }
+
+    fn measure_menu(&mut self, fs: &mut FontSystem, entries: &[RuntimeMenuEntry], max_w_limit: f32) -> (f32, f32) {
+        let st = self.style;
+        let row_h = st.density.row_height();
+        let div_h = st.density.divider_height();
+        let pad_x = st.density.pad_x();
+        let pad_y = st.density.pad_y();
+        let font_sz = st.density.font_size();
+        let sc_sz = (font_sz - 1.5).max(10.5);
+
+        let any_checked = entries
+            .iter()
+            .any(|e| matches!(e, RuntimeMenuEntry::Item(it) if it.checked));
+        let left_slot = if st.show_icons || any_checked { 24.0 } else { 0.0 };
+
+        let mut max_row_w = MENU_MIN_W;
+        let mut total_h = pad_y * 2.0;
+
+        for e in entries {
+            match e {
+                RuntimeMenuEntry::Separator => total_h += div_h,
+                RuntimeMenuEntry::Item(it) => {
+                    total_h += row_h;
+                    let lab = self.label_of(fs, &it.label, font_sz, Font::Normal);
+                    let mut rw = pad_x * 2.0 + 8.0 + left_slot + self.text_w(lab);
+                    if !it.children.is_empty() {
+                        rw += 22.0;
+                    } else if st.show_shortcuts && !it.shortcut.is_empty() {
+                        let sl = self.label_of(fs, &it.shortcut, sc_sz, Font::Normal);
+                        rw += 20.0 + self.text_w(sl);
+                    }
+                    max_row_w = max_row_w.max(rw);
+                }
+            }
+        }
+        let w = max_row_w.clamp(MENU_MIN_W.min(max_w_limit), max_w_limit.min(MENU_MAX_W));
+        (w, total_h)
+    }
+
+    // ─────────── Раскладка кадра ───────────
+
+    pub fn update(&mut self, fs: &mut FontSystem, scale: f32, dt: f32, win: (f32, f32)) -> bool {
+        self.busy = false;
+        self.scale = scale;
+        self.win = win;
+        self.show.target = if self.open { 1.0 } else { 0.0 };
+        self.busy |= self.show.step(dt);
+        if !self.visible() || self.entries.is_empty() {
+            self.els.clear();
+            self.anchors.clear();
+            self.scroll_rect = [0.0; 4];
+            self.content_bounds = [0.0; 4];
+            return self.busy;
+        }
+
+        let (ww, wh) = win;
+        let entries_snapshot = self.entries.clone();
+        let max_w_limit = (ww - MARGIN * 2.0).max(160.0);
+        let (pw, natural_h) = self.measure_menu(fs, &entries_snapshot, max_w_limit);
+        let max_h = (wh - MARGIN * 2.0).max(80.0);
+        let ph = natural_h.min(max_h);
+        self.scroll_max = (natural_h - ph).max(0.0);
+        if self.scroll.target > self.scroll_max {
+            self.scroll.set(self.scroll_max);
+        }
+        self.busy |= self.scroll.step(dt);
+        let sy = self.scroll.value;
+
+        // Умное позиционирование: открываем вправо-вниз от курсора, при нехватке места переворачиваем
+        let mut px = self.anchor.0;
+        if px + pw > ww - MARGIN {
+            px = (self.anchor.0 - pw).max(MARGIN);
+        }
+        px = px.clamp(MARGIN, (ww - pw - MARGIN).max(MARGIN));
+
+        let mut py = self.anchor.1;
+        if py + ph > wh - MARGIN {
+            py = (self.anchor.1 - ph).max(MARGIN);
+        }
+        py = py.clamp(MARGIN, (wh - ph - MARGIN).max(MARGIN));
+
+        let panel: R = [px, py, pw, ph];
+        self.scroll_rect = panel;
+        let radius = self.style.corner_radius as f32;
+
+        let mut l = Lay { els: Vec::with_capacity(128), an: Vec::with_capacity(96) };
+        l.an.push(Anchor { x: px, y: py, rule: Rule::Root }); // TL
+        l.an.push(Anchor { x: px + pw, y: py + ph, rule: Rule::Root }); // BR
+
+        l.hit([0.0, 0.0, ww, wh], ContextMenuHit::Outside);
+        l.hit(panel, ContextMenuHit::Panel);
+
+        // Тень и подложка основной панели
+        Self::draw_panel_chrome(&mut l, panel, TL, BR, radius);
+
+        let pad_y = self.style.density.pad_y();
+        let clip_top = py + pad_y;
+        let clip_bot = py + ph - pad_y;
+        let c_top = l.pin(TL, TL, px, clip_top);
+        let c_bot = l.pin(BR, BR, px + pw, clip_bot);
+
+        let mut submenu_row_y: Option<f32> = None;
+        self.draw_entries(
+            fs,
+            &mut l,
+            &entries_snapshot,
+            panel,
+            TL,
+            BR,
+            (c_top, c_bot),
+            (clip_top, clip_bot),
+            sy,
+            dt,
+            None,
+            &mut submenu_row_y,
+        );
+
+        let mut min_x = px;
+        let mut min_y = py;
+        let mut max_x = px + pw;
+        let mut max_y = py + ph;
+
+        // Подменю 1-го уровня (если раскрыт пункт с `children`)
+        if let (Some(pidx), Some(row_y)) = (self.open_submenu, submenu_row_y)
+            && let Some(RuntimeMenuEntry::Item(parent)) = entries_snapshot.get(pidx)
+            && !parent.children.is_empty()
+        {
+            let (sw, snat_h) = self.measure_menu(fs, &parent.children, max_w_limit);
+            let sh = snat_h.min(max_h);
+            let sx = if px + pw + SUBMENU_GAP + sw <= ww - MARGIN {
+                px + pw + SUBMENU_GAP
+            } else {
+                (px - SUBMENU_GAP - sw).max(MARGIN)
+            };
+            let sy_sub = (row_y - pad_y).clamp(MARGIN, (wh - sh - MARGIN).max(MARGIN));
+            let sub_rect: R = [sx, sy_sub, sw, sh];
+            let s_tl = l.an.len();
+            l.an.push(Anchor { x: sx, y: sy_sub, rule: Rule::Root });
+            let s_br = l.an.len();
+            l.an.push(Anchor { x: sx + sw, y: sy_sub + sh, rule: Rule::Root });
+
+            l.hit(sub_rect, ContextMenuHit::Panel);
+            Self::draw_panel_chrome(&mut l, sub_rect, s_tl, s_br, radius);
+
+            let sc_top = sy_sub + pad_y;
+            let sc_bot = sy_sub + sh - pad_y;
+            let s_ct = l.pin(s_tl, s_tl, sx, sc_top);
+            let s_cb = l.pin(s_br, s_br, sx + sw, sc_bot);
+            let mut dummy = None;
+            self.draw_entries(
+                fs,
+                &mut l,
+                &parent.children,
+                sub_rect,
+                s_tl,
+                s_br,
+                (s_ct, s_cb),
+                (sc_top, sc_bot),
+                0.0,
+                dt,
+                Some(pidx),
+                &mut dummy,
+            );
+
+            min_x = min_x.min(sx);
+            min_y = min_y.min(sy_sub);
+            max_x = max_x.max(sx + sw);
+            max_y = max_y.max(sy_sub + sh);
+        }
+
+        self.content_bounds = [min_x, min_y, max_x - min_x, max_y - min_y];
+        self.els = l.els;
+        self.anchors = l.an;
+        self.busy
+    }
+
+    fn draw_panel_chrome(l: &mut Lay<ContextMenuHit>, rect: R, tl: usize, br: usize, radius: f32) {
+        let [px, py, pw, ph] = rect;
+        for i in 1..=4 {
+            let e = 4.0 * i as f32;
+            let r: R = [px - e, py - e + 4.0, pw + 2.0 * e, ph + 2.0 * e];
+            l.quad(Q::new(
+                Place::new(r, tl).far(br, br),
+                [0.0, 0.0, 0.0, 0.11 / i as f32],
+                radius + e,
+            ));
+        }
+        l.quad(
+            Q::new(Place::new(rect, tl).far(br, br), theme::TOOLBAR_BG, radius).border(1.0, PANEL_BORDER),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_entries(
+        &mut self,
+        fs: &mut FontSystem,
+        l: &mut Lay<ContextMenuHit>,
+        entries: &[RuntimeMenuEntry],
+        panel: R,
+        tl: usize,
+        br: usize,
+        vclip_an: (usize, usize),
+        clip_y: (f32, f32),
+        scroll_y: f32,
+        dt: f32,
+        parent_idx: Option<usize>,
+        out_submenu_y: &mut Option<f32>,
+    ) {
+        let st = self.style;
+        let [px, py, pw, _] = panel;
+        let row_h = st.density.row_height();
+        let div_h = st.density.divider_height();
+        let pad_x = st.density.pad_x();
+        let pad_y = st.density.pad_y();
+        let font_sz = st.density.font_size();
+        let icon_sz = st.density.icon_size();
+        let sc_sz = (font_sz - 1.5).max(10.5);
+        let item_radius = (st.corner_radius as f32 - 3.0).clamp(3.0, 8.0);
+        let any_checked = entries
+            .iter()
+            .any(|e| matches!(e, RuntimeMenuEntry::Item(it) if it.checked));
+        let left_slot = if st.show_icons || any_checked { 24.0 } else { 0.0 };
+
+        let mut y = py + pad_y - scroll_y;
+        let (ct, cb) = clip_y;
+
+        for (idx, entry) in entries.iter().enumerate() {
+            match entry {
+                RuntimeMenuEntry::Separator => {
+                    let mid = y + div_h * 0.5;
+                    if mid >= ct - 2.0 && mid <= cb + 2.0 {
+                        let da = l.pin(tl, tl, px + pad_x, mid);
+                        let d_br = l.pin(br, da, px + pw - pad_x, mid + 1.0);
+                        l.quad(
+                            Q::new(
+                                Place::new([px + pad_x, mid, pw - pad_x * 2.0, 1.0], da).far(d_br, d_br),
+                                DIVIDER_COLOR,
+                                0.0,
+                            )
+                            .vclip(Some(vclip_an)),
+                        );
+                    }
+                    y += div_h;
+                }
+                RuntimeMenuEntry::Item(it) => {
+                    let ry = y;
+                    y += row_h;
+                    if parent_idx.is_none() && self.open_submenu == Some(idx) {
+                        *out_submenu_y = Some(ry);
+                    }
+                    if ry + row_h < ct || ry > cb {
+                        continue;
+                    }
+                    let rx = px + 4.0;
+                    let rw = (pw - 8.0).max(20.0);
+                    let r: R = [rx, ry, rw, row_h];
+                    let mid = ry + row_h * 0.5;
+                    let ra = l.pin(tl, tl, rx, ry);
+                    let r_br = l.pin(br, ra, rx + rw, ry + row_h);
+
+                    let hit = match parent_idx {
+                        None => ContextMenuHit::Item(idx),
+                        Some(p) => ContextMenuHit::SubItem(p, idx),
+                    };
+                    let is_hovered = it.enabled
+                        && (self.hover == hit
+                            || (parent_idx.is_none() && self.open_submenu == Some(idx)));
+                    let aid = match parent_idx {
+                        None => anim_id(1, idx as u64, 0),
+                        Some(p) => anim_id(2, p as u64, idx as u64),
+                    };
+                    let hv = self.anim(aid, is_hovered as u8 as f32, FAST, dt);
+
+                    if hv > 0.001 {
+                        let bg = if it.danger {
+                            with_alpha(theme::CLOSE_RED, 0.24 * hv)
+                        } else {
+                            with_alpha(theme::ACCENT_DIM, 0.62 * hv)
+                        };
+                        l.quad(
+                            Q::new(Place::new(r, ra).far(r_br, r_br), bg, item_radius).vclip(Some(vclip_an)),
+                        );
+                    }
+
+                    // Иконка или галочка слева
+                    let text_x = rx + pad_x + left_slot;
+                    if left_slot > 0.0 {
+                        let glyph = if it.checked {
+                            ICON_CHECK
+                        } else if st.show_icons && !it.icon.is_empty() {
+                            it.icon
+                        } else {
+                            ""
+                        };
+                        if !glyph.is_empty() {
+                            let ic = self.label_of(fs, glyph, icon_sz, Font::Icon);
+                            let ic_col = if !it.enabled {
+                                if it.checked {
+                                    with_alpha(theme::ACCENT, 0.58)
+                                } else {
+                                    with_alpha(theme::TEXT_FAINT, 0.55)
+                                }
+                            } else if it.checked {
+                                theme::ACCENT
+                            } else if it.danger {
+                                mix(theme::TEXT_DIM, [1.0, 0.78, 0.80, 1.0], hv)
+                            } else {
+                                mix(theme::TEXT_DIM, theme::TEXT, hv)
+                            };
+                            let ic_clip = Place::new([rx + pad_x - 2.0, ct, 22.0, (cb - ct).max(0.0)], ra)
+                                .far_y(vclip_an.1);
+                            l.text(ic, ra, (rx + pad_x + 8.0, mid), 0.5, ic_clip, ic_col);
+                        }
+                    }
+
+                    // Правая часть: стрелка подменю или горячая клавиша
+                    let mut right_edge = rx + rw - pad_x;
+                    if !it.children.is_empty() {
+                        let ch = self.label_of(fs, ICON_SUBMENU, 9.5, Font::Icon);
+                        let ch_col = if it.enabled {
+                            mix(theme::TEXT_FAINT, theme::TEXT, hv)
+                        } else {
+                            with_alpha(theme::TEXT_FAINT, 0.45)
+                        };
+                        let ch_clip = Place::new([right_edge - 16.0, ct, 18.0, (cb - ct).max(0.0)], r_br)
+                            .far_y(vclip_an.1);
+                        l.text(ch, r_br, (right_edge - 4.0, mid), 0.5, ch_clip, ch_col);
+                        right_edge -= 18.0;
+                    } else if st.show_shortcuts && !it.shortcut.is_empty() {
+                        let sl = self.label_of(fs, &it.shortcut, sc_sz, Font::Normal);
+                        let sw = self.text_w(sl);
+                        let sc_col = if !it.enabled {
+                            with_alpha(theme::TEXT_FAINT, 0.45)
+                        } else if it.danger {
+                            mix(theme::TEXT_FAINT, [1.0, 0.78, 0.80, 0.85], hv)
+                        } else {
+                            mix(theme::TEXT_FAINT, theme::TEXT_DIM, hv)
+                        };
+                        let sc_clip = Place::new([right_edge - sw - 2.0, ct, sw + 4.0, (cb - ct).max(0.0)], r_br)
+                            .far_y(vclip_an.1);
+                        l.text(sl, r_br, (right_edge, mid), 1.0, sc_clip, sc_col);
+                        right_edge -= sw + 14.0;
+                    }
+
+                    // Подпись пункта (с безопасным усечением многоточием)
+                    let avail_w = (right_edge - text_x).max(24.0);
+                    let lab = self.fit_label(fs, &it.label, font_sz, avail_w);
+                    let tc = if !it.enabled {
+                        with_alpha(theme::TEXT_FAINT, 0.65)
+                    } else if it.danger {
+                        mix(theme::TEXT, [1.0, 0.84, 0.86, 1.0], hv)
+                    } else {
+                        mix(theme::TEXT, [1.0; 4], hv * 0.18)
+                    };
+                    let lab_clip_a = l.pin(ra, vclip_an.0, text_x, ct);
+                    let lab_clip = Place::new([text_x, ct, avail_w + 1.0, (cb - ct).max(0.0)], lab_clip_a)
+                        .far_y(vclip_an.1);
+                    l.text(lab, ra, (text_x, mid), 0.0, lab_clip, tc);
+
+                    if it.enabled {
+                        l.hit(vcut(r, ct, cb), hit);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn build<'a>(&'a self, bg: &mut Vec<Quad>, texts: &mut Vec<Text<'a>>) -> [u32; 4] {
+        if !self.visible() || self.anchors.len() < 2 {
+            return [0; 4];
+        }
+        let s = self.scale;
+        let alpha = self.alpha();
+        let slide_y = -(1.0 - alpha) * 6.0;
+        let (ww, wh) = self.win;
+        let an = &self.anchors;
+        let mut ph: Vec<(f32, f32)> = Vec::with_capacity(an.len());
+        for a in an {
+            let p = match a.rule {
+                Rule::Root => ((a.x * s).round(), ((a.y + slide_y) * s).round()),
+                Rule::From(xp, yp) => (
+                    ph[xp].0 + ((a.x - an[xp].x) * s).round(),
+                    ph[yp].1 + ((a.y - an[yp].y) * s).round(),
+                ),
+                Rule::Between(p0, p1, t, snap) => {
+                    let x = ph[p0].0 + (ph[p1].0 - ph[p0].0) * t;
+                    let y = ph[p0].1 + (ph[p1].1 - ph[p0].1) * t;
+                    if snap { (x.round(), y.round()) } else { (x, y) }
+                }
+                Rule::Shift(p, dx) => (ph[p].0 + dx.round(), ph[p].1),
+            };
+            ph.push(p);
+        }
+
+        let edges = |p: &Place| {
+            let (a, pa) = (an[p.at], ph[p.at]);
+            let x0 = pa.0 + ((p.r[0] - a.x) * s).round();
+            let y0 = pa.1 + ((p.r[1] - a.y) * s).round();
+            let x1 = match p.fx {
+                Some(f) => ph[f].0 + ((p.r[0] + p.r[2] - an[f].x) * s).round(),
+                None => x0 + (p.r[2] * s).round(),
+            };
+            let y1 = match p.fy {
+                Some(f) => ph[f].1 + ((p.r[1] + p.r[3] - an[f].y) * s).round(),
+                None => y0 + (p.r[3] * s).round(),
+            };
+            [x0, y0, x1.max(x0), y1.max(y0)]
+        };
+
+        for e in &self.els {
+            match e {
+                El::Quad(q) => {
+                    let [x0, y0, x1, y1] = edges(&q.p);
+                    let mut quad = Quad::new([x0, y0, x1 - x0, y1 - y0], q.c, q.radius * s);
+                    if let Some((w, c)) = q.border {
+                        quad = quad.with_border((w * s).round().max(1.0), c);
+                    }
+                    if let Some((top, bottom)) = q.vclip {
+                        quad = quad.with_vclip(ph[top].1 - 0.5, ph[bottom].1 + 0.5);
+                    }
+                    bg.push(quad);
+                }
+                El::Text { label, at, p, ax, clip, c } => {
+                    let l = &self.labels[*label].3;
+                    let (a, pa) = (an[*at], ph[*at]);
+                    let x = pa.0 + ((p.0 - a.x) * s).round() - (ax * l.width()).round();
+                    let cy = pa.1 + ((p.1 - a.y) * s).round();
+                    texts.push(Text {
+                        label: l,
+                        x,
+                        y: cy - l.line_h() * 0.5,
+                        clip: edges(clip),
+                        color: *c,
+                    });
+                }
+                El::Hit { .. } => {}
+            }
+        }
+
+        let [bx, by, bw, bh] = self.content_bounds;
+        let m = 24.0;
+        let x0 = ((bx - m) * s).floor().max(0.0);
+        let y0 = (((by + slide_y).min(by) - m) * s).floor().max(0.0);
+        let x1 = ((bx + bw + m) * s).ceil().min((ww * s).round());
+        let y1 = ((by + bh + m) * s).ceil().min((wh * s).round());
+        [x0 as u32, y0 as u32, (x1 - x0).max(0.0) as u32, (y1 - y0).max(0.0) as u32]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context_menu::{ContextMenuDensity, PageNativeAction, RuntimeMenuItem, TabMenuCtx, build_tab_menu};
+    use crate::gfx;
+    use crate::i18n::Lang;
+    use crate::settings::Settings;
+    use crate::speed_dial::PinStatus;
+
+    #[test]
+    fn renders_all_densities_without_text_clipping_and_exposes_hits() {
+        let mut fs = gfx::make_font_system();
+        let mut ui = ContextMenuUi::new();
+
+        for lang in Lang::ALL {
+            for density in ContextMenuDensity::ALL {
+                let mut s = Settings { lang, ..Settings::default() };
+                s.tab_menu_style.density = density;
+                let ctx = TabMenuCtx {
+                    tab_id: 3,
+                    url: "https://example.com",
+                    is_home: false,
+                    is_loading: false,
+                    is_muted: false,
+                    has_origin: true,
+                    can_pin_home: true,
+                    pin_status: PinStatus::NotPinned,
+                    open_idx: 1,
+                    open_count: 3,
+                    has_closed_tabs: true,
+                };
+                let entries = build_tab_menu(&ctx, &s);
+                ui.open_menu(ContextMenuScope::Tab, None, (220.0, 42.0), s.tab_menu_style, entries, Some(1.0));
+                ui.update(&mut fs, 1.0, 0.016, (1280.0, 800.0));
+                let mut bg = Vec::new();
+                let mut texts = Vec::new();
+                let bounds = ui.build(&mut bg, &mut texts);
+                assert!(bounds[2] > 0 && bounds[3] > 0);
+                assert!(!bg.is_empty());
+                assert!(!texts.is_empty());
+                for t in &texts {
+                    let right = t.x + t.label.width();
+                    assert!(
+                        right <= t.clip[2] + 1.5,
+                        "text clipped in ContextMenuUi ({lang:?}, {density:?}): right={right:.1} > clip={:.1}",
+                        t.clip[2]
+                    );
+                }
+                assert_eq!(ui.hit((10.0, 10.0)), ContextMenuHit::Outside);
+                assert!(matches!(ui.hit((260.0, 62.0)), ContextMenuHit::Item(0)));
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_navigation_and_submenu_work() {
+        let mut fs = gfx::make_font_system();
+        let mut ui = ContextMenuUi::new();
+        let entries = vec![
+            RuntimeMenuEntry::Item(RuntimeMenuItem {
+                label: "Disabled".into(),
+                icon: "\u{E72B}",
+                shortcut: String::new(),
+                enabled: false,
+                checked: false,
+                danger: false,
+                action: RuntimeMenuAction::Page(PageNativeAction::Reload),
+                children: Vec::new(),
+            }),
+            RuntimeMenuEntry::Separator,
+            RuntimeMenuEntry::Item(RuntimeMenuItem {
+                label: "Extensions".into(),
+                icon: "\u{EA86}",
+                shortcut: String::new(),
+                enabled: true,
+                checked: false,
+                danger: false,
+                action: RuntimeMenuAction::None,
+                children: vec![RuntimeMenuEntry::Item(RuntimeMenuItem {
+                    label: "Child Action".into(),
+                    icon: "",
+                    shortcut: String::new(),
+                    enabled: true,
+                    checked: false,
+                    danger: false,
+                    action: RuntimeMenuAction::WebViewCommand { req_id: 9, command_id: 77 },
+                    children: Vec::new(),
+                })],
+            }),
+        ];
+
+        ui.open_menu(ContextMenuScope::Page, Some(9), (400.0, 200.0), ContextMenuStyle::default(), entries, Some(1.0));
+        assert!(ui.move_selection(1));
+        assert_eq!(ui.hover(), ContextMenuHit::Item(2));
+        assert!(ui.open_selected_submenu());
+        assert_eq!(ui.hover(), ContextMenuHit::SubItem(2, 0));
+
+        ui.update(&mut fs, 1.0, 0.016, (1280.0, 800.0));
+        let mut bg = Vec::new();
+        let mut texts = Vec::new();
+        let bounds = ui.build(&mut bg, &mut texts);
+        assert!(bounds[2] > 300, "bounds should expand to cover open submenu: {bounds:?}");
+
+        assert_eq!(
+            ui.activate_selected(),
+            Some(RuntimeMenuAction::WebViewCommand { req_id: 9, command_id: 77 })
+        );
+        assert!(ui.close_submenu());
+        assert_eq!(ui.hover(), ContextMenuHit::Item(2));
+    }
+}

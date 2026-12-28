@@ -167,8 +167,8 @@ pub struct PasswordStore {
     pub blocked_until: Option<Instant>,
     /// Момент последней активности пользователя в хранилище (для автоблокировки)
     pub last_activity: Instant,
-    /// Таймер и отпечаток секрета для безопасной автоочистки буфера обмена
-    pub clipboard_secret: Option<([u8; 32], Instant)>,
+    /// Отпечаток секрета, момент копирования и таймер безопасной автоочистки буфера обмена
+    pub clipboard_secret: Option<([u8; 32], Instant, Instant)>,
     /// Предложение сохранить/обновить пароль после отправки формы на сайте
     pub pending_save: Option<PendingSave>,
     /// Настройки и последнее значение генератора паролей
@@ -267,7 +267,7 @@ impl PasswordStore {
     /// Следующий момент времени, когда нужно проснуться для автоблокировки или очистки буфера.
     pub fn next_timer(&self, lock_minutes: u32) -> Option<Instant> {
         let mut wake: Option<Instant> = None;
-        if let Some((_, at)) = self.clipboard_secret {
+        if let Some((_, _, at)) = self.clipboard_secret {
             wake = Some(at);
         }
         if let Some(until) = self.blocked_until
@@ -284,7 +284,7 @@ impl PasswordStore {
 
     /// Проверяет таймер автоочистки буфера обмена. Возвращает true, если буфер был очищен.
     pub fn check_clipboard_clear(&mut self) -> bool {
-        if let Some((fp, at)) = self.clipboard_secret
+        if let Some((fp, _, at)) = self.clipboard_secret
             && Instant::now() >= at
         {
             self.clipboard_secret = None;
@@ -293,13 +293,23 @@ impl PasswordStore {
         false
     }
 
+    /// Немедленно пересчитывает активный таймер очистки буфера после смены настройки.
+    pub fn reschedule_clipboard_clear(&mut self, clear_secs: u32) {
+        if clear_secs == 0 {
+            self.clipboard_secret = None;
+        } else if let Some((fp, copied_at, _)) = self.clipboard_secret {
+            self.clipboard_secret = Some((fp, copied_at, copied_at + Duration::from_secs(clear_secs as u64)));
+        }
+    }
+
     /// Копирует пароль через защищённый Win32-буфер (без истории Win+V и облака) и ставит таймер очистки.
     pub fn copy_secret(&mut self, secret: &str, clear_secs: u32, lang: Lang) -> bool {
         self.touch();
         match copy_secret_to_clipboard(secret) {
             Ok(fp) => {
                 if clear_secs > 0 {
-                    self.clipboard_secret = Some((fp, Instant::now() + Duration::from_secs(clear_secs as u64)));
+                    let now = Instant::now();
+                    self.clipboard_secret = Some((fp, now, now + Duration::from_secs(clear_secs as u64)));
                     let msg = match lang {
                         Lang::Ru => format!("Пароль скопирован (скрыт из Win+V · очистка через {clear_secs} с)"),
                         Lang::En => format!("Password copied (hidden from Win+V · clears in {clear_secs}s)"),
@@ -323,7 +333,7 @@ impl PasswordStore {
 
     /// Принудительно очищает буфер обмена при закрытии браузера, если там ещё наш секрет.
     pub fn clear_clipboard_now(&mut self) {
-        if let Some((fp, _)) = self.clipboard_secret.take() {
+        if let Some((fp, _, _)) = self.clipboard_secret.take() {
             let _ = clear_clipboard_if_matches(&fp);
         }
     }
@@ -1987,5 +1997,20 @@ mod tests {
         let js = build_autofill_script("user\"'</script>", "pass\\\n\"</script>");
         assert!(!js.contains("</script>"));
         assert!(js.contains("\\u003c/script\\u003e"));
+    }
+
+    #[test]
+    fn reschedule_clipboard_clear_updates_or_cancels_active_timer() {
+        let mut store = PasswordStore::new();
+        let copied = Instant::now();
+        store.clipboard_secret = Some(([7u8; 32], copied, copied + Duration::from_secs(30)));
+
+        store.reschedule_clipboard_clear(15);
+        let (_, c1, at1) = store.clipboard_secret.expect("timer still scheduled");
+        assert_eq!(c1, copied);
+        assert_eq!(at1, copied + Duration::from_secs(15));
+
+        store.reschedule_clipboard_clear(0);
+        assert!(store.clipboard_secret.is_none());
     }
 }

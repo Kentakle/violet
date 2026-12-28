@@ -14,6 +14,10 @@ use glyphon::FontSystem;
 
 use crate::anim::{FAST, NORMAL};
 use crate::browser::{TAB_TRACE_WIDTH_FRAC, tab_trace_alpha};
+use crate::context_menu::{
+    CONTEXT_MENU_RADIUS_MAX, CONTEXT_MENU_RADIUS_MIN, ContextMenuDensity, ContextMenuScope,
+    ContextMenuStyle, PageMenuItem, PageMenuMode, TabMenuItem,
+};
 use crate::gfx::{Quad, Text};
 use crate::hotkeys::{Action, ActionGroup, KeyCombo, MAX_BINDINGS_PER_ACTION};
 use crate::i18n::{self, Lang};
@@ -35,6 +39,8 @@ const ICON_TRASH: &str = "\u{E74D}";
 const ICON_CHECK: &str = "\u{E73E}";
 const ICON_LEFT: &str = "\u{E76B}";
 const ICON_RIGHT: &str = "\u{E76C}";
+const ICON_UP: &str = "\u{E70E}";
+const ICON_DOWN: &str = "\u{E70D}";
 const ICON_BACK: &str = "\u{E72B}";
 const ICON_FWD: &str = "\u{E72A}";
 const ICON_RELOAD: &str = "\u{E72C}";
@@ -47,15 +53,17 @@ pub enum Section {
     Appearance,
     Performance,
     Privacy,
+    ContextMenu,
     Hotkeys,
 }
 
 impl Section {
-    pub const ALL: [Section; 5] = [
+    pub const ALL: [Section; 6] = [
         Section::General,
         Section::Appearance,
         Section::Performance,
         Section::Privacy,
+        Section::ContextMenu,
         Section::Hotkeys,
     ];
 
@@ -65,16 +73,18 @@ impl Section {
             Section::Appearance => lang.pick("Внешний вид", "Appearance"),
             Section::Performance => lang.pick("Производительность", "Performance"),
             Section::Privacy => lang.pick("Приватность", "Privacy"),
+            Section::ContextMenu => lang.pick("Контекстное меню", "Context menu"),
             Section::Hotkeys => lang.pick("Горячие клавиши", "Shortcuts"),
         }
     }
 
-    pub const fn titles(lang: Lang) -> [&'static str; 5] {
+    pub const fn titles(lang: Lang) -> [&'static str; 6] {
         [
             Section::General.title(lang),
             Section::Appearance.title(lang),
             Section::Performance.title(lang),
             Section::Privacy.title(lang),
+            Section::ContextMenu.title(lang),
             Section::Hotkeys.title(lang),
         ]
     }
@@ -119,6 +129,7 @@ pub enum Field {
     HomeTileStyle,
     HomeTileLabels,
     HomeTileRadius,
+    HomeAutoAccent,
     HomePinBlur,
     // Производительность
     SaveMemory,
@@ -134,11 +145,26 @@ pub enum Field {
     ClipboardClear,
     OfferSavePasswords,
     ManagePasswords,
+    // Контекстное меню (ПКМ): отдельно для страницы и отдельно для верхних вкладок
+    PageMenuMode,
+    PageMenuItems,
+    PageMenuDensity,
+    PageMenuRadius,
+    PageMenuIcons,
+    PageMenuShortcuts,
+    PageMenuDividers,
+    TabMenuEnabled,
+    TabMenuItems,
+    TabMenuDensity,
+    TabMenuRadius,
+    TabMenuIcons,
+    TabMenuShortcuts,
+    TabMenuDividers,
 }
 
 impl Field {
     #[cfg(test)]
-    const ALL: [Field; 33] = [
+    const ALL: [Field; 48] = [
         Field::Search,
         Field::RestoreTabs,
         Field::Autostart,
@@ -159,6 +185,7 @@ impl Field {
         Field::HomeTileStyle,
         Field::HomeTileLabels,
         Field::HomeTileRadius,
+        Field::HomeAutoAccent,
         Field::HomePinBlur,
         Field::SaveMemory,
         Field::TrackingPrevention,
@@ -172,6 +199,20 @@ impl Field {
         Field::ClipboardClear,
         Field::OfferSavePasswords,
         Field::ManagePasswords,
+        Field::PageMenuMode,
+        Field::PageMenuItems,
+        Field::PageMenuDensity,
+        Field::PageMenuRadius,
+        Field::PageMenuIcons,
+        Field::PageMenuShortcuts,
+        Field::PageMenuDividers,
+        Field::TabMenuEnabled,
+        Field::TabMenuItems,
+        Field::TabMenuDensity,
+        Field::TabMenuRadius,
+        Field::TabMenuIcons,
+        Field::TabMenuShortcuts,
+        Field::TabMenuDividers,
     ];
 }
 
@@ -210,6 +251,18 @@ pub enum UiHit {
     ToolbarButtonMove(ToolbarButton, i32),
     /// Убрать все кнопки справа от адресной строки
     ToolbarButtonsClear,
+    /// Раскрыть или свернуть встроенный редактор пунктов контекстного меню
+    ContextMenuExpand(ContextMenuScope),
+    /// Включить или скрыть пункт контекстного меню (индекс в `PageMenuItem::ALL` / `TabMenuItem::ALL`)
+    ContextMenuItemToggle(ContextMenuScope, usize),
+    /// Переместить активный пункт контекстного меню вверх (-1) или вниз (+1)
+    ContextMenuItemMove(ContextMenuScope, usize, i32),
+    /// Включить все пункты контекстного меню
+    ContextMenuEnableAll(ContextMenuScope),
+    /// Скрыть все пункты контекстного меню
+    ContextMenuClear(ContextMenuScope),
+    /// Сбросить состав и порядок пунктов к умолчанию
+    ContextMenuReset(ContextMenuScope),
     Button(Field),
     /// Клик по сочетанию клавиш (или по «Не назначено» при slot = None) — начать запись
     HotkeySlot(Action, Option<usize>),
@@ -259,6 +312,8 @@ enum Ctl {
     Color { field: Field, rgb: u32, presets: &'static [u32], preview_count: u32 },
     /// Редактор кнопок справа от адресной строки (живой предпросмотр + выбор и порядок)
     ToolbarButtons { field: Field, active: Vec<ToolbarButton> },
+    /// Раскрываемый редактор состава и порядка пунктов контекстного меню (страницы или вкладок)
+    ContextMenuItems { field: Field, scope: ContextMenuScope },
     /// Кнопка действия (например, открыть менеджер cookie)
     Button(Field, &'static str),
     /// Редактируемые сочетания клавиш действия
@@ -276,6 +331,7 @@ impl Ctl {
             | Ctl::SliderInput { field: f, .. }
             | Ctl::Color { field: f, .. }
             | Ctl::ToolbarButtons { field: f, .. }
+            | Ctl::ContextMenuItems { field: f, .. }
             | Ctl::Button(f, _) => Some(*f),
             Ctl::Keys { .. } => None,
         }
@@ -354,6 +410,8 @@ impl Row {
 enum GroupPreview {
     HomeGrid,
     HomeStyle,
+    PageContextMenu,
+    TabContextMenu,
 }
 
 struct Group {
@@ -744,6 +802,20 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                         "главная плитки папки скругление радиус углы форма home tiles folders radius rounded corners",
                     ),
                     Row::new(
+                        lang.pick("Автоцвет акцента", "Auto accent color"),
+                        Some(
+                            lang.pick(
+                                "Подбирать оттенок плиток по иконке сайта",
+                                "Match tile accent to each site icon",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Toggle(Field::HomeAutoAccent, s.home_auto_accent),
+                    )
+                    .with_keywords(
+                        "главная плитки папки закреплённые цвет акцент авто автоматический подбор иконка фавикон палитра home tiles folders pinned color accent auto automatic icon favicon",
+                    ),
+                    Row::new(
                         lang.pick("Размытие под PIN", "PIN lock blur"),
                         Some(
                             lang.pick(
@@ -967,6 +1039,262 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                 .with_keywords("пароли менеджер хранилище генератор экспорт импорт passwords manager vault generator"),
             ],
         )],
+        Section::ContextMenu => vec![
+            Group::new(
+                lang.pick("Меню страницы", "Page menu"),
+                vec![
+                    Row::new(
+                        lang.pick("Режим меню страницы", "Page menu style"),
+                        Some(
+                            lang.pick(
+                                "Фирменное меню Violet или системное WebView2",
+                                "Custom Violet menu or native WebView2 menu",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Choice(
+                            Field::PageMenuMode,
+                            PageMenuMode::ALL.iter().map(|m| m.name(lang)).collect(),
+                            Some(PageMenuMode::ALL.iter().position(|&m| m == s.page_menu_mode).unwrap_or(0)),
+                        ),
+                    )
+                    .with_keywords(
+                        "пкм контекстное меню страница сайт режим стиль violet системное webview2 right click context menu page mode system",
+                    ),
+                    Row::new(
+                        lang.pick("Пункты меню страницы", "Page menu items"),
+                        Some(
+                            lang.pick(
+                                "Состав и порядок пунктов по ПКМ внутри страницы",
+                                "Visible items and order on page right-click",
+                            )
+                            .into(),
+                        ),
+                        Ctl::ContextMenuItems {
+                            field: Field::PageMenuItems,
+                            scope: ContextMenuScope::Page,
+                        },
+                    )
+                    .with_keywords(
+                        "пкм контекстное меню страница пункты состав порядок кастомизация скрыть показать right click page context menu items customize order",
+                    ),
+                ],
+            )
+            .with_preview(GroupPreview::PageContextMenu),
+            Group::new(
+                lang.pick("Вид меню страницы", "Page menu style"),
+                vec![
+                    Row::new(
+                        lang.pick("Плотность меню страницы", "Page menu density"),
+                        Some(
+                            lang.pick(
+                                "Высота строк и отступы внутри страницы",
+                                "Row height and spacing inside pages",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Choice(
+                            Field::PageMenuDensity,
+                            ContextMenuDensity::ALL.iter().map(|d| d.name(lang)).collect(),
+                            Some(
+                                ContextMenuDensity::ALL
+                                    .iter()
+                                    .position(|&d| d == s.page_menu_style.density)
+                                    .unwrap_or(1),
+                            ),
+                        ),
+                    )
+                    .with_keywords(
+                        "пкм меню страницы плотность размер компактно обычно просторно высота строк page context menu density compact spacious",
+                    ),
+                    Row::new(
+                        lang.pick("Скругление меню страницы", "Page menu corners"),
+                        Some(
+                            lang.pick(
+                                "Радиус углов карточки ПКМ на странице",
+                                "Corner radius of the page context menu",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Slider(
+                            Field::PageMenuRadius,
+                            (s.page_menu_style
+                                .corner_radius
+                                .clamp(CONTEXT_MENU_RADIUS_MIN, CONTEXT_MENU_RADIUS_MAX)
+                                - CONTEXT_MENU_RADIUS_MIN) as f32
+                                / (CONTEXT_MENU_RADIUS_MAX - CONTEXT_MENU_RADIUS_MIN) as f32,
+                            format!("{} px", s.page_menu_style.corner_radius),
+                        ),
+                    )
+                    .with_keywords(
+                        "пкм меню страницы скругление радиус углы форма page context menu radius rounded corners",
+                    ),
+                    Row::new(
+                        lang.pick("Иконки в меню страницы", "Page menu icons"),
+                        Some(
+                            lang.pick(
+                                "Значки слева от пунктов внутри страницы",
+                                "Icons beside page context menu items",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Toggle(Field::PageMenuIcons, s.page_menu_style.show_icons),
+                    )
+                    .with_keywords("пкм меню страницы иконки значки page context menu icons"),
+                    Row::new(
+                        lang.pick("Клавиши в меню страницы", "Page menu shortcuts"),
+                        Some(
+                            lang.pick(
+                                "Подсказки сочетаний справа в меню страницы",
+                                "Shortcut hints on the right of page menu items",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Toggle(Field::PageMenuShortcuts, s.page_menu_style.show_shortcuts),
+                    )
+                    .with_keywords(
+                        "пкм меню страницы горячие клавиши подсказки сочетания page context menu shortcuts hotkeys",
+                    ),
+                    Row::new(
+                        lang.pick("Разделители в меню страницы", "Page menu dividers"),
+                        Some(
+                            lang.pick(
+                                "Линии между группами пунктов на странице",
+                                "Lines separating groups in the page menu",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Toggle(Field::PageMenuDividers, s.page_menu_style.show_dividers),
+                    )
+                    .with_keywords("пкм меню страницы разделители линии группы page context menu dividers separators"),
+                ],
+            ),
+            Group::new(
+                lang.pick("Меню вкладок", "Tab menu"),
+                vec![
+                    Row::new(
+                        lang.pick("Меню по ПКМ на вкладках", "Tab right-click menu"),
+                        Some(
+                            lang.pick(
+                                "Показывать контекстное меню для верхних вкладок",
+                                "Show context menu when right-clicking top tabs",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Toggle(Field::TabMenuEnabled, s.tab_menu_enabled),
+                    )
+                    .with_keywords(
+                        "пкм контекстное меню верхние вкладки включить выключить tab strip right click context menu enable",
+                    ),
+                    Row::new(
+                        lang.pick("Пункты меню вкладок", "Tab menu items"),
+                        Some(
+                            lang.pick(
+                                "Состав и порядок пунктов по ПКМ на вкладке",
+                                "Visible items and order on tab right-click",
+                            )
+                            .into(),
+                        ),
+                        Ctl::ContextMenuItems {
+                            field: Field::TabMenuItems,
+                            scope: ContextMenuScope::Tab,
+                        },
+                    )
+                    .with_keywords(
+                        "пкм контекстное меню верхние вкладки пункты состав порядок кастомизация скрыть показать right click tab context menu items customize order",
+                    ),
+                ],
+            )
+            .with_preview(GroupPreview::TabContextMenu),
+            Group::new(
+                lang.pick("Вид меню вкладок", "Tab menu style"),
+                vec![
+                    Row::new(
+                        lang.pick("Плотность меню вкладок", "Tab menu density"),
+                        Some(
+                            lang.pick(
+                                "Высота строк и отступы меню верхних вкладок",
+                                "Row height and spacing for the tab menu",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Choice(
+                            Field::TabMenuDensity,
+                            ContextMenuDensity::ALL.iter().map(|d| d.name(lang)).collect(),
+                            Some(
+                                ContextMenuDensity::ALL
+                                    .iter()
+                                    .position(|&d| d == s.tab_menu_style.density)
+                                    .unwrap_or(1),
+                            ),
+                        ),
+                    )
+                    .with_keywords(
+                        "пкм меню вкладок плотность размер компактно обычно просторно высота строк tab context menu density compact spacious",
+                    ),
+                    Row::new(
+                        lang.pick("Скругление меню вкладок", "Tab menu corners"),
+                        Some(
+                            lang.pick(
+                                "Радиус углов карточки ПКМ по вкладкам",
+                                "Corner radius of the tab context menu",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Slider(
+                            Field::TabMenuRadius,
+                            (s.tab_menu_style
+                                .corner_radius
+                                .clamp(CONTEXT_MENU_RADIUS_MIN, CONTEXT_MENU_RADIUS_MAX)
+                                - CONTEXT_MENU_RADIUS_MIN) as f32
+                                / (CONTEXT_MENU_RADIUS_MAX - CONTEXT_MENU_RADIUS_MIN) as f32,
+                            format!("{} px", s.tab_menu_style.corner_radius),
+                        ),
+                    )
+                    .with_keywords(
+                        "пкм меню вкладок скругление радиус углы форма tab context menu radius rounded corners",
+                    ),
+                    Row::new(
+                        lang.pick("Иконки в меню вкладок", "Tab menu icons"),
+                        Some(
+                            lang.pick(
+                                "Значки слева от пунктов меню вкладок",
+                                "Icons beside tab context menu items",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Toggle(Field::TabMenuIcons, s.tab_menu_style.show_icons),
+                    )
+                    .with_keywords("пкм меню вкладок иконки значки tab context menu icons"),
+                    Row::new(
+                        lang.pick("Клавиши в меню вкладок", "Tab menu shortcuts"),
+                        Some(
+                            lang.pick(
+                                "Подсказки сочетаний справа в меню вкладок",
+                                "Shortcut hints on the right of tab menu items",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Toggle(Field::TabMenuShortcuts, s.tab_menu_style.show_shortcuts),
+                    )
+                    .with_keywords(
+                        "пкм меню вкладок горячие клавиши подсказки сочетания tab context menu shortcuts hotkeys",
+                    ),
+                    Row::new(
+                        lang.pick("Разделители в меню вкладок", "Tab menu dividers"),
+                        Some(
+                            lang.pick(
+                                "Линии между группами пунктов вкладок",
+                                "Lines separating groups in the tab menu",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Toggle(Field::TabMenuDividers, s.tab_menu_style.show_dividers),
+                    )
+                    .with_keywords("пкм меню вкладок разделители линии группы tab context menu dividers separators"),
+                ],
+            ),
+        ],
         Section::Hotkeys => ActionGroup::ALL
             .into_iter()
             .filter_map(|g| {
@@ -1018,6 +1346,24 @@ fn row_matches(section: Section, group: &str, row: &Row, lang: Lang, words: &[St
                 hay.push_str(btn.title(lang));
             }
         }
+        Ctl::ContextMenuItems { scope, .. } => match scope {
+            ContextMenuScope::Page => {
+                for it in PageMenuItem::ALL {
+                    hay.push(' ');
+                    hay.push_str(it.title(lang));
+                    hay.push(' ');
+                    hay.push_str(it.keywords());
+                }
+            }
+            ContextMenuScope::Tab => {
+                for it in TabMenuItem::ALL {
+                    hay.push(' ');
+                    hay.push_str(it.title(lang));
+                    hay.push(' ');
+                    hay.push_str(it.keywords());
+                }
+            }
+        },
         _ => {}
     }
     let hay = norm(&hay);
@@ -1047,13 +1393,31 @@ const TB_TILE_H: f32 = 34.0;
 const TB_TILE_GAP: f32 = 6.0;
 const HOME_GRID_PREVIEW_H: f32 = 132.0;
 const HOME_STYLE_PREVIEW_H: f32 = 122.0;
+const CM_PREVIEW_H: f32 = 158.0;
+const CM_TOOLBAR_H: f32 = 34.0;
+const CM_ROW_H: f32 = 32.0;
+const CM_ROW_GAP: f32 = 4.0;
 
 fn group_preview_h(preview: Option<GroupPreview>) -> f32 {
     match preview {
         Some(GroupPreview::HomeGrid) => HOME_GRID_PREVIEW_H,
         Some(GroupPreview::HomeStyle) => HOME_STYLE_PREVIEW_H,
+        Some(GroupPreview::PageContextMenu | GroupPreview::TabContextMenu) => CM_PREVIEW_H,
         None => 0.0,
     }
+}
+
+fn context_menu_editor_box_h(scope: ContextMenuScope) -> f32 {
+    let count = match scope {
+        ContextMenuScope::Page => PageMenuItem::COUNT,
+        ContextMenuScope::Tab => TabMenuItem::COUNT,
+    };
+    let rows_h = count as f32 * CM_ROW_H + count.saturating_sub(1) as f32 * CM_ROW_GAP;
+    10.0 + CM_TOOLBAR_H + 8.0 + rows_h + 10.0
+}
+
+fn context_menu_editor_extra_h(scope: ContextMenuScope) -> f32 {
+    context_menu_editor_box_h(scope) + 10.0
 }
 
 fn toolbar_editor_cols(inner_w: f32) -> usize {
@@ -1076,28 +1440,53 @@ fn row_head_h(row: &Row) -> f32 {
     if row.sub.is_some() { 64.0 } else { 42.0 }
 }
 
-fn row_h(row: &Row, color_picker: Option<Field>, inner_w: f32) -> f32 {
+fn row_h(row: &Row, color_picker: Option<Field>, expanded_menus: (bool, bool), inner_w: f32) -> f32 {
     let base = row_head_h(row);
     match &row.ctl {
         Ctl::Color { field, .. } if color_picker == Some(*field) => base + COLOR_PICKER_EXTRA_H,
         Ctl::ToolbarButtons { .. } => base + toolbar_editor_extra_h(inner_w),
+        Ctl::ContextMenuItems { scope, .. } => {
+            let expanded = match scope {
+                ContextMenuScope::Page => expanded_menus.0,
+                ContextMenuScope::Tab => expanded_menus.1,
+            };
+            if expanded {
+                base + context_menu_editor_extra_h(*scope)
+            } else {
+                base
+            }
+        }
         _ => base,
     }
 }
 
-fn group_card_h(group: &Group, color_picker: Option<Field>, inner_w: f32) -> f32 {
-    group_preview_h(group.preview) + group.rows.iter().map(|r| row_h(r, color_picker, inner_w)).sum::<f32>()
+fn group_card_h(group: &Group, color_picker: Option<Field>, expanded_menus: (bool, bool), inner_w: f32) -> f32 {
+    group_preview_h(group.preview)
+        + group
+            .rows
+            .iter()
+            .map(|r| row_h(r, color_picker, expanded_menus, inner_w))
+            .sum::<f32>()
 }
 
-fn total_groups_h(groups: &[Group], color_picker: Option<Field>, inner_w: f32) -> f32 {
+fn total_groups_h(groups: &[Group], color_picker: Option<Field>, expanded_menus: (bool, bool), inner_w: f32) -> f32 {
     if groups.is_empty() {
         return 0.0;
     }
-    let body: f32 = groups.iter().map(|g| GROUP_HEAD_H + group_card_h(g, color_picker, inner_w)).sum();
+    let body: f32 = groups
+        .iter()
+        .map(|g| GROUP_HEAD_H + group_card_h(g, color_picker, expanded_menus, inner_w))
+        .sum();
     body + GROUP_GAP * (groups.len().saturating_sub(1) as f32) + LIST_BOTTOM_PAD
 }
 
-fn field_row_range(groups: &[Group], target: Field, color_picker: Option<Field>, inner_w: f32) -> Option<(f32, f32)> {
+fn field_row_range(
+    groups: &[Group],
+    target: Field,
+    color_picker: Option<Field>,
+    expanded_menus: (bool, bool),
+    inner_w: f32,
+) -> Option<(f32, f32)> {
     let mut y = 0.0;
     for (gi, g) in groups.iter().enumerate() {
         if gi > 0 {
@@ -1108,7 +1497,7 @@ fn field_row_range(groups: &[Group], target: Field, color_picker: Option<Field>,
         let prev_h = group_preview_h(g.preview);
         y += prev_h;
         for (ri, row) in g.rows.iter().enumerate() {
-            let h = row_h(row, color_picker, inner_w);
+            let h = row_h(row, color_picker, expanded_menus, inner_w);
             let matches_target = match &row.ctl {
                 Ctl::Choice(f, _, _)
                 | Ctl::Toggle(f, _)
@@ -1117,6 +1506,7 @@ fn field_row_range(groups: &[Group], target: Field, color_picker: Option<Field>,
                 | Ctl::SliderInput { field: f, .. }
                 | Ctl::Color { field: f, .. }
                 | Ctl::ToolbarButtons { field: f, .. }
+                | Ctl::ContextMenuItems { field: f, .. }
                 | Ctl::Button(f, _) => *f == target,
                 Ctl::Keys { .. } => false,
             };
@@ -1185,6 +1575,10 @@ pub struct SettingsUi {
     tracks: Vec<(DragTarget, f32, f32)>,
     /// Поле, для которого раскрыт встроенный подбор цвета (HSV)
     color_picker: Option<Field>,
+    /// Раскрыт ли редактор пунктов контекстного меню страницы
+    page_menu_expanded: bool,
+    /// Раскрыт ли редактор пунктов контекстного меню верхних вкладок
+    tab_menu_expanded: bool,
     /// Кэш HSV, чтобы оттенок не прыгал при S=0 или V=0
     color_hsv: (f32, f32, f32),
     /// RGB, из которого последний раз синхронизировали `color_hsv`
@@ -1210,6 +1604,8 @@ impl SettingsUi {
             dragging: None,
             tracks: Vec::new(),
             color_picker: None,
+            page_menu_expanded: false,
+            tab_menu_expanded: false,
             color_hsv: theme::rgb_to_hsv(theme::ACCENT_RGB),
             color_hsv_rgb: theme::ACCENT_RGB,
             num_edit: None,
@@ -1269,6 +1665,8 @@ impl SettingsUi {
         self.p.snap_closed();
         self.dragging = None;
         self.color_picker = None;
+        self.page_menu_expanded = false;
+        self.tab_menu_expanded = false;
         self.num_edit = None;
         self.pending_reveal_field = None;
         self.recording = None;
@@ -1281,6 +1679,8 @@ impl SettingsUi {
         self.p.open(remember, from_show, UiHit::None);
         self.dragging = None;
         self.color_picker = None;
+        self.page_menu_expanded = false;
+        self.tab_menu_expanded = false;
         self.num_edit = None;
         self.pending_reveal_field = None;
         self.recording = None;
@@ -1302,6 +1702,41 @@ impl SettingsUi {
         self.pending_reveal_field = Some((Field::ToolbarButtons, true));
     }
 
+    /// Открывает «Контекстное меню», раскрывает нужный редактор (страницы или вкладок) и прокручивает к нему.
+    pub fn open_context_menu_settings(&mut self, scope: ContextMenuScope, from_show: Option<f32>) {
+        self.open_section(Section::ContextMenu, from_show);
+        match scope {
+            ContextMenuScope::Page => {
+                self.page_menu_expanded = true;
+                self.tab_menu_expanded = false;
+                self.pending_reveal_field = Some((Field::PageMenuMode, true));
+            }
+            ContextMenuScope::Tab => {
+                self.page_menu_expanded = false;
+                self.tab_menu_expanded = true;
+                self.pending_reveal_field = Some((Field::TabMenuEnabled, true));
+            }
+        }
+    }
+
+    /// Раскрывает или сворачивает встроенный редактор пунктов контекстного меню.
+    pub fn toggle_context_menu_editor(&mut self, scope: ContextMenuScope) {
+        match scope {
+            ContextMenuScope::Page => {
+                self.page_menu_expanded = !self.page_menu_expanded;
+                if self.page_menu_expanded {
+                    self.pending_reveal_field = Some((Field::PageMenuItems, false));
+                }
+            }
+            ContextMenuScope::Tab => {
+                self.tab_menu_expanded = !self.tab_menu_expanded;
+                if self.tab_menu_expanded {
+                    self.pending_reveal_field = Some((Field::TabMenuItems, false));
+                }
+            }
+        }
+    }
+
     /// Открывает «Внешний вид» и сразу прокручивает к настройкам сетки и плиток главной страницы.
     #[cfg(test)]
     pub fn open_home_settings(&mut self, from_show: Option<f32>) {
@@ -1313,6 +1748,8 @@ impl SettingsUi {
         self.p.close(UiHit::None);
         self.dragging = None;
         self.color_picker = None;
+        self.page_menu_expanded = false;
+        self.tab_menu_expanded = false;
         self.num_edit = None;
         self.pending_reveal_field = None;
         self.recording = None;
@@ -1324,6 +1761,8 @@ impl SettingsUi {
     pub fn select_section(&mut self, i: usize) {
         self.p.select_section(i, Section::ALL.len());
         self.color_picker = None;
+        self.page_menu_expanded = false;
+        self.tab_menu_expanded = false;
         self.num_edit = None;
         self.pending_reveal_field = None;
         self.recording = None;
@@ -1714,10 +2153,11 @@ impl SettingsUi {
         let inner_right = g.right - CARD_PAD;
         let inner_w = (g.cw - 2.0 * CARD_PAD).max(80.0);
         let color_picker = self.color_picker;
-        let total = total_groups_h(&groups, color_picker, inner_w);
+        let expanded_menus = (self.page_menu_expanded, self.tab_menu_expanded);
+        let total = total_groups_h(&groups, color_picker, expanded_menus, inner_w);
         let lg = self.p.setup_list(&mut l, &g, list_top, total, dt);
         if let Some((target, snap)) = self.pending_reveal_field.take()
-            && let Some((top, bot)) = field_row_range(&groups, target, color_picker, inner_w)
+            && let Some((top, bot)) = field_row_range(&groups, target, color_picker, expanded_menus, inner_w)
         {
             let view_h = (lg.bottom - lg.first_y).max(0.0);
             let need = if bot - top > view_h {
@@ -1756,7 +2196,7 @@ impl SettingsUi {
             if gi > 0 {
                 y += GROUP_GAP;
             }
-            let card_h = group_card_h(&group, color_picker, inner_w);
+            let card_h = group_card_h(&group, color_picker, expanded_menus, inner_w);
             let group_h = GROUP_HEAD_H + card_h;
             if y >= lg.bottom {
                 break;
@@ -1796,18 +2236,50 @@ impl SettingsUi {
                     let pa = l.pin(card_a, row_prev, inner_x, ry);
                     let pr = l.pin(card_br, pa, inner_right, ry);
                     row_prev = pa;
-                    draw_home_preview(
-                        &mut l,
-                        &mut self.p,
-                        fs,
-                        preview_kind,
-                        st,
-                        [inner_x, ry, inner_w, prev_h],
-                        pa,
-                        pr,
-                        lg,
-                        g.fade,
-                    );
+                    match preview_kind {
+                        GroupPreview::HomeGrid | GroupPreview::HomeStyle => {
+                            draw_home_preview(
+                                &mut l,
+                                &mut self.p,
+                                fs,
+                                preview_kind,
+                                st,
+                                [inner_x, ry, inner_w, prev_h],
+                                pa,
+                                pr,
+                                lg,
+                                g.fade,
+                            );
+                        }
+                        GroupPreview::PageContextMenu => {
+                            draw_context_menu_preview(
+                                &mut l,
+                                &mut self.p,
+                                fs,
+                                ContextMenuScope::Page,
+                                st,
+                                [inner_x, ry, inner_w, prev_h],
+                                pa,
+                                pr,
+                                lg,
+                                g.fade,
+                            );
+                        }
+                        GroupPreview::TabContextMenu => {
+                            draw_context_menu_preview(
+                                &mut l,
+                                &mut self.p,
+                                fs,
+                                ContextMenuScope::Tab,
+                                st,
+                                [inner_x, ry, inner_w, prev_h],
+                                pa,
+                                pr,
+                                lg,
+                                g.fade,
+                            );
+                        }
+                    }
                     l.quad(fill(
                         Place::new([inner_x, ry + prev_h - 0.5, inner_w, 1.0], pa).far_x(pr),
                         fa(DIVIDER),
@@ -1818,7 +2290,7 @@ impl SettingsUi {
             }
             for (ri, row) in group.rows.into_iter().enumerate() {
                 let head_h = row_head_h(&row);
-                let h = row_h(&row, color_picker, inner_w);
+                let h = row_h(&row, color_picker, expanded_menus, inner_w);
                 if ry >= lg.bottom {
                     break;
                 }
@@ -2543,7 +3015,7 @@ impl SettingsUi {
                                 )
                             } else {
                                 (
-                                    mix([1.0, 1.0, 1.0, 0.025], theme::TAB_HOVER, hv),
+                                    mix([1.0, 1.0, 1.0, 0.025], theme::TOOLBAR_BG, hv),
                                     mix(CARD_BORDER, with_alpha(theme::ACCENT_DIM, 0.80), hv),
                                 )
                             };
@@ -2629,6 +3101,360 @@ impl SettingsUi {
                         }
 
                         head_right_left
+                    }
+                    Ctl::ContextMenuItems { scope, .. } => {
+                        let scope_id = match scope {
+                            ContextMenuScope::Page => 0u64,
+                            ContextMenuScope::Tab => 1u64,
+                        };
+                        let (active_count, total_count, is_default, expanded) = match scope {
+                            ContextMenuScope::Page => (
+                                st.page_menu_items.len(),
+                                PageMenuItem::COUNT,
+                                st.is_page_menu_default(),
+                                self.page_menu_expanded,
+                            ),
+                            ContextMenuScope::Tab => (
+                                st.tab_menu_items.len(),
+                                TabMenuItem::COUNT,
+                                st.is_tab_menu_default(),
+                                self.tab_menu_expanded,
+                            ),
+                        };
+
+                        // Кнопка раскрытия / сворачивания справа в шапке строки
+                        let expand_hit = UiHit::ContextMenuExpand(scope);
+                        let btn_text = if expanded {
+                            match lang {
+                                Lang::Ru => format!("Свернуть ({active_count}/{total_count})"),
+                                Lang::En => format!("Collapse ({active_count}/{total_count})"),
+                            }
+                        } else {
+                            match lang {
+                                Lang::Ru => format!("Настроить ({active_count}/{total_count})"),
+                                Lang::En => format!("Customize ({active_count}/{total_count})"),
+                            }
+                        };
+                        let bl = self.p.label(fs, &btn_text, 12.0, false);
+                        let bw = (self.p.text_w(bl) + 34.0).max(116.0);
+                        let bh = 30.0;
+                        let bx = inner_right - bw;
+                        let by = mid - bh * 0.5;
+                        let ba_btn = l.pin(rr, ra, bx, by);
+                        let b_br = l.pin(rr, ba_btn, inner_right, by + bh);
+                        let hv = self.p.hover_anim(anim_id(17, scope_id, 0), expand_hit, dt);
+                        let (bg, brd, tc) = if expanded {
+                            (
+                                mix(with_alpha(theme::ACCENT_DIM, 0.55), with_alpha(theme::ACCENT_DIM, 0.85), hv),
+                                mix(with_alpha(theme::ACCENT, 0.50), with_alpha(theme::ACCENT, 0.85), hv),
+                                theme::TEXT,
+                            )
+                        } else {
+                            (
+                                mix(theme::FIELD_BG, theme::TAB_HOVER, hv),
+                                mix(CARD_BORDER, with_alpha(theme::ACCENT_DIM, 0.80), hv),
+                                mix(theme::TEXT_DIM, theme::TEXT, hv),
+                            )
+                        };
+                        l.quad(
+                            fill(Place::new([bx, by, bw, bh], ba_btn).far(b_br, b_br), fa(bg), 8.0)
+                                .border(1.0, fa(brd)),
+                        );
+                        l.text(bl, ba_btn, (bx + 12.0, mid), 0.0, lg.clip, fa(tc));
+                        let chev = self.p.label_of(fs, if expanded { ICON_UP } else { ICON_DOWN }, 9.0, Font::Icon);
+                        l.text(chev, b_br, (inner_right - 13.0, mid), 0.5, lg.clip, fa(tc));
+                        l.hit(cut([bx, by, bw, bh]), expand_hit);
+
+                        if expanded {
+                            let box_y = ry + head_h;
+                            let box_h = context_menu_editor_box_h(scope);
+                            let ba = l.pin(ra, ra, inner_x, box_y);
+                            let box_br = l.pin(rr, ba, inner_right, box_y + box_h);
+                            l.quad(
+                                fill(Place::new([inner_x, box_y, inner_w, box_h], ba).far(box_br, box_br), fa(theme::FIELD_BG), 8.0)
+                                    .border(1.0, fa(CARD_BORDER)),
+                            );
+
+                            let px = inner_x + 10.0;
+                            let pw = (inner_w - 20.0).max(80.0);
+                            let ty_bar = box_y + 10.0;
+                            let tmid = ty_bar + CM_TOOLBAR_H * 0.5;
+                            let strip_a = l.pin(ba, ba, px, ty_bar);
+                            let strip_br = l.pin(box_br, strip_a, px + pw, ty_bar + CM_TOOLBAR_H);
+
+                            // Кнопки быстрых действий справа в панели редактора: [Все] [Скрыть] [Сброс]
+                            let mut action_right = px + pw;
+                            let mut draw_bar_btn =
+                                |p: &mut Panel<UiHit>,
+                                 l: &mut Lay<UiHit>,
+                                 fs: &mut FontSystem,
+                                 label: &str,
+                                 enabled: bool,
+                                 danger: bool,
+                                 hit: UiHit,
+                                 anim_k: u64| {
+                                    let lb = p.label(fs, label, 11.5, false);
+                                    let w = (p.text_w(lb) + 18.0).max(54.0);
+                                    let bh_s = 26.0;
+                                    let x_b = action_right - w;
+                                    let y_b = tmid - bh_s * 0.5;
+                                    let a0 = l.pin(strip_br, strip_a, x_b, y_b);
+                                    let a1 = l.pin(strip_br, a0, action_right, y_b + bh_s);
+                                    let hv_b = if enabled {
+                                        p.hover_anim(anim_id(17, scope_id * 10 + anim_k, 0), hit, dt)
+                                    } else {
+                                        0.0
+                                    };
+                                    let (bg_b, brd_b, tc_b) = if !enabled {
+                                        ([1.0, 1.0, 1.0, 0.015], [1.0, 1.0, 1.0, 0.04], with_alpha(theme::TEXT_FAINT, 0.45))
+                                    } else if danger {
+                                        (
+                                            mix([1.0, 1.0, 1.0, 0.03], with_alpha(theme::CLOSE_RED, 0.22), hv_b),
+                                            mix(CARD_BORDER, with_alpha(theme::CLOSE_RED, 0.58), hv_b),
+                                            mix(theme::TEXT_DIM, [1.0, 0.82, 0.84, 1.0], hv_b),
+                                        )
+                                    } else {
+                                        (
+                                            mix([1.0, 1.0, 1.0, 0.03], with_alpha(theme::ACCENT_DIM, 0.60), hv_b),
+                                            mix(CARD_BORDER, with_alpha(theme::ACCENT, 0.65), hv_b),
+                                            mix(theme::TEXT_DIM, theme::TEXT, hv_b),
+                                        )
+                                    };
+                                    l.quad(
+                                        fill(Place::new([x_b, y_b, w, bh_s], a0).far(a1, a1), fa(bg_b), 6.0)
+                                            .border(1.0, fa(brd_b)),
+                                    );
+                                    l.text(lb, a0, (x_b + w * 0.5, tmid), 0.5, lg.clip, fa(tc_b));
+                                    if enabled {
+                                        l.hit(cut([x_b, y_b, w, bh_s]), hit);
+                                    }
+                                    action_right = x_b - 6.0;
+                                };
+
+                            draw_bar_btn(
+                                &mut self.p,
+                                &mut l,
+                                fs,
+                                lang.pick("По умолчанию", "Reset"),
+                                !is_default,
+                                false,
+                                UiHit::ContextMenuReset(scope),
+                                1,
+                            );
+                            draw_bar_btn(
+                                &mut self.p,
+                                &mut l,
+                                fs,
+                                lang.pick("Скрыть все", "Hide all"),
+                                active_count > 0,
+                                true,
+                                UiHit::ContextMenuClear(scope),
+                                2,
+                            );
+                            draw_bar_btn(
+                                &mut self.p,
+                                &mut l,
+                                fs,
+                                lang.pick("Все", "All"),
+                                active_count < total_count,
+                                false,
+                                UiHit::ContextMenuEnableAll(scope),
+                                3,
+                            );
+
+                            // Счётчик слева в панели редактора
+                            let status_txt = match lang {
+                                Lang::Ru => format!("Показано: {active_count} из {total_count}"),
+                                Lang::En => format!("Shown: {active_count} of {total_count}"),
+                            };
+                            let status_avail = (action_right - px - 4.0).max(20.0);
+                            if status_avail >= 48.0 {
+                                let sl = self.p.label(fs, &status_txt, 12.0, false);
+                                let s_origin = l.pin(strip_a, lg.l_top, px, lg.top);
+                                let s_clip = Place::new([px, lg.top, status_avail, lg.bottom - lg.top], s_origin)
+                                    .far_y(lg.l_bot);
+                                l.text(sl, strip_a, (px + 2.0, tmid), 0.0, s_clip, fa(theme::TEXT_DIM));
+                            }
+
+                            // Упорядоченный список: сначала активные в их реальном порядке, затем скрытые
+                            let ordered: Vec<(usize, &'static str, &'static str, &'static str, Option<usize>)> =
+                                match scope {
+                                    ContextMenuScope::Page => {
+                                        let mut v = Vec::with_capacity(PageMenuItem::COUNT);
+                                        for (pos, &it) in st.page_menu_items.iter().enumerate() {
+                                            v.push((it.index(), it.icon(), it.title(lang), it.group().label(lang), Some(pos)));
+                                        }
+                                        for it in PageMenuItem::ALL {
+                                            if !st.page_menu_items.contains(&it) {
+                                                v.push((it.index(), it.icon(), it.title(lang), it.group().label(lang), None));
+                                            }
+                                        }
+                                        v
+                                    }
+                                    ContextMenuScope::Tab => {
+                                        let mut v = Vec::with_capacity(TabMenuItem::COUNT);
+                                        for (pos, &it) in st.tab_menu_items.iter().enumerate() {
+                                            v.push((it.index(), it.icon(), it.title(lang), it.group().label(lang), Some(pos)));
+                                        }
+                                        for it in TabMenuItem::ALL {
+                                            if !st.tab_menu_items.contains(&it) {
+                                                v.push((it.index(), it.icon(), it.title(lang), it.group().label(lang), None));
+                                            }
+                                        }
+                                        v
+                                    }
+                                };
+
+                            let list_y0 = ty_bar + CM_TOOLBAR_H + 8.0;
+                            let can_reorder = active_count > 1;
+                            let show_group_pill = pw >= 390.0;
+
+                            for (row_idx, &(item_idx, icon_glyph, title_str, grp_label, active_pos)) in
+                                ordered.iter().enumerate()
+                            {
+                                let iy = list_y0 + row_idx as f32 * (CM_ROW_H + CM_ROW_GAP);
+                                if iy + CM_ROW_H < lg.top || iy > lg.bottom {
+                                    continue;
+                                }
+                                let imid = iy + CM_ROW_H * 0.5;
+                                let ia = l.pin(strip_a, ba, px, iy);
+                                let i_br = l.pin(strip_br, ia, px + pw, iy + CM_ROW_H);
+
+                                let enabled = active_pos.is_some();
+                                let toggle_hit = UiHit::ContextMenuItemToggle(scope, item_idx);
+                                let hv_i = self.p.hover_anim(
+                                    anim_id(18, scope_id * 100 + item_idx as u64, 0),
+                                    toggle_hit,
+                                    dt,
+                                );
+                                let (ibg, ibrd) = if enabled {
+                                    (
+                                        mix(with_alpha(theme::ACCENT_DIM, 0.26), with_alpha(theme::ACCENT_DIM, 0.44), hv_i),
+                                        mix(with_alpha(theme::ACCENT, 0.42), with_alpha(theme::ACCENT, 0.78), hv_i),
+                                    )
+                                } else {
+                                    (
+                                        mix([1.0, 1.0, 1.0, 0.022], theme::TOOLBAR_BG, hv_i),
+                                        mix(CARD_BORDER, with_alpha(theme::ACCENT_DIM, 0.75), hv_i),
+                                    )
+                                };
+                                l.quad(
+                                    fill(Place::new([px, iy, pw, CM_ROW_H], ia).far(i_br, i_br), fa(ibg), 7.0)
+                                        .border(1.0, fa(ibrd)),
+                                );
+                                l.hit(cut([px, iy, pw, CM_ROW_H]), toggle_hit);
+
+                                // Номер позиции (для активных) + иконка
+                                let mut left_x = px + 10.0;
+                                if let Some(pos) = active_pos {
+                                    let num_s = format!("{}", pos + 1);
+                                    let nl = self.p.label(fs, &num_s, 10.5, false);
+                                    l.text(nl, ia, (left_x + 8.0, imid), 0.5, lg.clip, fa(theme::TEXT_FAINT));
+                                    left_x += 22.0;
+                                }
+                                let il = self.p.label_of(fs, icon_glyph, 12.0, Font::Icon);
+                                let ic_col = if enabled {
+                                    mix(theme::ACCENT, [1.0; 4], hv_i * 0.22)
+                                } else {
+                                    mix(theme::TEXT_FAINT, theme::TEXT_DIM, hv_i)
+                                };
+                                l.text(il, ia, (left_x + 7.0, imid), 0.5, lg.clip, fa(ic_col));
+                                left_x += 22.0;
+
+                                // Справа: ✓/×/+ + стрелки ▲ ▼ (для активных) + бейдж категории
+                                let status_x = px + pw - 15.0;
+                                if enabled {
+                                    let (glyph, sz, col) = if hv_i > 0.5 {
+                                        (ICON_CLEAR, 8.5, mix(theme::TEXT_DIM, theme::TEXT, hv_i))
+                                    } else {
+                                        (ICON_CHECK, 10.0, theme::ACCENT)
+                                    };
+                                    let sl = self.p.label_of(fs, glyph, sz, Font::Icon);
+                                    l.text(sl, i_br, (status_x, imid), 0.5, lg.clip, fa(col));
+                                } else {
+                                    let pl = self.p.label_of(fs, ICON_ADD, 9.5, Font::Icon);
+                                    l.text(pl, i_br, (status_x, imid), 0.5, lg.clip, fa(mix(theme::TEXT_FAINT, theme::TEXT, hv_i)));
+                                }
+
+                                let mut right_bound = px + pw - 28.0;
+                                if let Some(pos) = active_pos
+                                    && can_reorder
+                                {
+                                    let mb = 22.0;
+                                    let my_b = imid - mb * 0.5;
+                                    let dn_x = right_bound - mb;
+                                    let up_x = dn_x - 3.0 - mb;
+                                    for (mx_b, dir, can_move, glyph, ak) in [
+                                        (up_x, -1, pos > 0, ICON_UP, 1u64),
+                                        (dn_x, 1, pos + 1 < active_count, ICON_DOWN, 2u64),
+                                    ] {
+                                        let mhit = UiHit::ContextMenuItemMove(scope, item_idx, dir);
+                                        let mhv = if can_move {
+                                            self.p.hover_anim(
+                                                anim_id(18, scope_id * 100 + item_idx as u64, ak),
+                                                mhit,
+                                                dt,
+                                            )
+                                        } else {
+                                            0.0
+                                        };
+                                        let ma = l.pin(i_br, ia, mx_b, my_b);
+                                        let m_br = l.pin(i_br, ma, mx_b + mb, my_b + mb);
+                                        let mbg = if can_move {
+                                            mix([1.0, 1.0, 1.0, 0.04], with_alpha(theme::ACCENT_DIM, 0.78), mhv)
+                                        } else {
+                                            [1.0, 1.0, 1.0, 0.015]
+                                        };
+                                        let mc = if can_move {
+                                            mix(theme::TEXT_DIM, theme::TEXT, mhv)
+                                        } else {
+                                            with_alpha(theme::TEXT_FAINT, 0.42)
+                                        };
+                                        l.quad(fill(Place::new([mx_b, my_b, mb, mb], ma).far(m_br, m_br), fa(mbg), 5.0));
+                                        let gl = self.p.label_of(fs, glyph, 9.0, Font::Icon);
+                                        l.text(gl, ma, (mx_b + mb * 0.5, imid), 0.5, lg.clip, fa(mc));
+                                        l.hit(
+                                            cut([mx_b, my_b, mb, mb]),
+                                            if can_move { mhit } else { UiHit::Panel },
+                                        );
+                                    }
+                                    right_bound = up_x - 8.0;
+                                }
+
+                                if show_group_pill {
+                                    let gl = self.p.label(fs, grp_label, 10.5, false);
+                                    let gw = self.p.text_w(gl) + 12.0;
+                                    let gh = 19.0;
+                                    if right_bound - gw - 10.0 > left_x + 120.0 {
+                                        let gx = right_bound - gw;
+                                        let gy = imid - gh * 0.5;
+                                        let ga = l.pin(i_br, ia, gx, gy);
+                                        let g_br = l.pin(i_br, ga, right_bound, gy + gh);
+                                        l.quad(fill(
+                                            Place::new([gx, gy, gw, gh], ga).far(g_br, g_br),
+                                            fa([1.0, 1.0, 1.0, 0.04]),
+                                            5.0,
+                                        ));
+                                        l.text(gl, ga, (gx + gw * 0.5, imid), 0.5, lg.clip, fa(theme::TEXT_FAINT));
+                                        right_bound = gx - 8.0;
+                                    }
+                                }
+
+                                let label_w = (right_bound - left_x).max(32.0);
+                                let lab_origin = l.pin(ia, lg.l_top, left_x, lg.top);
+                                let lab_clip = Place::new([left_x, lg.top, label_w, lg.bottom - lg.top], lab_origin)
+                                    .far_y(lg.l_bot);
+                                let tl = self.p.label(fs, title_str, 12.5, false);
+                                let nc = if enabled {
+                                    theme::TEXT
+                                } else {
+                                    mix(theme::TEXT_DIM, theme::TEXT, hv_i)
+                                };
+                                l.text(tl, ia, (left_x, imid), 0.0, lab_clip, fa(nc));
+                            }
+                        }
+
+                        bx
                     }
                     Ctl::Button(field, label) => {
                         let fid = field_id(field);
@@ -2982,7 +3808,14 @@ fn draw_home_preview(
                 HomeGridAlign::Left => box_r[0] + pad_x,
             };
 
-            let palette = crate::speed_dial::TILE_COLORS;
+            const AUTO_PREVIEW_COLORS: [u32; 6] = [
+                0xF25252, // красный
+                0x4AB7F0, // голубой
+                0x3AD474, // зелёный
+                0xF0AE4A, // янтарный
+                crate::speed_dial::TILE_COLOR_GRAY, // серый (монохромные иконки)
+                crate::speed_dial::TILE_COLOR_CLASSIC, // классический Violet
+            ];
             let rad = (st.home_tile_radius as f32 * 0.42).min(tw.min(th) * 0.48);
 
             for idx in 0..count {
@@ -3001,12 +3834,17 @@ fn draw_home_preview(
                 };
                 let tx = rx + c_i as f32 * (tw + gap);
                 let ty = y0 + r_i as f32 * (th + gap);
+                let col = if st.home_auto_accent {
+                    AUTO_PREVIEW_COLORS[idx % AUTO_PREVIEW_COLORS.len()]
+                } else {
+                    crate::speed_dial::TILE_COLOR_CLASSIC
+                };
                 let tile_kind = if idx == 1 {
                     PreviewTileKind::Folder
                 } else if idx == count.saturating_sub(1) || idx == 3.min(count.saturating_sub(1)) {
-                    PreviewTileKind::Locked(palette[idx % palette.len()])
+                    PreviewTileKind::Locked(col)
                 } else {
-                    PreviewTileKind::Site(palette[idx % palette.len()])
+                    PreviewTileKind::Site(col)
                 };
                 draw_preview_tile(l, p, fs, tile_kind, st, [tx, ty, tw, th], rad, box_a, lg, fade, false);
             }
@@ -3038,16 +3876,25 @@ fn draw_home_preview(
             let y0 = box_y + (box_h - th) * 0.5;
             let rad = (st.home_tile_radius as f32 * 0.72).min(tw.min(th) * 0.48);
 
-            let items = [
-                PreviewTileKind::Site(theme::ACCENT_RGB),
-                PreviewTileKind::Folder,
-                PreviewTileKind::Locked(0xEC689A),
-            ];
+            let items = if st.home_auto_accent {
+                [
+                    PreviewTileKind::Site(0x4AB7F0),
+                    PreviewTileKind::Folder,
+                    PreviewTileKind::Locked(0xF25252),
+                ]
+            } else {
+                [
+                    PreviewTileKind::Site(crate::speed_dial::TILE_COLOR_CLASSIC),
+                    PreviewTileKind::Folder,
+                    PreviewTileKind::Locked(crate::speed_dial::TILE_COLOR_CLASSIC),
+                ]
+            };
             for (i, item) in items.into_iter().enumerate() {
                 let tx = x0 + i as f32 * (tw + gap);
                 draw_preview_tile(l, p, fs, item, st, [tx, y0, tw, th], rad, box_a, lg, fade, true);
             }
         }
+        GroupPreview::PageContextMenu | GroupPreview::TabContextMenu => {}
     }
 }
 
@@ -3143,7 +3990,11 @@ fn draw_preview_tile(
             let pad = (icon_r[2] * 0.15).max(2.0);
             let mgap = (icon_r[2] * 0.08).max(1.5);
             let cell = ((icon_r[2] - 2.0 * pad - mgap) * 0.5).max(2.5);
-            let mini_cols = [0x9F8FE0u32, 0x5CA8FF, 0x4ED68A, 0xF4BE4F];
+            let mini_cols = if st.home_auto_accent {
+                [0xF25252u32, 0x4AB7F0, 0x3AD474, crate::speed_dial::TILE_COLOR_GRAY]
+            } else {
+                [crate::speed_dial::TILE_COLOR_CLASSIC; 4]
+            };
             for mi in 0..4 {
                 let mx = icon_r[0] + pad + (mi % 2) as f32 * (cell + mgap);
                 let my = icon_r[1] + pad + (mi / 2) as f32 * (cell + mgap);
@@ -3255,6 +4106,310 @@ fn draw_preview_tile(
         let ic = p.label_of(fs, ICON_LOCK, lock_px, Font::Icon);
         let ic_clip = lg.text_clip(l, pr_rect[0], pr_rect[2], ta, None);
         l.text(ic, ta, (pr_rect[0] + pill * 0.5, pr_rect[1] + pill * 0.5), 0.5, ic_clip, fa(theme::TEXT));
+    }
+}
+
+/// Живой предпросмотр контекстного меню (отдельно для страницы и для верхних вкладок).
+#[allow(clippy::too_many_arguments)]
+fn draw_context_menu_preview(
+    l: &mut Lay<UiHit>,
+    p: &mut Panel<UiHit>,
+    fs: &mut FontSystem,
+    scope: ContextMenuScope,
+    st: &Settings,
+    area: R,
+    pa: usize,
+    pr: usize,
+    lg: ListGeom,
+    fade: f32,
+) {
+    let lang = st.lang;
+    let fa = |c: Rgba| with_alpha(c, fade);
+    let fill = |pl: Place, c: Rgba, radius: f32| Q::new(pl, c, radius).vclip(lg.vc);
+
+    let box_y = area[1] + 10.0;
+    let box_h = (area[3] - 20.0).max(40.0);
+    let box_r: R = [area[0], box_y, area[2], box_h];
+    let box_a = l.pin(pa, pa, box_r[0], box_r[1]);
+    let box_br = l.pin(pr, box_a, area[0] + area[2], box_y + box_h);
+
+    // Фон мини-сцены (для страницы — мини-страница, для вкладок — полоса верхних вкладок)
+    l.quad(
+        fill(Place::new(box_r, box_a).far(box_br, box_br), fa(theme::PAGE_BG), 10.0)
+            .border(1.0, fa([1.0, 1.0, 1.0, 0.08])),
+    );
+
+    let (style, disabled_note): (ContextMenuStyle, Option<&'static str>) = match scope {
+        ContextMenuScope::Page => {
+            // Декоративные «строки текста» страницы на фоне
+            for (li, frac) in [0.46f32, 0.62, 0.38, 0.54].into_iter().enumerate() {
+                let ly = box_y + 18.0 + li as f32 * 22.0;
+                let lw = (box_r[2] * frac).min(180.0);
+                let la = l.pin(box_a, box_a, box_r[0] + 16.0, ly);
+                l.quad(fill(
+                    Place::new([box_r[0] + 16.0, ly, lw, 5.0], la),
+                    fa([1.0, 1.0, 1.0, 0.045]),
+                    2.5,
+                ));
+            }
+            let note = if st.page_menu_items.is_empty() {
+                Some(lang.pick("Все пункты скрыты — меню не откроется", "All items hidden — menu disabled"))
+            } else if st.page_menu_mode == PageMenuMode::System {
+                Some(lang.pick("Системное меню WebView2", "Native WebView2 menu"))
+            } else {
+                None
+            };
+            (st.page_menu_style, note)
+        }
+        ContextMenuScope::Tab => {
+            // Мини-полоса верхних вкладок вверху карточки предпросмотра
+            let strip_h = 26.0;
+            let strip_br = l.pin(box_br, box_a, area[0] + area[2] - 1.0, box_y + strip_h);
+            l.quad(fill(
+                Place::new([box_r[0] + 1.0, box_r[1] + 1.0, (box_r[2] - 2.0).max(1.0), strip_h], box_a)
+                    .far(strip_br, strip_br),
+                fa(theme::STRIP_BG),
+                9.0,
+            ));
+            let tab_w = 88.0f32.min((box_r[2] - 40.0) / 3.0).max(46.0);
+            for ti in 0..3 {
+                let tx = box_r[0] + 10.0 + ti as f32 * (tab_w + 4.0);
+                let ty = box_y + 4.0;
+                let ta = l.pin(box_a, box_a, tx, ty);
+                let active = ti == 1;
+                let tc = if active { theme::TOOLBAR_BG } else { [1.0, 1.0, 1.0, 0.03] };
+                let tbrd = if active { with_alpha(theme::ACCENT, 0.55) } else { [1.0, 1.0, 1.0, 0.05] };
+                l.quad(fill(Place::new([tx, ty, tab_w, 19.0], ta), fa(tc), 5.0).border(1.0, fa(tbrd)));
+                let bw = (tab_w - 18.0).max(12.0);
+                let ba_l = l.pin(ta, ta, tx + 8.0, ty + 8.0);
+                l.quad(fill(
+                    Place::new([tx + 8.0, ty + 8.0, bw * if active { 0.72 } else { 0.52 }, 3.0], ba_l),
+                    fa(if active { [1.0, 1.0, 1.0, 0.45] } else { [1.0, 1.0, 1.0, 0.16] }),
+                    1.5,
+                ));
+            }
+            let note = if !st.tab_menu_enabled {
+                Some(lang.pick("Меню по ПКМ на вкладках отключено", "Tab right-click menu is disabled"))
+            } else if st.tab_menu_items.is_empty() {
+                Some(lang.pick("Все пункты скрыты — меню не откроется", "All items hidden — menu disabled"))
+            } else {
+                None
+            };
+            (st.tab_menu_style, note)
+        }
+    };
+
+    // Бейдж статуса (если меню выключено / пустое / системное)
+    if let Some(msg) = disabled_note
+        && !(scope == ContextMenuScope::Page && st.page_menu_mode == PageMenuMode::System && !st.page_menu_items.is_empty())
+    {
+        let ml = p.label(fs, msg, 12.0, false);
+        let mclip = lg.text_clip(l, box_r[0] + 12.0, (box_r[2] - 24.0).max(40.0), box_a, None);
+        l.text(ml, box_a, (box_r[0] + box_r[2] * 0.5, box_y + box_h * 0.56), 0.5, mclip, fa(theme::TEXT_DIM));
+        return;
+    }
+
+    // Собираем до 4 показательных пунктов из реального порядка пользователя
+    struct PrevRow {
+        icon: &'static str,
+        title: &'static str,
+        shortcut: String,
+        group_id: u8,
+        danger: bool,
+    }
+    let rows: Vec<PrevRow> = match scope {
+        ContextMenuScope::Page => st
+            .page_menu_items
+            .iter()
+            .take(4)
+            .map(|&it| PrevRow {
+                icon: it.icon(),
+                title: it.title(lang),
+                shortcut: it.shortcut_label(st),
+                group_id: it.group() as u8,
+                danger: false,
+            })
+            .collect(),
+        ContextMenuScope::Tab => st
+            .tab_menu_items
+            .iter()
+            .take(4)
+            .map(|&it| PrevRow {
+                icon: it.icon(),
+                title: it.title(lang),
+                shortcut: it.shortcut_label(st),
+                group_id: it.group() as u8,
+                danger: it.is_danger(),
+            })
+            .collect(),
+    };
+    let total_active = match scope {
+        ContextMenuScope::Page => st.page_menu_items.len(),
+        ContextMenuScope::Tab => st.tab_menu_items.len(),
+    };
+
+    let density_scale: f32 = match style.density {
+        ContextMenuDensity::Compact => 0.78,
+        ContextMenuDensity::Normal => 0.88,
+        ContextMenuDensity::Comfortable => 1.0,
+    };
+    let row_h = (25.0 * density_scale).round();
+    let div_h = if style.show_dividers { 6.0 } else { 0.0 };
+    let pad_y = (5.0 * density_scale).round();
+    let font_sz = (11.5 * density_scale).clamp(10.0, 12.0);
+    let sc_sz = (font_sz - 1.5).max(9.0);
+    let radius = (style.corner_radius as f32 * 0.85).clamp(0.0, 18.0);
+
+    let mut dividers = 0usize;
+    if style.show_dividers {
+        for w in rows.windows(2) {
+            if w[0].group_id != w[1].group_id {
+                dividers += 1;
+            }
+        }
+    }
+    let menu_h = (pad_y * 2.0 + rows.len() as f32 * row_h + dividers as f32 * div_h).min(box_h - 18.0);
+    let menu_w = (box_r[2] * 0.56).clamp(190.0, 290.0).min((box_r[2] - 24.0).max(120.0));
+    let mx = match scope {
+        ContextMenuScope::Page => box_r[0] + (box_r[2] - menu_w) * 0.5,
+        ContextMenuScope::Tab => (box_r[0] + 84.0).min(box_r[0] + box_r[2] - menu_w - 12.0).max(box_r[0] + 12.0),
+    };
+    let my = match scope {
+        ContextMenuScope::Page => box_y + (box_h - menu_h) * 0.5,
+        ContextMenuScope::Tab => (box_y + 24.0).min(box_y + box_h - menu_h - 6.0).max(box_y + 6.0),
+    };
+
+    let ma = l.pin(box_a, box_a, mx, my);
+    let m_br = l.pin(box_a, ma, mx + menu_w, my + menu_h);
+
+    // Мягкая тень + карточка мини-меню
+    l.quad(fill(
+        Place::new([mx - 5.0, my - 2.0, menu_w + 10.0, menu_h + 10.0], ma).far(m_br, m_br),
+        fa([0.0, 0.0, 0.0, 0.24]),
+        radius + 4.0,
+    ));
+    l.quad(
+        fill(Place::new([mx, my, menu_w, menu_h], ma).far(m_br, m_br), fa(theme::TOOLBAR_BG), radius)
+            .border(1.0, fa([1.0, 1.0, 1.0, 0.11])),
+    );
+
+    let mut cy = my + pad_y;
+    let max_cy = my + menu_h - pad_y;
+    let mut prev_grp: Option<u8> = None;
+    let left_slot = if style.show_icons { 18.0 } else { 0.0 };
+    let item_r = (radius - 3.0).clamp(2.0, 6.0);
+
+    for (idx, r) in rows.iter().enumerate() {
+        if style.show_dividers
+            && let Some(pg) = prev_grp
+            && pg != r.group_id
+        {
+            if cy + div_h <= max_cy {
+                let da = l.pin(ma, ma, mx + 8.0, cy + div_h * 0.5);
+                let d_br = l.pin(m_br, da, mx + menu_w - 8.0, cy + div_h * 0.5 + 1.0);
+                l.quad(fill(
+                    Place::new([mx + 8.0, cy + div_h * 0.5, menu_w - 16.0, 1.0], da).far(d_br, d_br),
+                    fa([1.0, 1.0, 1.0, 0.08]),
+                    0.0,
+                ));
+            }
+            cy += div_h;
+        }
+        prev_grp = Some(r.group_id);
+        if cy + row_h > max_cy + 0.5 {
+            break;
+        }
+        let rmid = cy + row_h * 0.5;
+        let ra = l.pin(ma, ma, mx + 4.0, cy);
+        let r_br = l.pin(m_br, ra, mx + menu_w - 4.0, cy + row_h);
+        if idx == 0 {
+            let hl = if r.danger {
+                with_alpha(theme::CLOSE_RED, 0.22)
+            } else {
+                with_alpha(theme::ACCENT_DIM, 0.52)
+            };
+            l.quad(fill(Place::new([mx + 4.0, cy, menu_w - 8.0, row_h], ra).far(r_br, r_br), fa(hl), item_r));
+        }
+
+        if style.show_icons {
+            let ic = p.label_of(fs, r.icon, (font_sz - 0.5).max(9.5), Font::Icon);
+            let ic_col = if idx == 0 { theme::TEXT } else { theme::TEXT_DIM };
+            let ic_clip = lg.text_clip(l, mx + 6.0, 18.0, ra, None);
+            l.text(ic, ra, (mx + 14.0, rmid), 0.5, ic_clip, fa(ic_col));
+        }
+
+        let mut right_edge = mx + menu_w - 10.0;
+        if style.show_shortcuts && !r.shortcut.is_empty() {
+            let sl = p.label(fs, &r.shortcut, sc_sz, false);
+            let sw = p.text_w(sl);
+            if right_edge - sw - 12.0 > mx + 10.0 + left_slot + 56.0 {
+                let sc_clip = lg.text_clip(l, right_edge - sw - 2.0, sw + 4.0, r_br, None);
+                l.text(sl, r_br, (right_edge, rmid), 1.0, sc_clip, fa(theme::TEXT_FAINT));
+                right_edge -= sw + 10.0;
+            }
+        }
+
+        let tx = mx + 10.0 + left_slot;
+        let avail_w = (right_edge - tx).max(20.0);
+        let tl = {
+            let full = p.label(fs, r.title, font_sz, false);
+            if p.text_w(full) <= avail_w {
+                full
+            } else {
+                let chars: Vec<char> = r.title.chars().collect();
+                let mut lo = 0usize;
+                let mut hi = chars.len();
+                while lo < hi {
+                    let mid_i = (lo + hi).div_ceil(2);
+                    let mut s: String = chars[..mid_i].iter().collect();
+                    s.push('…');
+                    let cand = p.label(fs, &s, font_sz, false);
+                    if p.text_w(cand) <= avail_w {
+                        lo = mid_i;
+                    } else {
+                        hi = mid_i - 1;
+                    }
+                }
+                let mut s: String = chars[..lo].iter().collect();
+                s.push('…');
+                p.label(fs, &s, font_sz, false)
+            }
+        };
+        let tc = if idx == 0 { theme::TEXT } else { theme::TEXT_DIM };
+        let tclip = lg.text_clip(l, tx, avail_w + 1.0, ra, None);
+        l.text(tl, ra, (tx, rmid), 0.0, tclip, fa(tc));
+        cy += row_h;
+    }
+
+    // Небольшая подпись в правом нижнем углу предпросмотра (число скрытых/режим)
+    let badge_text = if let Some(note) = disabled_note {
+        note.to_string()
+    } else if total_active > rows.len() {
+        let rest = total_active - rows.len();
+        match lang {
+            Lang::Ru => format!("ещё +{rest}"),
+            Lang::En => format!("+{rest} more"),
+        }
+    } else {
+        String::new()
+    };
+    if !badge_text.is_empty() {
+        let bl = p.label(fs, &badge_text, 10.5, false);
+        let bw = p.text_w(bl) + 12.0;
+        let bh = 18.0;
+        let bx = box_r[0] + box_r[2] - bw - 8.0;
+        let by = box_y + box_h - bh - 6.0;
+        if bx > mx + menu_w + 4.0 || by > my + menu_h {
+            let ba = l.pin(box_br, box_br, bx, by);
+            let b_br = l.pin(box_br, ba, bx + bw, by + bh);
+            l.quad(fill(
+                Place::new([bx, by, bw, bh], ba).far(b_br, b_br),
+                fa([1.0, 1.0, 1.0, 0.05]),
+                5.0,
+            ));
+            let bclip = lg.text_clip(l, bx, bw + 1.0, ba, None);
+            l.text(bl, ba, (bx + bw * 0.5, by + bh * 0.5), 0.5, bclip, fa(theme::TEXT_FAINT));
+        }
     }
 }
 
@@ -4006,6 +5161,100 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_button_hover_animation_has_no_brightness_flash() {
+        let mut fs = gfx::make_font_system();
+        let mut ui = SettingsUi::new();
+        let win = (1280.0, 900.0);
+        let s = Settings::default();
+        assert!(s.toolbar_buttons.is_empty());
+
+        ui.open_toolbar_buttons(Some(1.0));
+        ui.update(&mut fs, 1.0, 0.016, &s, win);
+
+        let target_hit = UiHit::ToolbarButtonToggle(ToolbarButton::History);
+        let mut hit_pos = None;
+        'find_hit: for y in (120..820).step_by(6) {
+            for x in (480..1040).step_by(6) {
+                let p = (x as f32, y as f32);
+                if ui.hit(p) == target_hit {
+                    hit_pos = Some(p);
+                    break 'find_hit;
+                }
+            }
+        }
+        let (hx, hy) = hit_pos.expect("history toolbar tile hit not found");
+
+        let sample_tile = |ui: &SettingsUi| -> ([f32; 3], [f32; 3]) {
+            let mut bg = Vec::new();
+            let mut texts = Vec::new();
+            ui.build(&mut bg, &mut texts);
+            let q = bg
+                .iter()
+                .rev()
+                .find(|q| {
+                    q.rect[0] <= hx
+                        && hx < q.rect[0] + q.rect[2]
+                        && q.rect[1] <= hy
+                        && hy < q.rect[1] + q.rect[3]
+                        && (q.rect[3] - TB_TILE_H).abs() <= 1.5
+                })
+                .expect("history toolbar tile quad not found");
+            let over = |fg: Rgba, under: [f32; 3]| -> [f32; 3] {
+                let a = fg[3].clamp(0.0, 1.0);
+                [
+                    fg[0] * a + under[0] * (1.0 - a),
+                    fg[1] * a + under[1] * (1.0 - a),
+                    fg[2] * a + under[2] * (1.0 - a),
+                ]
+            };
+            let fill = over(q.color0, [theme::FIELD_BG[0], theme::FIELD_BG[1], theme::FIELD_BG[2]]);
+            let border = over(q.border, fill);
+            (fill, border)
+        };
+
+        let assert_no_overshoot = |samples: &[([f32; 3], [f32; 3])], phase: &str| {
+            let first = samples[0];
+            let last = *samples.last().unwrap();
+            for (fi, &(fill, border)) in samples.iter().enumerate() {
+                for ch in 0..3 {
+                    let fmin = first.0[ch].min(last.0[ch]) - 1e-4;
+                    let fmax = first.0[ch].max(last.0[ch]) + 1e-4;
+                    assert!(
+                        fill[ch] >= fmin && fill[ch] <= fmax,
+                        "fill flash during {phase} at frame {fi}, ch={ch}: {} outside [{fmin}, {fmax}]",
+                        fill[ch]
+                    );
+                    let bmin = first.1[ch].min(last.1[ch]) - 1e-4;
+                    let bmax = first.1[ch].max(last.1[ch]) + 1e-4;
+                    assert!(
+                        border[ch] >= bmin && border[ch] <= bmax,
+                        "border flash during {phase} at frame {fi}, ch={ch}: {} outside [{bmin}, {bmax}]",
+                        border[ch]
+                    );
+                }
+            }
+        };
+
+        // 1. Наведение мыши (0 → 1)
+        let mut hover_in = vec![sample_tile(&ui)];
+        ui.set_hover(target_hit);
+        for _ in 0..40 {
+            ui.update(&mut fs, 1.0, 0.016, &s, win);
+            hover_in.push(sample_tile(&ui));
+        }
+        assert_no_overshoot(&hover_in, "hover-in");
+
+        // 2. Уход мыши (1 → 0)
+        let mut hover_out = vec![sample_tile(&ui)];
+        ui.set_hover(UiHit::Panel);
+        for _ in 0..40 {
+            ui.update(&mut fs, 1.0, 0.016, &s, win);
+            hover_out.push(sample_tile(&ui));
+        }
+        assert_no_overshoot(&hover_out, "hover-out");
+    }
+
+    #[test]
     fn settings_height_presets_manual_stretch_and_panel_geometry_work() {
         let mut fs = gfx::make_font_system();
         let mut ui = SettingsUi::new();
@@ -4166,6 +5415,7 @@ mod tests {
                 (lang.pick("горизонтал", "horizontal"), Field::HomeMaxCols),
                 (lang.pick("отступы", "spacing"), Field::HomeTileGap),
                 (lang.pick("вид плиток", "tile layout"), Field::HomeTileStyle),
+                (lang.pick("автоцвет", "auto accent"), Field::HomeAutoAccent),
                 (lang.pick("блюр", "blur"), Field::HomePinBlur),
                 ("pin", Field::HomePinBlur),
             ] {
@@ -4199,6 +5449,14 @@ mod tests {
             }
             assert!(ui.slider_value(Field::HomeTileRadius, 850.0).is_some());
             assert!(ui.slider_value(Field::HomePinBlur, 850.0).is_some());
+            let mut found_auto_accent = false;
+            for y in (180..680).step_by(6) {
+                if ui.hit((700.0, y as f32)) == UiHit::Toggle(Field::HomeAutoAccent) {
+                    found_auto_accent = true;
+                    break;
+                }
+            }
+            assert!(found_auto_accent, "Field::HomeAutoAccent toggle not clickable ({lang:?})");
 
             let mut bg = Vec::new();
             let mut texts = Vec::new();
@@ -4224,6 +5482,156 @@ mod tests {
                 bg0.len(),
                 "live preview should visually update when home_pin_blur changes ({lang:?})"
             );
+        }
+    }
+
+    #[test]
+    fn context_menu_section_exposes_all_page_and_tab_items_without_clipping() {
+        let mut fs = gfx::make_font_system();
+        let mut ui = SettingsUi::new();
+        let win = (1280.0, 800.0);
+
+        for lang in Lang::ALL {
+            let s = Settings { lang, ..Settings::default() };
+
+            // 1. Поиск находит все ключевые настройки ПКМ и каждый пункт обоих меню
+            for q in [
+                lang.pick("пкм", "right-click"),
+                lang.pick("контекстное меню", "context menu"),
+                lang.pick("дублировать", "duplicate"),
+                lang.pick("печать", "print"),
+                "devtools",
+            ] {
+                let found = search_groups(q, &s);
+                assert!(
+                    !found.is_empty(),
+                    "query {q:?} returned no results in ContextMenu ({lang:?})"
+                );
+            }
+            for item in PageMenuItem::ALL {
+                let found = search_groups(item.title(lang), &s);
+                assert!(
+                    found
+                        .iter()
+                        .flat_map(|g| &g.rows)
+                        .any(|r| r.ctl.field() == Some(Field::PageMenuItems)),
+                    "PageMenuItem::{item:?} not searchable via Field::PageMenuItems ({lang:?})"
+                );
+            }
+            for item in TabMenuItem::ALL {
+                let found = search_groups(item.title(lang), &s);
+                assert!(
+                    found
+                        .iter()
+                        .flat_map(|g| &g.rows)
+                        .any(|r| r.ctl.field() == Some(Field::TabMenuItems)),
+                    "TabMenuItem::{item:?} not searchable via Field::TabMenuItems ({lang:?})"
+                );
+            }
+
+            // 2. В свёрнутом состоянии доступны оба блока (страница и вкладки) без обрезки текста
+            ui.snap_closed();
+            ui.open_section(Section::ContextMenu, Some(1.0));
+            ui.update(&mut fs, 1.0, 0.016, &s, win);
+            let mut bg = Vec::new();
+            let mut texts = Vec::new();
+            ui.build(&mut bg, &mut texts);
+            for t in &texts {
+                let right = t.x + t.label.width();
+                assert!(
+                    right <= t.clip[2] + 1.5,
+                    "text clipped in collapsed ContextMenu ({lang:?}): right={right:.1} > clip={:.1}",
+                    t.clip[2]
+                );
+            }
+
+            // 3. Раскрываем редактор пунктов страницы и проверяем доступность всех PageMenuItem
+            ui.snap_closed();
+            ui.open_context_menu_settings(ContextMenuScope::Page, Some(1.0));
+            let mut seen_page_toggles = HashSet::new();
+            let mut seen_page_moves = false;
+            for step in 0..18 {
+                if step > 0 {
+                    ui.scroll_by(120.0);
+                }
+                for _ in 0..12 {
+                    ui.update(&mut fs, 1.0, 0.05, &s, win);
+                }
+                let mut bg = Vec::new();
+                let mut texts = Vec::new();
+                ui.build(&mut bg, &mut texts);
+                for t in &texts {
+                    let right = t.x + t.label.width();
+                    assert!(
+                        right <= t.clip[2] + 1.5,
+                        "text clipped in expanded Page menu editor ({lang:?}): right={right:.1} > clip={:.1}",
+                        t.clip[2]
+                    );
+                }
+                for y in (160..660).step_by(8) {
+                    for x in (520..1020).step_by(14) {
+                        match ui.hit((x as f32, y as f32)) {
+                            UiHit::ContextMenuItemToggle(ContextMenuScope::Page, idx) => {
+                                seen_page_toggles.insert(idx);
+                            }
+                            UiHit::ContextMenuItemMove(ContextMenuScope::Page, _, _) => {
+                                seen_page_moves = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                seen_page_toggles.len(),
+                PageMenuItem::COUNT,
+                "every PageMenuItem must be clickable in expanded Page editor ({lang:?})"
+            );
+            assert!(seen_page_moves, "Page menu reorder buttons must be clickable ({lang:?})");
+
+            // 4. Раскрываем редактор пунктов вкладок и проверяем доступность всех TabMenuItem
+            ui.snap_closed();
+            ui.open_context_menu_settings(ContextMenuScope::Tab, Some(1.0));
+            let mut seen_tab_toggles = HashSet::new();
+            let mut seen_tab_moves = false;
+            for step in 0..12 {
+                if step > 0 {
+                    ui.scroll_by(120.0);
+                }
+                for _ in 0..12 {
+                    ui.update(&mut fs, 1.0, 0.05, &s, win);
+                }
+                let mut bg = Vec::new();
+                let mut texts = Vec::new();
+                ui.build(&mut bg, &mut texts);
+                for t in &texts {
+                    let right = t.x + t.label.width();
+                    assert!(
+                        right <= t.clip[2] + 1.5,
+                        "text clipped in expanded Tab menu editor ({lang:?}): right={right:.1} > clip={:.1}",
+                        t.clip[2]
+                    );
+                }
+                for y in (160..660).step_by(8) {
+                    for x in (520..1020).step_by(14) {
+                        match ui.hit((x as f32, y as f32)) {
+                            UiHit::ContextMenuItemToggle(ContextMenuScope::Tab, idx) => {
+                                seen_tab_toggles.insert(idx);
+                            }
+                            UiHit::ContextMenuItemMove(ContextMenuScope::Tab, _, _) => {
+                                seen_tab_moves = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                seen_tab_toggles.len(),
+                TabMenuItem::COUNT,
+                "every TabMenuItem must be clickable in expanded Tab editor ({lang:?})"
+            );
+            assert!(seen_tab_moves, "Tab menu reorder buttons must be clickable ({lang:?})");
         }
     }
 }

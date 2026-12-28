@@ -5,6 +5,8 @@ mod anim;
 mod autostart;
 mod browser;
 mod capture;
+mod context_menu;
+mod context_menu_ui;
 mod cookies;
 mod cookies_ui;
 mod crypto;
@@ -35,6 +37,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use browser::{Browser, Btn, Hit, MiddleAction, SiteIconKind};
+use context_menu::{
+    CONTEXT_MENU_RADIUS_MAX, CONTEXT_MENU_RADIUS_MIN, ContextMenuDensity, ContextMenuScope,
+    PageContextMenuRequest, PageMenuItem, PageMenuMode, PageNativeAction, RuntimeMenuAction,
+    TabMenuCtx, TabMenuItem, TabNativeAction,
+};
+use context_menu_ui::{ContextMenuHit, ContextMenuUi};
 use cookies::{CookieEvent, CookieItem, CookiePolicy, CookieStore};
 use cookies_ui::{CookieAction, CookieHit, CookiesUi};
 use crypto::VaultAuth;
@@ -58,7 +66,7 @@ use settings::{
 };
 use settings_ui::{DragTarget, Field, Section, SettingsUi, UiHit};
 use site_permissions::{ConnectionSecurity, PermState, SitePermEvent, SitePermission, SitePermissions};
-use speed_dial::{FaviconCache, HomeUnlocked, OpenTabHint, PinAction, SpeedDialStore};
+use speed_dial::{FaviconCache, HomeUnlocked, OpenTabHint, PinAction, PinStatus, SpeedDialStore, TileAccent};
 use win_hello::{HelloAvailability, VerifyOutcome};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -69,15 +77,22 @@ use winit::monitor::MonitorHandle;
 use winit::platform::windows::{CornerPreference, IconExtWindows, WindowAttributesExtWindows};
 use winit::window::{CursorIcon, Icon, ResizeDirection, Window, WindowId};
 use wry::{
-    MemoryUsageLevel, NewWindowResponse, PageLoadEvent, Rect, ScrollBarStyle, WebContext,
+    MemoryUsageLevel, NewWindowResponse, Rect, ScrollBarStyle, WebContext,
     WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
 };
+
+/// События жизненного цикла навигации верхнего фрейма WebView2 (с `NavigationId`).
+enum NavEvent {
+    Starting { nav_id: u64, url: String },
+    ContentLoading { nav_id: u64, url: String },
+    DomContentLoaded { nav_id: u64, url: String },
+    Completed { nav_id: u64, url: String },
+}
 
 /// События от WebView2 (приходят из его потоков через прокси)
 enum UserEvent {
     Title(u64, String),
-    Load(u64, bool, String),
-    Navigating(u64, String),
+    Nav(u64, NavEvent),
     /// Смена адреса без перезагрузки страницы (SPA: `history.pushState` на сайтах и в магазинах)
     UrlChanged(u64, String),
     OpenTab(String),
@@ -99,9 +114,20 @@ enum UserEvent {
     Cookies(CookieEvent),
     /// Событие разрешений сайта и проверки сертификата от WebView2
     SitePerm(SitePermEvent),
+    /// Запрос контекстного меню внутри страницы от WebView2
+    PageContextMenu(PageContextMenuRequest),
+    /// Асинхронно снятый и декодированный кадр активной страницы для живого фона меню
+    PageCaptured { generation: u64, tab_id: u64, seq: u64, frame: Option<capture::PageFrame> },
     /// Окно погасло — выходим. Через событие: exit() вне обработчика сообщений
     /// не будит цикл winit, и процесс бы завис.
     Exit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TabPlacement {
+    End,
+    After(u64),
+    Reopen { closed_tab_id: u64, fallback_open_idx: Option<usize> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -112,6 +138,7 @@ enum OverlayKind {
     Passwords,
     Cookies,
     PageInfo,
+    ContextMenu,
 }
 
 impl From<panel::MenuKind> for OverlayKind {
@@ -146,12 +173,28 @@ struct State {
     cookies_ui: CookiesUi,
     site_perms: SitePermissions,
     page_info_ui: PageInfoUi,
+    /// Если «Сведения о сайте» открыты по ПКМ для фоновой вкладки — храним её ID,
+    /// чтобы не переключаться на эту вкладку и не менять адресную строку.
+    page_info_tab: Option<u64>,
+    context_menu_ui: ContextMenuUi,
     speed_dial: SpeedDialStore,
     favicons: FaviconCache,
     home_ipc_token: String,
     home_unlocked: HashMap<u64, HomeUnlocked>,
-    /// Настройки главной страницы менялись, пока были открыты Параметры (чтобы не показывать старый снимок при закрытии)
-    home_settings_dirty: bool,
+    /// Поколение сеанса живого захвата страницы (растёт при закрытии меню или смене вкладки)
+    page_capture_gen: u64,
+    /// Номер последнего изменения страницы при открытом меню
+    page_capture_seq: u64,
+    /// Вкладка, переведённая в скрытый живой режим (`SetWindowRgn 0×0 + IsVisible=true`) при открытом меню
+    overlay_live_tab: Option<u64>,
+    /// Сейчас выполняется асинхронный `CapturePreview` + декодирование кадра страницы
+    page_capture_in_flight: bool,
+    /// Пока шёл захват, пришли новые изменения — снять ещё один кадр сразу после завершения
+    page_capture_queued: bool,
+    /// Текстура страницы ещё не догнала последнее изменение (чтобы не показывать старую заплатку при закрытии)
+    page_backdrop_stale: bool,
+    /// Таймер отложенного или запасного запуска `CapturePreview` (ресайз, перезагрузка, страховка RAF)
+    page_capture_fallback_at: Option<Instant>,
     /// Список cookie, подготовленный к экспорту в JSON на время выбора файла
     pending_cookie_export: Option<Vec<CookieItem>>,
     /// Дедлайн ожидания асинхронной очистки cookie при выходе (чтобы не зависнуть при закрытии)
@@ -174,8 +217,13 @@ struct State {
     fonts: glyphon::FontSystem,
     bg: Vec<Quad>,
     fg: Vec<Quad>,
+    /// Квадраты плавающего слоя поверх интерфейса (перетаскиваемая вкладка)
+    fbg: Vec<Quad>,
+    ffg: Vec<Quad>,
     /// Квадраты слоя параметров
     obg: Vec<Quad>,
+    /// Удерживаем ли Win32-захват мыши (`SetCapture`) на время перетаскивания вкладки
+    tab_drag_captured: bool,
     scale: f32,
     cursor: (f32, f32),
     mods: ModifiersState,
@@ -251,6 +299,7 @@ impl ApplicationHandler<UserEvent> for App {
         browser.placeholder = settings.search.placeholder(settings.lang);
         browser.set_tab_trace_config(settings.tab_traces, settings.tab_trace_limit, settings.tab_trace_color);
         browser.set_toolbar_buttons(&settings.toolbar_buttons);
+        context_menu::sync_page_menu_hook_config(settings.page_menu_mode, &settings.page_menu_items);
         let size = window.inner_size().to_logical::<f32>(scale as f64);
         browser.size = (size.width, size.height);
         browser.maximized = window.is_maximized();
@@ -278,11 +327,19 @@ impl ApplicationHandler<UserEvent> for App {
             cookies_ui: CookiesUi::new(),
             site_perms: SitePermissions::load(),
             page_info_ui: PageInfoUi::new(),
+            page_info_tab: None,
+            context_menu_ui: ContextMenuUi::new(),
             speed_dial,
             favicons,
             home_ipc_token: speed_dial::generate_ipc_token(),
             home_unlocked: HashMap::new(),
-            home_settings_dirty: false,
+            page_capture_gen: 0,
+            page_capture_seq: 0,
+            overlay_live_tab: None,
+            page_capture_in_flight: false,
+            page_capture_queued: false,
+            page_backdrop_stale: false,
+            page_capture_fallback_at: None,
             pending_cookie_export: None,
             exit_cleanup_until: None,
             fade_done_waiting_exit: false,
@@ -296,7 +353,10 @@ impl ApplicationHandler<UserEvent> for App {
             fonts,
             bg: Vec::with_capacity(128),
             fg: Vec::with_capacity(32),
+            fbg: Vec::with_capacity(8),
+            ffg: Vec::with_capacity(8),
             obg: Vec::with_capacity(128),
+            tab_drag_captured: false,
             scale,
             cursor: (0.0, 0.0),
             mods: ModifiersState::empty(),
@@ -349,8 +409,9 @@ impl ApplicationHandler<UserEvent> for App {
                     &st.cookies.rules,
                 );
             }
-            // Завершаем все отложенные запросы разрешений, чтобы WebView2 не завис при закрытии
+            // Завершаем все отложенные запросы разрешений и контекстного меню, чтобы WebView2 не завис при закрытии
             site_permissions::cancel_all_pending_deferrals();
+            context_menu::cancel_pending_page_menu();
             // Немедленно очищаем секреты менеджера паролей из RAM и буфера обмена
             st.passwords.clear_clipboard_now();
             st.passwords.lock();
@@ -371,9 +432,11 @@ impl ApplicationHandler<UserEvent> for App {
         if let (StartCause::ResumeTimeReached { .. }, Some(st)) = (cause, &mut self.st) {
             st.try_reveal();
             st.try_reveal_active_tab();
+            st.check_load_timers();
             st.check_password_timers();
             st.history.check_auto_save();
             st.check_exit_cleanup();
+            st.check_page_capture_timer();
             // Таймер мигания курсора
             st.window.request_redraw();
         }
@@ -384,19 +447,27 @@ impl ApplicationHandler<UserEvent> for App {
         st.try_reveal();
         st.try_reveal_active_tab();
         st.expire_patch();
+        st.check_load_timers();
         st.check_password_timers();
         st.history.check_auto_save();
         st.check_exit_cleanup();
+        st.check_page_capture_timer();
         if !st.ui_busy && st.browser.has_retired() {
             st.browser.drop_retired();
         }
         // В покое не рисуем вообще. Просыпаемся только ради мигания курсора, проявления окна,
-        // проявления новой вкладки, таймеров паролей и чтобы выбросить снимок из-под страницы.
+        // проявления новой вкладки, таймеров загрузки/паролей и чтобы выбросить снимок из-под страницы.
         let mut wake: Option<Instant> = st.reveal_at;
+        if let Some(t) = st.browser.next_load_timer() {
+            wake = Some(wake.map_or(t, |w| w.min(t)));
+        }
         if let Some(t) = st.exit_cleanup_until {
             wake = Some(wake.map_or(t, |w| w.min(t)));
         }
         if let Some(t) = st.patch_until {
+            wake = Some(wake.map_or(t, |w| w.min(t)));
+        }
+        if let Some(t) = st.page_capture_fallback_at {
             wake = Some(wake.map_or(t, |w| w.min(t)));
         }
         if let Some(t) = st.passwords.next_timer(st.settings.vault_lock_minutes) {
@@ -429,8 +500,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // Незагруженная восстановленная вкладка держит пустышку — её события не нужны
         if let UserEvent::Title(id, _)
-        | UserEvent::Load(id, ..)
-        | UserEvent::Navigating(id, _)
+        | UserEvent::Nav(id, _)
         | UserEvent::UrlChanged(id, _) = &ev
         {
             if st.browser.tab(*id).is_some_and(|t| t.pending.is_some() || t.closing) {
@@ -460,55 +530,8 @@ impl ApplicationHandler<UserEvent> for App {
                     st.history.update_tab_title(id, &url, &title);
                 }
             }
-            UserEvent::Load(id, started, url) => {
-                if !started && st.reveal_at.is_some() {
-                    // Страница отрисована — проявляем окно через пару кадров
-                    st.reveal_at = Some(Instant::now() + Duration::from_millis(30));
-                }
-                let new_host = site_permissions::extract_host(&url);
-                let mut loaded_title = None;
-                if let Some(t) = st.browser.tab_mut(id) {
-                    t.loading = started;
-                    if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
-                        t.cert_error = None;
-                    }
-                    t.url = url.clone();
-                    if !started {
-                        t.reveal.wait_load = false;
-                        loaded_title = Some(t.title.clone());
-                    }
-                }
-                if !browser::is_home(&url) {
-                    st.home_unlocked.remove(&id);
-                }
-                st.dismiss_mismatched_pending(id, &url);
-                st.sync_tab_mute(id);
-                if !started {
-                    if st.settings.save_history {
-                        st.history.record_visit(id, &url, loaded_title.as_deref());
-                    }
-                    st.try_reveal_active_tab();
-                    st.purge_blocked_cookies();
-                }
-                st.sync_password_indicators();
-                st.sync_site_info_indicator();
-            }
-            UserEvent::Navigating(id, url) => {
-                let new_host = site_permissions::extract_host(&url);
-                if let Some(t) = st.browser.tab_mut(id) {
-                    t.loading = true;
-                    if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
-                        t.cert_error = None;
-                    }
-                    t.url = url.clone();
-                }
-                if !browser::is_home(&url) {
-                    st.home_unlocked.remove(&id);
-                }
-                st.dismiss_mismatched_pending(id, &url);
-                st.sync_tab_mute(id);
-                st.sync_password_indicators();
-                st.sync_site_info_indicator();
+            UserEvent::Nav(id, nav) => {
+                st.handle_nav_event(id, nav);
             }
             UserEvent::UrlChanged(id, url) => {
                 let new_host = site_permissions::extract_host(&url);
@@ -550,6 +573,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Vault(ev) => st.handle_vault_event(ev),
             UserEvent::Cookies(ev) => st.handle_cookie_event(ev),
             UserEvent::SitePerm(ev) => st.handle_site_perm_event(ev),
+            UserEvent::PageContextMenu(req) => st.handle_page_context_menu(req),
+            UserEvent::PageCaptured { generation, tab_id, seq, frame } => {
+                st.handle_page_captured(generation, tab_id, seq, frame);
+            }
         }
         st.window.request_redraw();
     }
@@ -568,11 +595,17 @@ impl ApplicationHandler<UserEvent> for App {
                 if st.overlay == Some(OverlayKind::PageInfo) && st.page_info_ui.is_open() {
                     st.page_info_ui.close();
                 }
+                if st.overlay == Some(OverlayKind::ContextMenu) && st.context_menu_ui.is_open() {
+                    st.close_context_menu();
+                }
                 st.gfx.resize(size.width, size.height);
                 let l = size.to_logical::<f32>(st.scale as f64);
                 st.browser.size = (l.width, l.height);
                 st.browser.maximized = st.window.is_maximized();
                 st.update_page_bounds();
+                if st.overlay.is_some() {
+                    st.schedule_page_backdrop_capture_after(Duration::from_millis(80));
+                }
                 st.window.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -591,6 +624,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Focused(false) => {
                 // Фокус ушёл (в страницу или другое окно)
                 let mut redraw = false;
+                if st.overlay == Some(OverlayKind::ContextMenu) && st.context_menu_ui.is_open() {
+                    st.close_context_menu();
+                    redraw = true;
+                }
                 if st.ui.is_recording_hotkey() {
                     st.ui.cancel_recording();
                     redraw = true;
@@ -606,6 +643,12 @@ impl ApplicationHandler<UserEvent> for App {
                 if st.browser.pressed.take().is_some() {
                     redraw = true;
                 }
+                if (st.browser.has_tab_drag() || st.tab_drag_captured)
+                    && (!st.tab_drag_captured || !has_mouse_capture(&st.window))
+                {
+                    st.end_tab_drag(false);
+                    redraw = false; // end_tab_drag уже запросил перерисовку
+                }
                 st.browser.middle_pressed = None;
                 if redraw {
                     st.window.request_redraw();
@@ -614,9 +657,29 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let l = position.to_logical::<f32>(st.scale as f64);
                 st.cursor = (l.x, l.y);
-                st.update_hover();
+                if st.browser.has_tab_drag() {
+                    if st.tab_drag_captured && !has_mouse_capture(&st.window) {
+                        st.end_tab_drag(false);
+                    } else {
+                        let was_active = st.browser.is_dragging_tab();
+                        if st.browser.update_tab_drag(st.cursor.0) {
+                            if !was_active && st.browser.is_dragging_tab() {
+                                st.window.set_cursor(CursorIcon::Default);
+                                if let Some(t) = st.browser.active_tab() {
+                                    let _ = t.webview.focus_parent();
+                                }
+                            }
+                            st.window.request_redraw();
+                        }
+                    }
+                } else {
+                    st.update_hover();
+                }
             }
             WindowEvent::CursorLeft { .. } => {
+                if st.browser.has_tab_drag() || st.ui.dragging.is_some() {
+                    return;
+                }
                 st.cursor = (-1.0, -1.0);
                 st.update_hover();
             }
@@ -650,6 +713,7 @@ impl State {
         let dt = self.frame_dt * if periods > 3.0 { 1.0 } else { periods.max(1.0) };
         self.clock += dt as f64;
 
+        self.check_load_timers();
         let had_strip_motion = self.browser.strip_busy();
         self.busy = self.browser.step(dt);
         self.browser.sync_field_label(&mut self.fonts);
@@ -705,12 +769,13 @@ impl State {
                 )
             }
             Some(OverlayKind::PageInfo) => {
-                let active_url = self.active_tab_url();
-                let sec = self.active_security();
-                let pending = self.site_perms.pending_for_tab(self.browser.active);
-                let pending_count = self.site_perms.pending_count_for_tab(self.browser.active);
+                let target_id = self.page_info_target_tab_id();
+                let target_url = self.tab_url(target_id);
+                let sec = self.tab_security(target_id);
+                let pending = self.site_perms.pending_for_tab(target_id);
+                let pending_count = self.site_perms.pending_count_for_tab(target_id);
                 let ctx = PageInfoCtx {
-                    url: &active_url,
+                    url: &target_url,
                     security: &sec,
                     perms: &self.site_perms,
                     cookies: &self.cookies,
@@ -721,6 +786,9 @@ impl State {
                     win: self.browser.size,
                 };
                 self.page_info_ui.update(&mut self.fonts, self.scale, dt, &ctx)
+            }
+            Some(OverlayKind::ContextMenu) => {
+                self.context_menu_ui.update(&mut self.fonts, self.scale, dt, self.browser.size)
             }
             None => false,
         };
@@ -738,6 +806,7 @@ impl State {
             Some(OverlayKind::Passwords) => self.pm_ui.finished_closing(),
             Some(OverlayKind::Cookies) => self.cookies_ui.finished_closing(),
             Some(OverlayKind::PageInfo) => self.page_info_ui.finished_closing(),
+            Some(OverlayKind::ContextMenu) => self.context_menu_ui.finished_closing(),
             None => false,
         };
         if closed {
@@ -750,15 +819,21 @@ impl State {
                 Some(OverlayKind::Cookies) => self.cookies_ui.snap_closed(),
                 Some(OverlayKind::PageInfo) => {
                     self.page_info_ui.snap_closed();
+                    self.page_info_tab = None;
                     self.browser.site_info_open = false;
+                }
+                Some(OverlayKind::ContextMenu) => {
+                    if let Some(req_id) = self.context_menu_ui.take_page_req_id() {
+                        context_menu::complete_page_menu(req_id, None);
+                    }
+                    self.context_menu_ui.snap_closed();
                 }
                 None => {}
             }
             let active_is_home = self.browser.active_tab().is_some_and(|t| browser::is_home(&t.url));
-            let skip_stale_patch = was == Some(OverlayKind::Settings) && self.home_settings_dirty && active_is_home;
-            if was == Some(OverlayKind::Settings) {
-                self.home_settings_dirty = false;
-            }
+            self.reset_page_capture_state();
+            let skip_stale_patch = self.page_backdrop_stale;
+            self.page_backdrop_stale = false;
             if skip_stale_patch {
                 self.patch_until = None;
                 self.gfx.clear_backdrop();
@@ -780,23 +855,34 @@ impl State {
                     begin_clipped_reveal(t, bounds);
                 }
             }
-            if skip_stale_patch {
+            if skip_stale_patch && active_is_home {
                 self.push_home_state(active_id);
             }
             self.try_reveal_active_tab();
             self.update_hover();
-            if was != Some(OverlayKind::PageInfo) {
+            if !matches!(was, Some(OverlayKind::PageInfo | OverlayKind::ContextMenu)) {
                 self.maybe_present_pending_permission();
             }
         }
 
         self.bg.clear();
         self.fg.clear();
+        self.fbg.clear();
+        self.ffg.clear();
         self.obg.clear();
         let mut texts = Vec::with_capacity(64);
+        let mut ftexts = Vec::with_capacity(4);
         let mut otexts = Vec::with_capacity(64);
         let time = self.clock as f32;
-        self.browser.build(time, &mut self.bg, &mut self.fg, &mut texts);
+        self.browser.build(
+            time,
+            &mut self.bg,
+            &mut self.fg,
+            &mut texts,
+            &mut self.fbg,
+            &mut self.ffg,
+            &mut ftexts,
+        );
         let overlay = match self.overlay {
             Some(OverlayKind::Settings) => {
                 let bounds = self.ui.build(&mut self.obg, &mut otexts);
@@ -863,20 +949,28 @@ impl State {
                     bounds,
                 })
             }
+            Some(OverlayKind::ContextMenu) => {
+                let bounds = self.context_menu_ui.build(&mut self.obg, &mut otexts);
+                Some(gfx::Overlay {
+                    blur: 0.0,
+                    dim: [0.0; 4],
+                    layer: gfx::Layer { bg: &self.obg, texts: &otexts, fg: &[] },
+                    alpha: self.context_menu_ui.alpha(),
+                    bounds,
+                })
+            }
             None => None,
         };
         // Место страницы в физических пикселях — с тем же округлением, что и у самой страницы
-        let patch = self.patch_until.map(|_| {
-            let (x, y, w, h) = self.browser.page_rect();
-            let s = self.scale;
-            [(x * s).round(), (y * s).round(), (w * s).round(), (h * s).round()]
-        });
+        let page_rect = self.page_rect_px();
         self.gfx.render(
             &mut self.fonts,
             theme::STRIP_BG,
             gfx::Layer { bg: &self.bg, texts: &texts, fg: &self.fg },
+            gfx::Layer { bg: &self.fbg, texts: &ftexts, fg: &self.ffg },
             overlay,
-            patch,
+            page_rect,
+            self.patch_until.is_some(),
         );
 
         if !self.shown {
@@ -919,8 +1013,10 @@ impl State {
         if self.closing {
             return;
         }
+        self.end_tab_drag(false);
         self.closing = true;
         site_permissions::cancel_all_pending_deferrals();
+        context_menu::cancel_pending_page_menu();
         if self.settings.clear_history_on_exit {
             self.history.clear_all();
             if let Some(wv) = self.any_webview() {
@@ -1002,6 +1098,17 @@ impl State {
         }
         set_alpha(&self.window, Some((a * 255.0).round() as u8));
         true
+    }
+
+    fn page_rect_px(&self) -> [f32; 4] {
+        let (x, y, w, h) = self.browser.page_rect();
+        let s = self.scale;
+        [(x * s).round(), (y * s).round(), (w * s).round().max(1.0), (h * s).round().max(1.0)]
+    }
+
+    fn page_rect_u32(&self) -> [u32; 4] {
+        let r = self.page_rect_px();
+        [r[0].max(0.0) as u32, r[1].max(0.0) as u32, r[2].max(1.0) as u32, r[3].max(1.0) as u32]
     }
 
     fn page_size_px(&self) -> (i32, i32) {
@@ -1136,10 +1243,19 @@ impl State {
     /// Создаёт вкладку, не переключаясь на неё. `lazy` — заголовок отложенной вкладки:
     /// страница не грузится, пока на вкладку не перейдут.
     fn create_tab(&mut self, url: Option<&str>, lazy: Option<&str>) -> Option<u64> {
+        self.create_tab_placed(url, lazy, TabPlacement::End)
+    }
+
+    fn create_tab_placed(
+        &mut self,
+        url: Option<&str>,
+        lazy: Option<&str>,
+        placement: TabPlacement,
+    ) -> Option<u64> {
         let id = self.browser.alloc_id();
         let bounds = self.page_bounds();
         let env = self.any_webview().map(|wv| wv.environment());
-        let (p1, p2, p3, p4) = (self.proxy.clone(), self.proxy.clone(), self.proxy.clone(), self.proxy.clone());
+        let (p1, p4) = (self.proxy.clone(), self.proxy.clone());
         let sync_store_script = lazy.is_none() && url.is_some_and(ext_store::is_trusted_store_url);
         let lang = self.settings.lang;
         let initial_home_html = (url.is_none() && lazy.is_none()).then(|| self.render_home_html(id));
@@ -1157,14 +1273,6 @@ impl State {
             .with_document_title_changed_handler(move |t| {
                 let _ = p1.send_event(UserEvent::Title(id, t));
             })
-            .with_on_page_load_handler(move |ev, url| {
-                let started = matches!(ev, PageLoadEvent::Started);
-                let _ = p2.send_event(UserEvent::Load(id, started, url));
-            })
-            .with_navigation_handler(move |url| {
-                let _ = p3.send_event(UserEvent::Navigating(id, url));
-                true
-            })
             .with_new_window_req_handler(move |url, _| {
                 // target=_blank и window.open → новая вкладка
                 let _ = p4.send_event(UserEvent::OpenTab(url));
@@ -1176,11 +1284,9 @@ impl State {
         if let Some(env) = env {
             builder = builder.with_environment(env);
         }
-        let builder = match (url, lazy) {
-            (_, Some(_)) => builder.with_url("about:blank"),
-            (Some(u), None) => builder.with_url(u),
-            (None, None) => builder.with_html(initial_home_html.unwrap()),
-        };
+        if lazy.is_some() {
+            builder = builder.with_url("about:blank");
+        }
         let webview = match builder.build_as_child(&*self.window) {
             Ok(w) => w,
             Err(e) => {
@@ -1197,6 +1303,7 @@ impl State {
         disable_webview_password_autosave(&webview);
         register_pm_capture_script_async(&webview);
         hook_hotkeys(&webview, self.proxy.clone());
+        hook_navigation_events(&webview, id, self.proxy.clone());
         hook_source_changed(&webview, id, self.proxy.clone());
         hook_web_ipc(&webview, id, self.proxy.clone());
         let p_dl = self.proxy.clone();
@@ -1211,10 +1318,25 @@ impl State {
         site_permissions::hook_server_cert_errors(&webview, id, move |ev| {
             let _ = p_cert.send_event(UserEvent::SitePerm(ev));
         });
+        let p_ctx = self.proxy.clone();
+        context_menu::hook_context_menu_requested(&webview, id, move |req| {
+            let _ = p_ctx.send_event(UserEvent::PageContextMenu(req));
+        });
         if let Some(u) = url
             && self.site_perms.is_muted(u)
         {
             site_permissions::set_tab_muted(&webview, true);
+        }
+        // Стартуем загрузку после подписки на события WebView2, чтобы гарантированно
+        // поймать первый NavigationStarting / DOMContentLoaded / NavigationCompleted.
+        match (url, lazy) {
+            (Some(u), None) => {
+                let _ = webview.load_url(u);
+            }
+            (None, None) => {
+                let _ = webview.load_html(&initial_home_html.unwrap());
+            }
+            (_, Some(_)) => {}
         }
         let title = match (url, lazy) {
             (None, _) => i18n::tab_home(lang),
@@ -1222,13 +1344,31 @@ impl State {
             (Some(u), Some(_)) => browser::display_url(u),
             (Some(_), None) => i18n::tab_loading(lang),
         };
-        self.browser.add_tab(&mut self.fonts, id, webview, title);
+        match placement {
+            TabPlacement::End => self.browser.add_tab(&mut self.fonts, id, webview, title),
+            TabPlacement::After(after_id) => {
+                self.browser.add_tab_after(&mut self.fonts, after_id, id, webview, title);
+            }
+            TabPlacement::Reopen { closed_tab_id, fallback_open_idx } => {
+                self.browser.add_reopened_tab(
+                    &mut self.fonts,
+                    id,
+                    webview,
+                    title,
+                    closed_tab_id,
+                    fallback_open_idx,
+                );
+            }
+        }
         let wait_load = url.is_none() && lazy.is_none();
         if let Some(t) = self.browser.tab_mut(id) {
             t.reveal.wait_load = wait_load;
             if lazy.is_some() {
                 t.url = url.unwrap_or_default().to_string();
                 t.pending = Some(t.url.clone());
+            } else if let Some(u) = url {
+                t.url = u.to_string();
+                t.load.begin_request(Instant::now());
             }
         }
         Some(id)
@@ -1274,8 +1414,12 @@ impl State {
     }
 
     fn activate(&mut self, id: u64) {
+        if self.browser.tab_drag_id().is_some_and(|drag_id| drag_id != id) {
+            self.end_tab_drag(false);
+        }
         // Под другой вкладкой снимок прежней был бы чужим
         self.end_patch();
+        self.reset_page_capture_state();
         self.browser.record_active_tab(id);
         // Отложенная вкладка — пора загрузить
         let mut need_home_sync = false;
@@ -1293,10 +1437,10 @@ impl State {
                         let _ = t.webview.load_html(&html);
                     }
                 } else {
-                    t.loading = true;
+                    t.load.begin_request(Instant::now());
                     let _ = t.webview.load_url(&url);
                 }
-            } else if browser::is_home(&t.url) && !t.loading {
+            } else if browser::is_home(&t.url) && !t.load.is_loading() {
                 need_home_sync = true;
             }
         }
@@ -1352,10 +1496,13 @@ impl State {
         let Some(idx) = open.iter().position(|&t| t == id) else {
             return true;
         };
+        if self.browser.has_tab_drag() && (self.browser.tab_drag_id() == Some(id) || open.len() <= 2) {
+            self.end_tab_drag(false);
+        }
         if self.settings.save_history
             && let Some(t) = self.browser.tab(id)
         {
-            self.history.record_closed_tab(&t.url, &t.title);
+            self.history.record_closed_tab(&t.url, &t.title, id, idx);
         }
         self.history.forget_tab(id);
         self.home_unlocked.remove(&id);
@@ -1369,6 +1516,7 @@ impl State {
             mute_webview(&t.webview);
             let _ = t.webview.set_visible(false);
         }
+        self.sync_tab_order_with_history();
         if self.browser.active == id {
             let next = open.get(idx + 1).or_else(|| open.get(idx.wrapping_sub(1))).copied();
             if let Some(n) = next {
@@ -1416,6 +1564,7 @@ impl State {
             Some(OverlayKind::Passwords) => self.pm_ui.is_open(),
             Some(OverlayKind::Cookies) => self.cookies_ui.is_open(),
             Some(OverlayKind::PageInfo) => self.page_info_ui.is_open(),
+            Some(OverlayKind::ContextMenu) => self.context_menu_ui.is_open(),
             None => false,
         }
     }
@@ -1430,6 +1579,7 @@ impl State {
     /// Подготавливает переход к новому слою: закрывает прежний слой (возвращая его
     /// прозрачность для плавного переключения размытия) и при необходимости делает снимок.
     fn begin_overlay_transition(&mut self, kind: OverlayKind) -> (Option<f32>, bool) {
+        self.end_tab_drag(false);
         if self.browser.field.focused {
             self.browser.field.blur();
         }
@@ -1476,13 +1626,22 @@ impl State {
                     OverlayKind::PageInfo => {
                         self.page_info_ui.close();
                         self.page_info_ui.snap_closed();
+                        self.page_info_tab = None;
                         self.browser.site_info_open = false;
                         // Карточка сведений рисуется без размытия, поэтому размытие нового окна
                         // должно плавно нарастать с нуля
                         0.0
                     }
+                    OverlayKind::ContextMenu => {
+                        if let Some(req_id) = self.context_menu_ui.take_page_req_id() {
+                            context_menu::complete_page_menu(req_id, None);
+                        }
+                        self.context_menu_ui.close();
+                        self.context_menu_ui.snap_closed();
+                        0.0
+                    }
                 };
-                Some(if kind == OverlayKind::PageInfo { 0.0 } else { v })
+                Some(if matches!(kind, OverlayKind::PageInfo | OverlayKind::ContextMenu) { 0.0 } else { v })
             }
             _ => None,
         };
@@ -1492,8 +1651,11 @@ impl State {
         let handoff = self.overlay.is_none();
         if handoff {
             self.end_patch();
+            self.reset_page_capture_state();
+            self.page_backdrop_stale = false;
             if let Some(shot) = hwnd_of(&self.window).and_then(capture::capture) {
-                self.gfx.set_backdrop(&shot);
+                let pr = self.page_rect_u32();
+                self.gfx.set_page_backdrop_from_shot(&shot, pr);
             }
             self.present_handoff();
         }
@@ -1502,14 +1664,40 @@ impl State {
 
     fn finish_overlay_transition(&mut self, kind: OverlayKind, handoff: bool) {
         self.overlay = Some(kind);
-        self.browser.site_info_open = kind == OverlayKind::PageInfo;
+        self.browser.site_info_open = kind == OverlayKind::PageInfo
+            && self.page_info_tab.is_none_or(|id| id == self.browser.active);
+        let bounds = self.page_bounds();
         if handoff {
-            // Под страницей уже показан её снимок — теперь её можно прятать
-            if let Some(t) = self.browser.tab_mut(self.browser.active) {
+            // Под страницей уже показан её снимок — теперь прячем её от пользователя.
+            // Если открыты «Параметры» поверх «Главной», держим её WebView2 в скрытом
+            // обрезанном режиме (SetWindowRgn 0×0 + IsVisible=true), чтобы любые изменения
+            // настроек главной страницы сразу отрисовывались и снимались без задержки.
+            let active_id = self.browser.active;
+            if let Some(t) = self.browser.tab_mut(active_id) {
                 t.reveal.since = None;
                 t.reveal.nudge_restore_at = None;
-                let _ = t.webview.set_visible(false);
-                let _ = t.webview.focus_parent();
+                if (kind == OverlayKind::Settings && t.reveal.ready && browser::is_home(&t.url))
+                    || (kind == OverlayKind::ContextMenu && t.reveal.ready)
+                {
+                    set_webview_clipped(t.webview.hwnd(), true);
+                    t.reveal.clipped = true;
+                    let _ = t.webview.focus_parent();
+                    self.overlay_live_tab = Some(active_id);
+                } else {
+                    let _ = t.webview.set_visible(false);
+                    let _ = t.webview.focus_parent();
+                }
+            }
+        } else if kind == OverlayKind::Settings {
+            // Переключились в «Параметры» из другого меню — держим «Главную» готовой к живому захвату
+            let active_id = self.browser.active;
+            if self.overlay_live_tab != Some(active_id)
+                && let Some(t) = self.browser.tab_mut(active_id)
+                && t.reveal.ready
+                && browser::is_home(&t.url)
+            {
+                show_webview_clipped_noactivate(t, bounds);
+                self.overlay_live_tab = Some(active_id);
             }
         }
         self.window.set_cursor(CursorIcon::Default);
@@ -1537,6 +1725,7 @@ impl State {
                 }
                 OverlayKind::Cookies => self.cookies_ui.close(),
                 OverlayKind::PageInfo => self.page_info_ui.close(),
+                OverlayKind::ContextMenu => self.close_context_menu(),
             }
             self.window.request_redraw();
             return;
@@ -1588,22 +1777,33 @@ impl State {
                 self.refresh_site_permissions();
                 self.refresh_cookies();
             }
+            OverlayKind::ContextMenu => {}
         }
         self.finish_overlay_transition(kind, handoff);
     }
 
-    /// Открывает всплывающую карточку «Сведения о странице» в нужном режиме.
+    /// Открывает всплывающую карточку «Сведения о странице» для активной вкладки.
     fn open_page_info(&mut self, view: PageInfoView) {
+        self.open_page_info_for_tab(None, view);
+    }
+
+    /// Открывает карточку «Сведения о странице» для указанной вкладки (`None` — активная),
+    /// не переключая активную вкладку и не меняя адресную строку.
+    fn open_page_info_for_tab(&mut self, tab_id: Option<u64>, view: PageInfoView) {
+        let same_target = self.page_info_tab == tab_id;
         if self.overlay == Some(OverlayKind::PageInfo) && self.page_info_ui.is_open() {
-            if self.page_info_ui.view == view && view != PageInfoView::Prompt {
+            if same_target && self.page_info_ui.view == view && view != PageInfoView::Prompt {
                 self.page_info_ui.close();
             } else {
+                self.page_info_tab = tab_id;
+                self.browser.site_info_open = tab_id.is_none_or(|id| id == self.browser.active);
                 self.page_info_ui.open_view(view, Some(1.0));
             }
             self.window.request_redraw();
             return;
         }
         let (prev_show, handoff) = self.begin_overlay_transition(OverlayKind::PageInfo);
+        self.page_info_tab = tab_id;
         self.page_info_ui.open_view(view, prev_show);
         self.refresh_site_permissions();
         if view != PageInfoView::Prompt {
@@ -1612,12 +1812,12 @@ impl State {
         self.finish_overlay_transition(OverlayKind::PageInfo, handoff);
     }
 
-    /// Переход из сведений о странице прямо в настройки cookie текущего сайта (раздел «Этот сайт»).
+    /// Переход из сведений о странице прямо в настройки cookie выбранного сайта (раздел «Этот сайт»).
     fn open_cookies_for_site(&mut self) {
+        let target_url = self.tab_url(self.page_info_target_tab_id());
         let (prev_show, handoff) = self.begin_overlay_transition(OverlayKind::Cookies);
         self.cookies.clear_notice();
-        let active_url = self.active_tab_url();
-        self.cookies_ui.open_for_site(&active_url, prev_show);
+        self.cookies_ui.open_for_site(&target_url, prev_show);
         self.refresh_cookies();
         self.finish_overlay_transition(OverlayKind::Cookies, handoff);
     }
@@ -1638,6 +1838,431 @@ impl State {
         self.finish_overlay_transition(OverlayKind::Settings, handoff);
     }
 
+    /// Открывает «Параметры → Контекстное меню» сразу к нужному редактору (страницы или вкладок).
+    fn open_context_menu_settings(&mut self, scope: ContextMenuScope) {
+        let (prev_show, handoff) = self.begin_overlay_transition(OverlayKind::Settings);
+        self.settings.autostart = autostart::is_enabled();
+        self.ui.open_context_menu_settings(scope, prev_show);
+        self.finish_overlay_transition(OverlayKind::Settings, handoff);
+    }
+
+    fn sync_page_menu_config(&self) {
+        context_menu::sync_page_menu_hook_config(
+            self.settings.page_menu_mode,
+            &self.settings.page_menu_items,
+        );
+    }
+
+    fn close_context_menu(&mut self) {
+        if let Some(req_id) = self.context_menu_ui.take_page_req_id() {
+            context_menu::complete_page_menu(req_id, None);
+        }
+        self.context_menu_ui.close();
+        self.window.request_redraw();
+    }
+
+    /// Мгновенно скрывает GPU-меню и возвращает фокус WebView2 перед выполнением нативной команды WebView2.
+    fn restore_after_context_menu_for_webview(&mut self) {
+        self.overlay = None;
+        self.context_menu_ui.snap_closed();
+        self.reset_page_capture_state();
+        self.page_backdrop_stale = false;
+        self.patch_until = Some(Instant::now() + PATCH_HOLD);
+        let bounds = self.page_bounds();
+        let active_id = self.browser.active;
+        if let Some(t) = self.browser.tab_mut(active_id) {
+            if t.reveal.clipped {
+                set_webview_clipped(t.webview.hwnd(), false);
+                t.reveal.clipped = false;
+            }
+            let _ = t.webview.set_bounds(bounds);
+            let _ = t.webview.set_visible(true);
+            let _ = t.webview.focus();
+        }
+        self.update_hover();
+        self.window.request_redraw();
+    }
+
+    fn screen_to_client_logical(&self, screen_pt: (i32, i32)) -> Option<(f32, f32)> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+
+        let hwnd = hwnd_of(&self.window)?;
+        let mut pt = POINT { x: screen_pt.0, y: screen_pt.1 };
+        unsafe { ScreenToClient(hwnd, &mut pt).as_bool() }
+            .then_some((pt.x as f32 / self.scale, pt.y as f32 / self.scale))
+    }
+
+    fn handle_page_context_menu(&mut self, req: PageContextMenuRequest) {
+        if self.closing
+            || req.tab_id != self.browser.active
+            || (self.overlay.is_some() && self.overlay != Some(OverlayKind::ContextMenu))
+        {
+            context_menu::complete_page_menu(req.id, None);
+            return;
+        }
+        let tab_url = self.active_tab_url();
+        let effective_url = if !tab_url.is_empty() && !browser::is_home(&tab_url) {
+            tab_url.as_str()
+        } else if !req.target.page_uri.is_empty() && !browser::is_home(&req.target.page_uri) {
+            req.target.page_uri.as_str()
+        } else {
+            ""
+        };
+        let pin_status = if effective_url.is_empty() {
+            PinStatus::NotPinned
+        } else {
+            self.speed_dial.pin_status(effective_url)
+        };
+        let entries = context_menu::build_page_menu(&req, &self.settings, &tab_url, pin_status);
+        if entries.is_empty() {
+            context_menu::complete_page_menu(req.id, None);
+            return;
+        }
+        let pad = if self.browser.maximized { 0.0 } else { browser::PAD };
+        let (ww, wh) = self.browser.size;
+        let page_x0 = pad;
+        let page_y0 = browser::TOP_H;
+        let page_x1 = (ww - pad).max(page_x0);
+        let page_y1 = (wh - pad).max(page_y0);
+
+        let anchor = req
+            .cursor_screen_px
+            .and_then(|pt| self.screen_to_client_logical(pt))
+            .filter(|&(x, y)| x >= page_x0 && x <= page_x1 && y >= page_y0 && y <= page_y1)
+            .unwrap_or_else(|| {
+                (
+                    (page_x0 + req.location_px.0 as f32 / self.scale).clamp(page_x0, page_x1),
+                    (page_y0 + req.location_px.1 as f32 / self.scale).clamp(page_y0, page_y1),
+                )
+            });
+
+        if let Some(old_id) = self.context_menu_ui.take_page_req_id()
+            && old_id != req.id
+        {
+            context_menu::complete_page_menu(old_id, None);
+        }
+        let (prev_show, handoff) = self.begin_overlay_transition(OverlayKind::ContextMenu);
+        self.context_menu_ui.open_menu(
+            ContextMenuScope::Page,
+            Some(req.id),
+            anchor,
+            self.settings.page_menu_style,
+            entries,
+            prev_show,
+        );
+        self.finish_overlay_transition(OverlayKind::ContextMenu, handoff);
+    }
+
+    fn open_tab_context_menu(&mut self, tab_id: u64, anchor: (f32, f32)) {
+        if !self.settings.tab_menu_enabled {
+            return;
+        }
+        let open_ids = self.browser.open_ids();
+        let Some(open_idx) = open_ids.iter().position(|&id| id == tab_id) else {
+            return;
+        };
+        let Some(tab) = self.browser.tab(tab_id) else {
+            return;
+        };
+        if tab.closing {
+            return;
+        }
+        let url = tab.url.clone();
+        let is_home = browser::is_home(&url);
+        let is_loading = tab.load.is_loading() && !is_home;
+        let has_origin = site_permissions::extract_origin(&url).is_some();
+        let is_muted = has_origin && self.site_perms.is_muted(&url);
+        let can_pin_home = !is_home && speed_dial::normalize_url(&url).is_ok();
+        let pin_status = if can_pin_home {
+            self.speed_dial.pin_status(&url)
+        } else {
+            PinStatus::NotPinned
+        };
+        let ctx = TabMenuCtx {
+            tab_id,
+            url: &url,
+            is_home,
+            is_loading,
+            is_muted,
+            has_origin,
+            can_pin_home,
+            pin_status,
+            open_idx,
+            open_count: open_ids.len(),
+            has_closed_tabs: !self.history.closed_tabs.is_empty(),
+        };
+        let entries = context_menu::build_tab_menu(&ctx, &self.settings);
+        if entries.is_empty() {
+            return;
+        }
+        if let Some(old_id) = self.context_menu_ui.take_page_req_id() {
+            context_menu::complete_page_menu(old_id, None);
+        }
+        let (prev_show, handoff) = self.begin_overlay_transition(OverlayKind::ContextMenu);
+        self.context_menu_ui.open_menu(
+            ContextMenuScope::Tab,
+            None,
+            anchor,
+            self.settings.tab_menu_style,
+            entries,
+            prev_show,
+        );
+        self.finish_overlay_transition(OverlayKind::ContextMenu, handoff);
+    }
+
+    fn toggle_pin_url_to_home(&mut self, title: &str, url: &str) {
+        match self.speed_dial.toggle_pin_by_url(title, url) {
+            Ok(Some(tile_id)) => {
+                if let Some(saved_url) = self.speed_dial.find_tile(tile_id, None).map(|t| t.url.clone()) {
+                    self.ensure_favicon_for_url(&saved_url);
+                }
+                self.sync_all_home_tabs();
+            }
+            Ok(None) => {
+                self.sync_all_home_tabs();
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn reload_tab(&mut self, tab_id: u64) {
+        let mut is_home = false;
+        let mut pending_url = None;
+        let mut is_loading = false;
+        if let Some(t) = self.browser.tab(tab_id) {
+            if t.closing {
+                return;
+            }
+            is_home = browser::is_home(&t.url);
+            pending_url = t.pending.clone();
+            is_loading = t.load.is_loading() && !is_home;
+        }
+        if is_loading {
+            if tab_id == self.browser.active {
+                self.stop_loading();
+            } else if let Some(t) = self.browser.tab_mut(tab_id) {
+                t.load.stop();
+                unsafe {
+                    let _ = t.webview.webview().Stop();
+                }
+            }
+            return;
+        }
+        if is_home {
+            let html = self.render_home_html(tab_id);
+            if let Some(t) = self.browser.tab_mut(tab_id) {
+                t.pending = None;
+                let _ = t.webview.load_html(&html);
+            }
+            return;
+        }
+        if let Some(t) = self.browser.tab_mut(tab_id) {
+            if let Some(url) = pending_url {
+                t.pending = None;
+                t.load.begin_request(Instant::now());
+                let _ = t.webview.load_url(&url);
+            } else {
+                t.load.begin_request(Instant::now());
+                let _ = t.webview.reload();
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn toggle_tab_site_mute(&mut self, tab_id: u64) {
+        let Some(url) = self.browser.tab(tab_id).map(|t| t.url.clone()) else {
+            return;
+        };
+        let Some(origin) = site_permissions::extract_origin(&url) else {
+            return;
+        };
+        let next = if self.site_perms.is_muted(&url) {
+            PermState::Allow
+        } else {
+            PermState::Deny
+        };
+        self.site_perms.set(&origin, SitePermission::Sound, next);
+        self.sync_site_mute_all();
+        self.sync_site_info_indicator();
+    }
+
+    fn run_context_menu_action(&mut self, action: RuntimeMenuAction) {
+        match action {
+            RuntimeMenuAction::None => {}
+            RuntimeMenuAction::WebViewCommand { req_id, command_id } => {
+                self.context_menu_ui.take_page_req_id();
+                self.restore_after_context_menu_for_webview();
+                context_menu::complete_page_menu(req_id, Some(command_id));
+            }
+            RuntimeMenuAction::Page(act) => {
+                if let Some(req_id) = self.context_menu_ui.take_page_req_id() {
+                    context_menu::complete_page_menu(req_id, None);
+                }
+                match act {
+                    PageNativeAction::CustomizeMenu => {
+                        self.open_context_menu_settings(ContextMenuScope::Page);
+                    }
+                    PageNativeAction::SiteInfo => {
+                        self.open_page_info(PageInfoView::Main);
+                    }
+                    PageNativeAction::OpenUrlNewTab { url, activate } => {
+                        self.context_menu_ui.close();
+                        let active_id = self.browser.active;
+                        if let Some(new_id) =
+                            self.create_tab_placed(Some(&url), None, TabPlacement::After(active_id))
+                        {
+                            if activate {
+                                self.activate(new_id);
+                            } else {
+                                self.apply_memory_levels();
+                            }
+                        }
+                    }
+                    PageNativeAction::CopyText(text) => {
+                        self.context_menu_ui.close();
+                        if let Some(cb) = self.clipboard() {
+                            let _ = cb.set_text(text);
+                        }
+                    }
+                    PageNativeAction::SearchSelection(query) => {
+                        self.context_menu_ui.close();
+                        let url = search_url(&query, self.settings.search);
+                        let active_id = self.browser.active;
+                        if let Some(new_id) =
+                            self.create_tab_placed(Some(&url), None, TabPlacement::After(active_id))
+                        {
+                            self.activate(new_id);
+                        }
+                    }
+                    PageNativeAction::Reload => {
+                        self.context_menu_ui.close();
+                        self.reload();
+                    }
+                    PageNativeAction::PinToHome => {
+                        self.context_menu_ui.close();
+                        if let Some((title, url)) =
+                            self.browser.active_tab().map(|t| (t.title.clone(), t.url.clone()))
+                        {
+                            self.toggle_pin_url_to_home(&title, &url);
+                        }
+                    }
+                }
+            }
+            RuntimeMenuAction::Tab(act) => match act {
+                TabNativeAction::CustomizeMenu => {
+                    self.open_context_menu_settings(ContextMenuScope::Tab);
+                }
+                TabNativeAction::SiteInfo(tab_id) => {
+                    self.open_page_info_for_tab(Some(tab_id), PageInfoView::Main);
+                }
+                TabNativeAction::NewTabRight(tab_id) => {
+                    self.context_menu_ui.close();
+                    if let Some(new_id) = self.create_tab_placed(None, None, TabPlacement::After(tab_id)) {
+                        self.activate(new_id);
+                    }
+                }
+                TabNativeAction::Reload(tab_id) => {
+                    self.context_menu_ui.close();
+                    self.reload_tab(tab_id);
+                }
+                TabNativeAction::Duplicate(tab_id) => {
+                    self.context_menu_ui.close();
+                    let url = self
+                        .browser
+                        .tab(tab_id)
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    let target_url = (!browser::is_home(&url)).then_some(url.as_str());
+                    if let Some(new_id) =
+                        self.create_tab_placed(target_url, None, TabPlacement::After(tab_id))
+                    {
+                        self.activate(new_id);
+                    }
+                }
+                TabNativeAction::ToggleMute(tab_id) => {
+                    self.context_menu_ui.close();
+                    self.toggle_tab_site_mute(tab_id);
+                }
+                TabNativeAction::CopyUrl(tab_id) => {
+                    self.context_menu_ui.close();
+                    if let Some(url) = self
+                        .browser
+                        .tab(tab_id)
+                        .filter(|t| !browser::is_home(&t.url) && !t.url.is_empty())
+                        .map(|t| t.url.clone())
+                        && let Some(cb) = self.clipboard()
+                    {
+                        let _ = cb.set_text(url);
+                    }
+                }
+                TabNativeAction::PinToHome(tab_id) => {
+                    self.context_menu_ui.close();
+                    if let Some((title, url)) = self
+                        .browser
+                        .tab(tab_id)
+                        .map(|t| (t.title.clone(), t.url.clone()))
+                    {
+                        self.toggle_pin_url_to_home(&title, &url);
+                    }
+                }
+                TabNativeAction::MoveLeft(tab_id) => {
+                    self.context_menu_ui.close();
+                    if self.browser.move_tab_by(tab_id, -1) {
+                        self.save_session();
+                    }
+                }
+                TabNativeAction::MoveRight(tab_id) => {
+                    self.context_menu_ui.close();
+                    if self.browser.move_tab_by(tab_id, 1) {
+                        self.save_session();
+                    }
+                }
+                TabNativeAction::ReopenClosed => {
+                    self.context_menu_ui.close();
+                    self.reopen_closed_tab();
+                }
+                TabNativeAction::CloseTab(tab_id) => {
+                    self.context_menu_ui.close();
+                    if !self.close_tab(tab_id) {
+                        self.begin_close();
+                    }
+                }
+                TabNativeAction::CloseOthers(tab_id) => {
+                    self.context_menu_ui.close();
+                    let others: Vec<u64> = self
+                        .browser
+                        .open_ids()
+                        .into_iter()
+                        .filter(|&id| id != tab_id)
+                        .collect();
+                    for id in others {
+                        self.close_tab(id);
+                    }
+                }
+                TabNativeAction::CloseToRight(tab_id) => {
+                    self.context_menu_ui.close();
+                    let open = self.browser.open_ids();
+                    if let Some(pos) = open.iter().position(|&id| id == tab_id) {
+                        for &id in &open[pos + 1..] {
+                            self.close_tab(id);
+                        }
+                    }
+                }
+                TabNativeAction::CloseToLeft(tab_id) => {
+                    self.context_menu_ui.close();
+                    let open = self.browser.open_ids();
+                    if let Some(pos) = open.iter().position(|&id| id == tab_id) {
+                        for &id in &open[..pos] {
+                            self.close_tab(id);
+                        }
+                    }
+                }
+            },
+        }
+        self.window.request_redraw();
+    }
+
     /// Открывает разрешения текущего сайта (или список всех сайтов, если открыта «Главная»).
     fn open_site_permissions_view(&mut self) {
         let active_url = self.active_tab_url();
@@ -1650,25 +2275,143 @@ impl State {
     }
 
     /// Кадр-подмена перед тем, как спрятать страницу: ровно то, что сейчас видно
-    /// (чёткий снимок, ещё без затемнения и панели). Дожидаемся, пока он реально окажется
-    /// на экране: раньше страницу прятали сразу после отправки кадра, и если тот не успевал
-    /// показаться, на кадр мелькало пустое место под страницей.
+    /// (живой интерфейс + чёткий снимок страницы, ещё без затемнения и панели). Дожидаемся,
+    /// пока он реально окажется на экране: раньше страницу прятали сразу после отправки кадра,
+    /// и если тот не успевал показаться, на кадр мелькало пустое место под страницей.
     fn present_handoff(&mut self) {
         if !self.gfx.has_backdrop() {
             // Снять окно не вышло — обычный кадр (страница спрячется, на её месте фон)
             self.frame();
             return;
         }
-        let empty = || gfx::Layer::default();
-        // Только чёткий снимок: без затемнения и панели
-        let snapshot = || Some(gfx::Overlay::default());
+        self.bg.clear();
+        self.fg.clear();
+        self.fbg.clear();
+        self.ffg.clear();
+        let mut texts = Vec::with_capacity(64);
+        let mut ftexts = Vec::with_capacity(4);
+        self.browser.build(
+            self.clock as f32,
+            &mut self.bg,
+            &mut self.fg,
+            &mut texts,
+            &mut self.fbg,
+            &mut self.ffg,
+            &mut ftexts,
+        );
+        let page_rect = self.page_rect_px();
         // Пропущенный кадр (поверхность пересоздаётся) — пробуем ещё раз
         for _ in 0..3 {
-            if self.gfx.render(&mut self.fonts, theme::STRIP_BG, empty(), snapshot(), None) {
+            let base = gfx::Layer { bg: &self.bg, texts: &texts, fg: &self.fg };
+            let floating = gfx::Layer { bg: &self.fbg, texts: &ftexts, fg: &self.ffg };
+            if self.gfx.render(
+                &mut self.fonts,
+                theme::STRIP_BG,
+                base,
+                floating,
+                Some(gfx::Overlay::default()),
+                page_rect,
+                false,
+            ) {
                 break;
             }
         }
         self.gfx.wait_shown();
+    }
+
+    fn reset_page_capture_state(&mut self) {
+        self.page_capture_gen = self.page_capture_gen.wrapping_add(1);
+        self.overlay_live_tab = None;
+        self.page_capture_in_flight = false;
+        self.page_capture_queued = false;
+        self.page_capture_fallback_at = None;
+    }
+
+    fn ensure_overlay_live_webview(&mut self, tab_id: u64) {
+        if self.overlay_live_tab == Some(tab_id) {
+            return;
+        }
+        let bounds = self.page_bounds();
+        if let Some(t) = self.browser.tab_mut(tab_id)
+            && !t.closing
+            && t.pending.is_none()
+        {
+            show_webview_clipped_noactivate(t, bounds);
+            self.overlay_live_tab = Some(tab_id);
+        }
+    }
+
+    /// Ставит отложенный живой переснимок активной страницы при открытом меню
+    /// (например, при ресайзе окна или перезагрузке вкладки из «Сведений о странице»).
+    fn schedule_page_backdrop_capture_after(&mut self, delay: Duration) {
+        if self.overlay.is_none() {
+            return;
+        }
+        self.ensure_overlay_live_webview(self.browser.active);
+        self.page_capture_seq = self.page_capture_seq.wrapping_add(1).max(1);
+        self.page_backdrop_stale = true;
+        self.page_capture_fallback_at = Some(Instant::now() + delay);
+    }
+
+    fn check_page_capture_timer(&mut self) {
+        if let Some(at) = self.page_capture_fallback_at
+            && Instant::now() >= at
+        {
+            self.page_capture_fallback_at = None;
+            self.trigger_page_backdrop_capture();
+        }
+    }
+
+    fn trigger_page_backdrop_capture(&mut self) {
+        if self.overlay.is_none() {
+            return;
+        }
+        if self.page_capture_in_flight {
+            self.page_capture_queued = true;
+            return;
+        }
+        let active_id = self.browser.active;
+        self.ensure_overlay_live_webview(active_id);
+        let Some(t) = self.browser.tab(active_id) else { return };
+        if t.closing || t.pending.is_some() {
+            return;
+        }
+        let generation = self.page_capture_gen;
+        let seq = self.page_capture_seq;
+        let proxy = self.proxy.clone();
+        self.page_capture_in_flight = true;
+        self.page_capture_queued = false;
+        if !capture::capture_webview_preview(&t.webview, move |frame| {
+            let _ = proxy.send_event(UserEvent::PageCaptured { generation, tab_id: active_id, seq, frame });
+        }) {
+            self.page_capture_in_flight = false;
+        }
+    }
+
+    fn handle_page_captured(&mut self, generation: u64, tab_id: u64, seq: u64, frame: Option<capture::PageFrame>) {
+        if generation != self.page_capture_gen {
+            return;
+        }
+        self.page_capture_in_flight = false;
+        if self.overlay.is_some() && tab_id == self.browser.active {
+            if let Some(f) = frame
+                && f.w > 0
+                && f.h > 0
+            {
+                self.gfx.set_page_backdrop_bgra(f.w, f.h, &f.pixels);
+                if seq >= self.page_capture_seq
+                    && !self.page_capture_queued
+                    && self.page_capture_fallback_at.is_none()
+                {
+                    self.page_backdrop_stale = false;
+                }
+                self.window.request_redraw();
+            }
+            if self.page_capture_queued {
+                self.page_capture_queued = false;
+                self.trigger_page_backdrop_capture();
+            }
+        }
     }
 
     /// Снимок под вернувшейся страницей больше не нужен — освобождаем видеопамять
@@ -2047,10 +2790,10 @@ impl State {
             }
             if browser::is_home(&t.url) {
                 retitle.push((t.id, home_title));
-                if t.pending.is_none() && t.loading {
+                if t.pending.is_none() && t.load.is_loading() {
                     reload_home.push(t.id);
                 }
-            } else if t.loading && Lang::ALL.iter().any(|&l| t.title == i18n::tab_loading(l)) {
+            } else if t.load.is_loading() && Lang::ALL.iter().any(|&l| t.title == i18n::tab_loading(l)) {
                 retitle.push((t.id, loading_title));
             }
         }
@@ -2143,34 +2886,36 @@ impl State {
             UiHit::Step(Field::HomeMaxCols, d) => {
                 s.home_max_cols = (s.home_max_cols as i32 + d)
                     .clamp(HOME_MAX_COLS_MIN as i32, HOME_MAX_COLS_MAX as i32) as u32;
-                self.home_settings_dirty = true;
                 self.sync_all_home_tabs();
             }
             UiHit::Choice(Field::HomeTileSize, i) => {
                 s.home_tile_size = HomeTileSize::ALL[i.min(HomeTileSize::ALL.len() - 1)];
-                self.home_settings_dirty = true;
                 self.sync_all_home_tabs();
             }
             UiHit::Choice(Field::HomeGridAlign, i) => {
                 s.home_grid_align = HomeGridAlign::ALL[i.min(HomeGridAlign::ALL.len() - 1)];
-                self.home_settings_dirty = true;
                 self.sync_all_home_tabs();
             }
             UiHit::Choice(Field::HomeTileStyle, i) => {
                 s.home_tile_style = HomeTileStyle::ALL[i.min(HomeTileStyle::ALL.len() - 1)];
-                self.home_settings_dirty = true;
                 self.sync_all_home_tabs();
             }
             UiHit::Choice(Field::HomeTileLabels, i) => {
                 s.home_tile_labels = HomeTileLabels::ALL[i.min(HomeTileLabels::ALL.len() - 1)];
-                self.home_settings_dirty = true;
+                self.sync_all_home_tabs();
+            }
+            UiHit::Toggle(Field::HomeAutoAccent) => {
+                s.home_auto_accent = !s.home_auto_accent;
                 self.sync_all_home_tabs();
             }
             UiHit::Toggle(Field::SaveMemory) => {
                 s.save_memory = !s.save_memory;
                 self.apply_memory_levels();
             }
-            UiHit::Toggle(Field::RestoreTabs) => s.restore_tabs = !s.restore_tabs,
+            UiHit::Toggle(Field::RestoreTabs) => {
+                s.restore_tabs = !s.restore_tabs;
+                self.save_session();
+            }
             UiHit::Toggle(Field::Autostart) => {
                 let want = !s.autostart;
                 s.autostart = if autostart::set_enabled(want) { want } else { autostart::is_enabled() };
@@ -2181,10 +2926,13 @@ impl State {
             }
             UiHit::Step(Field::VaultLock, d) => {
                 s.vault_lock_minutes = (s.vault_lock_minutes as i32 + d * 5).clamp(0, VAULT_LOCK_MAX as i32) as u32;
+                self.check_password_timers();
             }
             UiHit::Step(Field::ClipboardClear, d) => {
-                s.clipboard_clear_secs =
-                    (s.clipboard_clear_secs as i32 + d * 15).clamp(0, CLIPBOARD_CLEAR_MAX as i32) as u32;
+                let next = (s.clipboard_clear_secs as i32 + d * 15).clamp(0, CLIPBOARD_CLEAR_MAX as i32) as u32;
+                s.clipboard_clear_secs = next;
+                self.passwords.reschedule_clipboard_clear(next);
+                self.check_password_timers();
             }
             UiHit::Choice(Field::TrackingPrevention, i) => {
                 s.tracking_prevention = TrackingPrevention::ALL[i.min(TrackingPrevention::ALL.len() - 1)];
@@ -2222,6 +2970,108 @@ impl State {
                 self.open_or_toggle_overlay(OverlayKind::Passwords, true);
                 return;
             }
+            UiHit::Choice(Field::PageMenuMode, i) => {
+                s.page_menu_mode = PageMenuMode::ALL[i.min(PageMenuMode::ALL.len() - 1)];
+                self.sync_page_menu_config();
+            }
+            UiHit::Choice(Field::PageMenuDensity, i) => {
+                s.page_menu_style.density =
+                    ContextMenuDensity::ALL[i.min(ContextMenuDensity::ALL.len() - 1)];
+            }
+            UiHit::Toggle(Field::PageMenuIcons) => {
+                s.page_menu_style.show_icons = !s.page_menu_style.show_icons;
+            }
+            UiHit::Toggle(Field::PageMenuShortcuts) => {
+                s.page_menu_style.show_shortcuts = !s.page_menu_style.show_shortcuts;
+            }
+            UiHit::Toggle(Field::PageMenuDividers) => {
+                s.page_menu_style.show_dividers = !s.page_menu_style.show_dividers;
+            }
+            UiHit::Toggle(Field::TabMenuEnabled) => {
+                s.tab_menu_enabled = !s.tab_menu_enabled;
+            }
+            UiHit::Choice(Field::TabMenuDensity, i) => {
+                s.tab_menu_style.density =
+                    ContextMenuDensity::ALL[i.min(ContextMenuDensity::ALL.len() - 1)];
+            }
+            UiHit::Toggle(Field::TabMenuIcons) => {
+                s.tab_menu_style.show_icons = !s.tab_menu_style.show_icons;
+            }
+            UiHit::Toggle(Field::TabMenuShortcuts) => {
+                s.tab_menu_style.show_shortcuts = !s.tab_menu_style.show_shortcuts;
+            }
+            UiHit::Toggle(Field::TabMenuDividers) => {
+                s.tab_menu_style.show_dividers = !s.tab_menu_style.show_dividers;
+            }
+            UiHit::ContextMenuExpand(scope) => {
+                self.ui.toggle_context_menu_editor(scope);
+                return;
+            }
+            UiHit::ContextMenuItemToggle(scope, idx) => match scope {
+                ContextMenuScope::Page => {
+                    let Some(item) = PageMenuItem::from_index(idx) else { return };
+                    s.toggle_page_menu_item(item);
+                    self.sync_page_menu_config();
+                }
+                ContextMenuScope::Tab => {
+                    let Some(item) = TabMenuItem::from_index(idx) else { return };
+                    s.toggle_tab_menu_item(item);
+                }
+            },
+            UiHit::ContextMenuItemMove(scope, idx, dir) => match scope {
+                ContextMenuScope::Page => {
+                    let Some(item) = PageMenuItem::from_index(idx) else { return };
+                    if !s.move_page_menu_item(item, dir) {
+                        return;
+                    }
+                    self.sync_page_menu_config();
+                }
+                ContextMenuScope::Tab => {
+                    let Some(item) = TabMenuItem::from_index(idx) else { return };
+                    if !s.move_tab_menu_item(item, dir) {
+                        return;
+                    }
+                }
+            },
+            UiHit::ContextMenuEnableAll(scope) => match scope {
+                ContextMenuScope::Page => {
+                    if !s.enable_all_page_menu_items() {
+                        return;
+                    }
+                    self.sync_page_menu_config();
+                }
+                ContextMenuScope::Tab => {
+                    if !s.enable_all_tab_menu_items() {
+                        return;
+                    }
+                }
+            },
+            UiHit::ContextMenuClear(scope) => match scope {
+                ContextMenuScope::Page => {
+                    if !s.clear_page_menu_items() {
+                        return;
+                    }
+                    self.sync_page_menu_config();
+                }
+                ContextMenuScope::Tab => {
+                    if !s.clear_tab_menu_items() {
+                        return;
+                    }
+                }
+            },
+            UiHit::ContextMenuReset(scope) => match scope {
+                ContextMenuScope::Page => {
+                    if !s.reset_page_menu_items() {
+                        return;
+                    }
+                    self.sync_page_menu_config();
+                }
+                ContextMenuScope::Tab => {
+                    if !s.reset_tab_menu_items() {
+                        return;
+                    }
+                }
+            },
             UiHit::HotkeySlot(action, slot) => {
                 let same = self.ui.recording().is_some_and(|e| e.action == action && e.slot == slot);
                 if same {
@@ -2389,7 +3239,6 @@ impl State {
                 let changed = self.settings.home_tile_gap != next;
                 self.settings.home_tile_gap = next;
                 if changed {
-                    self.home_settings_dirty = true;
                     self.sync_all_home_tabs();
                 }
                 changed
@@ -2402,7 +3251,6 @@ impl State {
                 let changed = self.settings.home_tile_radius != next;
                 self.settings.home_tile_radius = next;
                 if changed {
-                    self.home_settings_dirty = true;
                     self.sync_all_home_tabs();
                 }
                 changed
@@ -2412,9 +3260,24 @@ impl State {
                 let changed = self.settings.home_pin_blur != next;
                 self.settings.home_pin_blur = next;
                 if changed {
-                    self.home_settings_dirty = true;
                     self.sync_all_home_tabs();
                 }
+                changed
+            }
+            DragTarget::Slider(Field::PageMenuRadius) => {
+                let span = CONTEXT_MENU_RADIUS_MAX - CONTEXT_MENU_RADIUS_MIN;
+                let next = (CONTEXT_MENU_RADIUS_MIN + (v * span as f32).round() as u32)
+                    .clamp(CONTEXT_MENU_RADIUS_MIN, CONTEXT_MENU_RADIUS_MAX);
+                let changed = self.settings.page_menu_style.corner_radius != next;
+                self.settings.page_menu_style.corner_radius = next;
+                changed
+            }
+            DragTarget::Slider(Field::TabMenuRadius) => {
+                let span = CONTEXT_MENU_RADIUS_MAX - CONTEXT_MENU_RADIUS_MIN;
+                let next = (CONTEXT_MENU_RADIUS_MIN + (v * span as f32).round() as u32)
+                    .clamp(CONTEXT_MENU_RADIUS_MIN, CONTEXT_MENU_RADIUS_MAX);
+                let changed = self.settings.tab_menu_style.corner_radius != next;
+                self.settings.tab_menu_style.corner_radius = next;
                 changed
             }
             _ => false,
@@ -2550,7 +3413,6 @@ impl State {
                             .clamp(HOME_TILE_GAP_MIN as i32, HOME_TILE_GAP_MAX as i32) as u32;
                         if self.settings.home_tile_gap != next {
                             self.settings.home_tile_gap = next;
-                            self.home_settings_dirty = true;
                             self.sync_all_home_tabs();
                             self.settings.save();
                         }
@@ -2561,7 +3423,6 @@ impl State {
                             .clamp(HOME_TILE_RADIUS_MIN as i32, HOME_TILE_RADIUS_MAX as i32) as u32;
                         if self.settings.home_tile_radius != next {
                             self.settings.home_tile_radius = next;
-                            self.home_settings_dirty = true;
                             self.sync_all_home_tabs();
                             self.settings.save();
                         }
@@ -2572,8 +3433,25 @@ impl State {
                             .clamp(0, HOME_PIN_BLUR_MAX as i32) as u32;
                         if self.settings.home_pin_blur != next {
                             self.settings.home_pin_blur = next;
-                            self.home_settings_dirty = true;
                             self.sync_all_home_tabs();
+                            self.settings.save();
+                        }
+                    }
+                    UiHit::Slider(Field::PageMenuRadius) => {
+                        let step = if dir < 0.0 { -1 } else { 1 };
+                        let next = (self.settings.page_menu_style.corner_radius as i32 + step)
+                            .clamp(CONTEXT_MENU_RADIUS_MIN as i32, CONTEXT_MENU_RADIUS_MAX as i32) as u32;
+                        if self.settings.page_menu_style.corner_radius != next {
+                            self.settings.page_menu_style.corner_radius = next;
+                            self.settings.save();
+                        }
+                    }
+                    UiHit::Slider(Field::TabMenuRadius) => {
+                        let step = if dir < 0.0 { -1 } else { 1 };
+                        let next = (self.settings.tab_menu_style.corner_radius as i32 + step)
+                            .clamp(CONTEXT_MENU_RADIUS_MIN as i32, CONTEXT_MENU_RADIUS_MAX as i32) as u32;
+                        if self.settings.tab_menu_style.corner_radius != next {
+                            self.settings.tab_menu_style.corner_radius = next;
                             self.settings.save();
                         }
                     }
@@ -2642,7 +3520,7 @@ impl State {
             let active_id = self.browser.active;
             if let Some(t) = self.browser.tab_mut(active_id) {
                 t.url = url.to_string();
-                t.loading = true;
+                t.load.begin_request(Instant::now());
                 t.cert_error = None;
                 t.reveal.wait_load = false;
                 let _ = t.webview.load_url(url);
@@ -2658,9 +3536,43 @@ impl State {
         }
     }
 
+    fn sync_tab_order_with_history(&mut self) {
+        let keep: Vec<u64> = self
+            .history
+            .closed_tabs
+            .iter()
+            .filter_map(|c| (c.tab_id != 0).then_some(c.tab_id))
+            .collect();
+        self.browser.prune_tab_order(&keep);
+    }
+
+    fn reopen_closed_tab_entry(&mut self, ct: history::ClosedTab, background: bool) {
+        let placement = TabPlacement::Reopen {
+            closed_tab_id: ct.tab_id,
+            fallback_open_idx: ct.tab_index,
+        };
+        let Some(id) = self.create_tab_placed(Some(&ct.url), None, placement) else {
+            self.sync_tab_order_with_history();
+            return;
+        };
+        if background {
+            self.apply_memory_levels();
+            self.history.set_notice(
+                self.settings.lang.pick("Открыто в новой вкладке", "Opened in a new tab"),
+                false,
+            );
+            self.window.request_redraw();
+            return;
+        }
+        self.activate(id);
+        if self.overlay == Some(OverlayKind::History) && self.history_ui.is_open() {
+            self.history_ui.close();
+        }
+    }
+
     fn reopen_closed_tab(&mut self) {
         let Some(ct) = self.history.pop_closed_tab() else { return };
-        self.open_history_url(&ct.url, false);
+        self.reopen_closed_tab_entry(ct, false);
     }
 
     fn run_history_action(&mut self, action: HistoryAction) {
@@ -2694,14 +3606,16 @@ impl State {
             }
             HistoryAction::ReopenClosed { id, background } => {
                 if let Some(ct) = self.history.take_closed_tab(id) {
-                    self.open_history_url(&ct.url, background);
+                    self.reopen_closed_tab_entry(ct, background);
                 }
             }
             HistoryAction::RemoveClosed(id) => {
                 let _ = self.history.take_closed_tab(id);
+                self.sync_tab_order_with_history();
             }
             HistoryAction::ClearClosed => {
                 if self.history.clear_closed_tabs() > 0 {
+                    self.sync_tab_order_with_history();
                     self.history.set_notice(
                         lang.pick("Список закрытых вкладок очищен", "Closed tabs list cleared"),
                         false,
@@ -2724,6 +3638,9 @@ impl State {
             HistoryAction::AddExclusion { domain, purge_existing } => {
                 match self.history.add_exclusion(&domain, purge_existing) {
                     Ok((dom, added, removed)) => {
+                        if purge_existing {
+                            self.sync_tab_order_with_history();
+                        }
                         let msg = match lang {
                             Lang::Ru if added && removed > 0 => {
                                 format!("{dom} добавлен в исключения (удалено записей: {removed})")
@@ -2766,6 +3683,7 @@ impl State {
             }
             HistoryAction::PurgeExclusion(dom) => {
                 let removed = self.history.purge_matching_rule(&dom);
+                self.sync_tab_order_with_history();
                 let msg = match lang {
                     Lang::Ru => format!("Удалено записей для {dom}: {removed}"),
                     Lang::En => format!("Removed {removed} entries for {dom}"),
@@ -2774,6 +3692,7 @@ impl State {
             }
             HistoryAction::ClearRange(range) => {
                 let removed = self.history.clear_range(range);
+                self.sync_tab_order_with_history();
                 if let Some(wv) = self.any_webview() {
                     history::clear_webview_history(wv, range);
                 }
@@ -3896,11 +4815,25 @@ impl State {
 
     // ─────────── Сведения о странице и разрешения сайтов ───────────
 
-    fn active_security(&self) -> ConnectionSecurity {
-        match self.browser.active_tab() {
+    fn page_info_target_tab_id(&self) -> u64 {
+        self.page_info_tab
+            .filter(|&id| self.browser.tab(id).is_some_and(|t| !t.closing))
+            .unwrap_or(self.browser.active)
+    }
+
+    fn tab_url(&self, id: u64) -> String {
+        self.browser.tab(id).map(|t| t.url.clone()).unwrap_or_default()
+    }
+
+    fn tab_security(&self, id: u64) -> ConnectionSecurity {
+        match self.browser.tab(id) {
             Some(t) => ConnectionSecurity::classify(&t.url, t.cert_error.as_ref()),
             None => ConnectionSecurity::Internal,
         }
+    }
+
+    fn active_security(&self) -> ConnectionSecurity {
+        self.tab_security(self.browser.active)
     }
 
     fn sync_site_info_indicator(&mut self) {
@@ -4050,7 +4983,8 @@ impl State {
                 self.sync_site_info_indicator();
             }
             PageInfoAction::ReloadTab => {
-                self.reload();
+                let target_id = self.page_info_target_tab_id();
+                self.reload_tab(target_id);
             }
             PageInfoAction::OpenCookiesForSite => {
                 self.open_cookies_for_site();
@@ -4101,6 +5035,7 @@ impl State {
             Some(OverlayKind::Passwords) => self.pm_ui.scroll_at(p, -dy),
             Some(OverlayKind::Cookies) => self.cookies_ui.scroll_at(p, -dy),
             Some(OverlayKind::PageInfo) => self.page_info_ui.scroll_at(p, -dy),
+            Some(OverlayKind::ContextMenu) => self.context_menu_ui.scroll_at(p, -dy),
             None => return,
         };
         if scrolled {
@@ -4189,7 +5124,7 @@ impl State {
         self.home_unlocked.remove(&active_id);
         if let Some(t) = self.browser.tab_mut(active_id) {
             t.url = url.clone();
-            t.loading = true;
+            t.load.begin_request(Instant::now());
             t.reveal.wait_load = false;
             let _ = t.webview.load_url(&url);
             let _ = t.webview.focus();
@@ -4204,9 +5139,203 @@ impl State {
         }
     }
 
-    fn reload(&self) {
-        if let Some(t) = self.browser.active_tab() {
+    fn reload(&mut self) {
+        let active_id = self.browser.active;
+        if let Some(t) = self.browser.tab_mut(active_id) {
+            if !browser::is_home(&t.url) {
+                t.load.begin_request(Instant::now());
+            }
             let _ = t.webview.reload();
+        }
+        self.window.request_redraw();
+    }
+
+    fn stop_loading(&mut self) {
+        let active_id = self.browser.active;
+        let mut fallback_title = None;
+        if let Some(t) = self.browser.tab_mut(active_id) {
+            t.load.stop();
+            unsafe {
+                let _ = t.webview.webview().Stop();
+            }
+            if !browser::is_home(&t.url)
+                && Lang::ALL.iter().any(|&l| t.title == i18n::tab_loading(l))
+            {
+                fallback_title = Some(browser::display_url(&t.url).to_string());
+            }
+        }
+        if let Some(title) = fallback_title {
+            self.browser.set_title(&mut self.fonts, active_id, &title);
+        }
+        self.window.request_redraw();
+    }
+
+    fn check_load_timers(&mut self) {
+        let now = Instant::now();
+        if !self.browser.poll_load_timers(now) {
+            return;
+        }
+        let mut retitles: Vec<(u64, String)> = Vec::new();
+        for t in &self.browser.tabs {
+            if !t.closing
+                && !t.load.is_loading()
+                && !browser::is_home(&t.url)
+                && Lang::ALL.iter().any(|&l| t.title == i18n::tab_loading(l))
+            {
+                retitles.push((t.id, browser::display_url(&t.url).to_string()));
+            }
+        }
+        for (id, title) in retitles {
+            self.browser.set_title(&mut self.fonts, id, &title);
+        }
+        self.window.request_redraw();
+    }
+
+    fn handle_nav_event(&mut self, id: u64, nav: NavEvent) {
+        match nav {
+            NavEvent::Starting { nav_id, url } => {
+                let new_host = site_permissions::extract_host(&url);
+                let mut accepted = false;
+                if let Some(t) = self.browser.tab_mut(id) {
+                    accepted = t.load.on_navigation_starting(nav_id);
+                    if accepted {
+                        if !url.is_empty() {
+                            if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
+                                t.cert_error = None;
+                            }
+                            t.url = url.clone();
+                        }
+                    }
+                }
+                if !accepted {
+                    return;
+                }
+                if !url.is_empty() {
+                    if !browser::is_home(&url) {
+                        self.home_unlocked.remove(&id);
+                    }
+                    self.dismiss_mismatched_pending(id, &url);
+                }
+                self.sync_tab_mute(id);
+                self.sync_password_indicators();
+                self.sync_site_info_indicator();
+            }
+            NavEvent::ContentLoading { nav_id, url } => {
+                let new_host = site_permissions::extract_host(&url);
+                let mut accepted = false;
+                if let Some(t) = self.browser.tab_mut(id) {
+                    accepted = t.load.on_content_loading(nav_id);
+                    if accepted && !url.is_empty() {
+                        if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
+                            t.cert_error = None;
+                        }
+                        t.url = url.clone();
+                    }
+                }
+                if !accepted {
+                    return;
+                }
+                if !url.is_empty() {
+                    if !browser::is_home(&url) {
+                        self.home_unlocked.remove(&id);
+                    }
+                    self.dismiss_mismatched_pending(id, &url);
+                }
+                self.sync_tab_mute(id);
+                self.sync_password_indicators();
+                self.sync_site_info_indicator();
+            }
+            NavEvent::DomContentLoaded { nav_id, url } => {
+                let now = Instant::now();
+                let new_host = site_permissions::extract_host(&url);
+                let mut accepted = false;
+                let mut tab_url = String::new();
+                let mut loaded_title = None;
+                if let Some(t) = self.browser.tab_mut(id) {
+                    accepted = t.load.on_dom_content_loaded(nav_id, now);
+                    if accepted {
+                        if !url.is_empty() {
+                            if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
+                                t.cert_error = None;
+                            }
+                            t.url = url.clone();
+                        }
+                        tab_url = t.url.clone();
+                        loaded_title = Some(t.title.clone());
+                    }
+                }
+                if !accepted {
+                    return;
+                }
+                if self.reveal_at.is_some() && !browser::is_home(&tab_url) {
+                    // Внешняя страница уже разобрала DOM — не держим окно скрытым из-за медленных ресурсов
+                    self.reveal_at = Some(now + Duration::from_millis(30));
+                }
+                if !browser::is_home(&tab_url) {
+                    self.home_unlocked.remove(&id);
+                }
+                self.dismiss_mismatched_pending(id, &tab_url);
+                self.sync_tab_mute(id);
+                if self.settings.save_history {
+                    self.history.record_visit(id, &tab_url, loaded_title.as_deref());
+                }
+                if self.overlay.is_some() && id == self.browser.active {
+                    self.schedule_page_backdrop_capture_after(Duration::from_millis(50));
+                }
+                self.sync_password_indicators();
+                self.sync_site_info_indicator();
+            }
+            NavEvent::Completed { nav_id, url } => {
+                let new_host = site_permissions::extract_host(&url);
+                let mut accepted = false;
+                let mut tab_url = String::new();
+                let mut loaded_title = None;
+                let mut fallback_title = None;
+                if let Some(t) = self.browser.tab_mut(id) {
+                    accepted = t.load.on_navigation_completed(nav_id);
+                    if accepted {
+                        if !url.is_empty() {
+                            if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
+                                t.cert_error = None;
+                            }
+                            t.url = url.clone();
+                        }
+                        t.reveal.wait_load = false;
+                        tab_url = t.url.clone();
+                        if !browser::is_home(&tab_url)
+                            && Lang::ALL.iter().any(|&l| t.title == i18n::tab_loading(l))
+                        {
+                            fallback_title = Some(browser::display_url(&tab_url).to_string());
+                        }
+                        loaded_title = Some(fallback_title.clone().unwrap_or_else(|| t.title.clone()));
+                    }
+                }
+                if !accepted {
+                    return;
+                }
+                if let Some(title) = fallback_title {
+                    self.browser.set_title(&mut self.fonts, id, &title);
+                }
+                if self.reveal_at.is_some() {
+                    // Страница отрисована — проявляем окно через пару кадров
+                    self.reveal_at = Some(Instant::now() + Duration::from_millis(30));
+                }
+                if !browser::is_home(&tab_url) {
+                    self.home_unlocked.remove(&id);
+                }
+                self.dismiss_mismatched_pending(id, &tab_url);
+                self.sync_tab_mute(id);
+                if self.settings.save_history {
+                    self.history.record_visit(id, &tab_url, loaded_title.as_deref());
+                }
+                self.try_reveal_active_tab();
+                self.purge_blocked_cookies();
+                if self.overlay.is_some() && id == self.browser.active {
+                    self.schedule_page_backdrop_capture_after(Duration::from_millis(50));
+                }
+                self.sync_password_indicators();
+                self.sync_site_info_indicator();
+            }
         }
     }
 
@@ -4218,7 +5347,7 @@ impl State {
         let html = self.render_home_html(active_id);
         if let Some(t) = self.browser.tab_mut(active_id) {
             t.url.clear();
-            t.loading = false;
+            t.load.reset_idle();
             t.cert_error = None;
             t.reveal.wait_load = false;
             let _ = t.webview.load_html(&html);
@@ -4304,11 +5433,24 @@ impl State {
         )
     }
 
-    fn push_home_state(&self, tab_id: u64) {
-        let Some(t) = self.browser.tab(tab_id) else { return };
-        if t.closing || t.pending.is_some() || !browser::is_home(&t.url) {
+    fn push_home_state(&mut self, tab_id: u64) {
+        let is_home_ready = self
+            .browser
+            .tab(tab_id)
+            .is_some_and(|t| !t.closing && t.pending.is_none() && browser::is_home(&t.url));
+        if !is_home_ready {
             return;
         }
+        let want_live_capture = self.overlay.is_some() && tab_id == self.browser.active;
+        let paint_seq = if want_live_capture {
+            self.ensure_overlay_live_webview(tab_id);
+            self.page_capture_seq = self.page_capture_seq.wrapping_add(1).max(1);
+            self.page_backdrop_stale = true;
+            self.page_capture_fallback_at = Some(Instant::now() + Duration::from_millis(120));
+            Some(self.page_capture_seq)
+        } else {
+            None
+        };
         let unlocked = self.home_unlocked.get(&tab_id).cloned().unwrap_or_default();
         let open_tabs = self.open_tab_hints(tab_id);
         let js = speed_dial::build_state_update_script(
@@ -4317,11 +5459,14 @@ impl State {
             &self.favicons,
             &unlocked,
             &open_tabs,
+            paint_seq,
         );
-        let _ = t.webview.evaluate_script(&js);
+        if let Some(t) = self.browser.tab(tab_id) {
+            let _ = t.webview.evaluate_script(&js);
+        }
     }
 
-    fn sync_all_home_tabs(&self) {
+    fn sync_all_home_tabs(&mut self) {
         let home_ids: Vec<u64> = self
             .browser
             .tabs
@@ -4352,7 +5497,7 @@ impl State {
         self.home_unlocked.remove(&tab_id);
         if let Some(t) = self.browser.tab_mut(tab_id) {
             t.url = url.to_string();
-            t.loading = true;
+            t.load.begin_request(Instant::now());
             t.cert_error = None;
             t.reveal.wait_load = false;
             let _ = t.webview.load_url(url);
@@ -4411,6 +5556,12 @@ impl State {
         let locked_err = lang.pick("Сначала введите PIN-код", "Enter PIN first");
 
         match cmd {
+            "painted" => {
+                if self.overlay.is_some() && tab_id == self.browser.active {
+                    self.page_capture_fallback_at = None;
+                    self.trigger_page_backdrop_capture();
+                }
+            }
             "open_url" => {
                 let Some(item_id) = obj.get("item_id").and_then(speed_dial::JsonVal::as_u64) else {
                     self.send_home_reply(tab_id, req_id, false, None);
@@ -4460,7 +5611,10 @@ impl State {
             "create_tile" => {
                 let title = obj.get("title").and_then(speed_dial::JsonVal::as_str).unwrap_or("");
                 let url = obj.get("url").and_then(speed_dial::JsonVal::as_str).unwrap_or("");
-                let color = obj.get("color").and_then(speed_dial::JsonVal::as_str).and_then(theme::parse_hex);
+                let accent = obj
+                    .get("accent")
+                    .and_then(speed_dial::JsonVal::as_str)
+                    .and_then(TileAccent::from_key);
                 let folder_id = obj.get("folder_id").and_then(speed_dial::JsonVal::as_u64);
                 let pin = obj.get("pin").and_then(speed_dial::JsonVal::as_str).filter(|s| !s.trim().is_empty());
                 if let Some(fid) = folder_id
@@ -4469,7 +5623,7 @@ impl State {
                     self.send_home_reply(tab_id, req_id, false, Some(locked_err));
                     return;
                 }
-                match self.speed_dial.add_tile(title, url, color, folder_id, pin) {
+                match self.speed_dial.add_tile(title, url, accent, folder_id, pin) {
                     Ok(tile_id) => {
                         if let Some(saved_url) = self.speed_dial.find_tile(tile_id, folder_id).map(|t| t.url.clone()) {
                             self.ensure_favicon_for_url(&saved_url);
@@ -4485,9 +5639,12 @@ impl State {
             }
             "create_folder" => {
                 let title = obj.get("title").and_then(speed_dial::JsonVal::as_str).unwrap_or("");
-                let color = obj.get("color").and_then(speed_dial::JsonVal::as_str).and_then(theme::parse_hex);
+                let accent = obj
+                    .get("accent")
+                    .and_then(speed_dial::JsonVal::as_str)
+                    .and_then(TileAccent::from_key);
                 let pin = obj.get("pin").and_then(speed_dial::JsonVal::as_str).filter(|s| !s.trim().is_empty());
-                match self.speed_dial.add_folder(title, color, pin) {
+                match self.speed_dial.add_folder(title, accent, pin) {
                     Ok(_) => {
                         self.sync_all_home_tabs();
                         self.send_home_reply(tab_id, req_id, true, None);
@@ -4517,11 +5674,11 @@ impl State {
                 }
                 let title = obj.get("title").and_then(speed_dial::JsonVal::as_str).unwrap_or("");
                 let url = obj.get("url").and_then(speed_dial::JsonVal::as_str).unwrap_or("");
-                let color = obj
-                    .get("color")
+                let accent = obj
+                    .get("accent")
                     .and_then(speed_dial::JsonVal::as_str)
-                    .and_then(theme::parse_hex)
-                    .unwrap_or(theme::ACCENT_RGB);
+                    .and_then(TileAccent::from_key)
+                    .unwrap_or(TileAccent::Default);
                 let pin_action_str = obj.get("pin_action").and_then(speed_dial::JsonVal::as_str).unwrap_or("keep");
                 let pin_str = obj.get("pin").and_then(speed_dial::JsonVal::as_str).unwrap_or("");
                 let pin_action = match pin_action_str {
@@ -4532,7 +5689,7 @@ impl State {
                 let relock = matches!(pin_action, PinAction::Set(_));
                 match self
                     .speed_dial
-                    .update_tile(id, folder_id, target_folder_id, title, url, color, pin_action)
+                    .update_tile(id, folder_id, target_folder_id, title, url, accent, pin_action)
                 {
                     Ok(()) => {
                         if let Some(saved_url) = self.speed_dial.find_tile(id, target_folder_id).map(|t| t.url.clone()) {
@@ -4562,11 +5719,11 @@ impl State {
                     return;
                 }
                 let title = obj.get("title").and_then(speed_dial::JsonVal::as_str).unwrap_or("");
-                let color = obj
-                    .get("color")
+                let accent = obj
+                    .get("accent")
                     .and_then(speed_dial::JsonVal::as_str)
-                    .and_then(theme::parse_hex)
-                    .unwrap_or(theme::ACCENT_RGB);
+                    .and_then(TileAccent::from_key)
+                    .unwrap_or(TileAccent::Default);
                 let pin_action_str = obj.get("pin_action").and_then(speed_dial::JsonVal::as_str).unwrap_or("keep");
                 let pin_str = obj.get("pin").and_then(speed_dial::JsonVal::as_str).unwrap_or("");
                 let pin_action = match pin_action_str {
@@ -4575,7 +5732,7 @@ impl State {
                     _ => PinAction::Keep,
                 };
                 let relock = matches!(pin_action, PinAction::Set(_));
-                match self.speed_dial.update_folder(id, title, color, pin_action) {
+                match self.speed_dial.update_folder(id, title, accent, pin_action) {
                     Ok(()) => {
                         if relock {
                             for u in self.home_unlocked.values_mut() {
@@ -4747,6 +5904,26 @@ impl State {
         }
     }
 
+    fn end_tab_drag(&mut self, cancel: bool) {
+        if !self.browser.has_tab_drag() && !self.tab_drag_captured {
+            return;
+        }
+        if self.tab_drag_captured {
+            self.tab_drag_captured = false;
+            release_mouse_capture(&self.window);
+        }
+        let changed = if cancel {
+            self.browser.cancel_tab_drag()
+        } else {
+            self.browser.finish_tab_drag()
+        };
+        if changed {
+            self.sync_all_home_tabs();
+        }
+        self.update_hover();
+        self.window.request_redraw();
+    }
+
     fn toggle_maximize(&self) {
         self.window.set_maximized(!self.window.is_maximized());
     }
@@ -4845,7 +6022,25 @@ impl State {
                 }
                 return;
             }
+            Some(OverlayKind::ContextMenu) => {
+                let hit = self.context_menu_ui.hit(self.cursor);
+                if hit != self.context_menu_ui.hover() {
+                    self.context_menu_ui.set_hover(hit);
+                    let icon = if hit.clickable() { CursorIcon::Pointer } else { CursorIcon::Default };
+                    self.window.set_cursor(icon);
+                    self.window.request_redraw();
+                }
+                return;
+            }
             None => {}
+        }
+        if let Some(drag_id) = self.browser.dragging_tab_id() {
+            if self.browser.hover != Hit::Tab(drag_id) {
+                self.browser.hover = Hit::Tab(drag_id);
+                self.window.set_cursor(CursorIcon::Default);
+                self.window.request_redraw();
+            }
+            return;
         }
         let hit = self.browser.hit(self.cursor);
         if hit != self.browser.hover {
@@ -5014,8 +6209,9 @@ impl State {
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => match hit {
                         PageInfoHit::Outside => {
+                            let target_id = self.page_info_target_tab_id();
                             if self.page_info_ui.view == PageInfoView::Prompt
-                                && let Some(req) = self.site_perms.pending_for_tab(self.browser.active)
+                                && let Some(req) = self.site_perms.pending_for_tab(target_id)
                             {
                                 let id = req.id;
                                 self.run_page_info_action(PageInfoAction::DismissPending(id));
@@ -5027,9 +6223,43 @@ impl State {
                         _ => {}
                     },
                     (MouseButton::Left, ElementState::Released) if self.page_info_ui.take_pressed() == Some(hit) => {
-                        let active_url = self.active_tab_url();
-                        let action = self.page_info_ui.apply_hit(hit, &active_url, &self.site_perms);
+                        let target_url = self.tab_url(self.page_info_target_tab_id());
+                        let action = self.page_info_ui.apply_hit(hit, &target_url, &self.site_perms);
                         self.run_page_info_action(action);
+                    }
+                    _ => {}
+                }
+                self.window.request_redraw();
+                return;
+            }
+            Some(OverlayKind::ContextMenu) => {
+                let hit = self.context_menu_ui.hit(self.cursor);
+                match (button, state) {
+                    (MouseButton::Left, ElementState::Pressed) => match hit {
+                        ContextMenuHit::Outside => self.close_context_menu(),
+                        h if h.clickable() => self.context_menu_ui.set_pressed(Some(h)),
+                        _ => {}
+                    },
+                    (MouseButton::Left, ElementState::Released)
+                        if self.context_menu_ui.take_pressed() == Some(hit) =>
+                    {
+                        if let Some(action) = self.context_menu_ui.action_for_hit(hit) {
+                            self.run_context_menu_action(action);
+                        }
+                    }
+                    (MouseButton::Right, ElementState::Released) => {
+                        let bhit = self.browser.hit(self.cursor);
+                        let on_toolbar_strip = matches!(bhit, Hit::Nothing)
+                            && self.cursor.1 >= browser::STRIP_H
+                            && self.cursor.1 < browser::TOP_H;
+                        match bhit {
+                            Hit::Tab(id) | Hit::TabClose(id) if self.settings.tab_menu_enabled => {
+                                self.open_tab_context_menu(id, self.cursor);
+                            }
+                            Hit::ToolbarButton(_) => self.open_toolbar_settings(),
+                            _ if on_toolbar_strip => self.open_toolbar_settings(),
+                            _ => self.close_context_menu(),
+                        }
                     }
                     _ => {}
                 }
@@ -5060,7 +6290,12 @@ impl State {
                         self.browser.middle_pressed = None;
                         let _ = self.window.drag_resize_window(d);
                     }
-                    Hit::Tab(id) => self.activate(id),
+                    Hit::Tab(id) => {
+                        self.activate(id);
+                        if self.overlay.is_none() && self.browser.begin_tab_drag(id, self.cursor.0) {
+                            self.tab_drag_captured = capture_mouse(&self.window);
+                        }
+                    }
                     Hit::Address => {
                         if !self.browser.field.focused {
                             self.focus_field();
@@ -5084,6 +6319,10 @@ impl State {
                 self.window.request_redraw();
             }
             (MouseButton::Left, ElementState::Released) => {
+                if self.browser.has_tab_drag() || self.tab_drag_captured {
+                    self.end_tab_drag(false);
+                    return;
+                }
                 let pressed = self.browser.pressed.take();
                 if pressed == Some(hit) {
                     match hit {
@@ -5116,16 +6355,30 @@ impl State {
                 self.window.request_redraw();
             }
             (MouseButton::Right, ElementState::Released) => {
+                if self.browser.is_dragging_tab() {
+                    return;
+                }
                 let on_toolbar_strip =
                     matches!(hit, Hit::Nothing) && self.cursor.1 >= browser::STRIP_H && self.cursor.1 < browser::TOP_H;
-                if matches!(hit, Hit::ToolbarButton(_)) || on_toolbar_strip {
-                    self.open_toolbar_settings();
+                match hit {
+                    Hit::Tab(id) | Hit::TabClose(id) => {
+                        self.open_tab_context_menu(id, self.cursor);
+                    }
+                    Hit::ToolbarButton(_) => self.open_toolbar_settings(),
+                    _ if on_toolbar_strip => self.open_toolbar_settings(),
+                    _ => {}
                 }
             }
             (MouseButton::Middle, ElementState::Pressed) => {
+                if self.browser.is_dragging_tab() {
+                    return;
+                }
                 self.browser.press_middle(hit);
             }
             (MouseButton::Middle, ElementState::Released) => {
+                if self.browser.is_dragging_tab() {
+                    return;
+                }
                 if let Some(action) = self.browser.release_middle(hit) {
                     match action {
                         MiddleAction::CloseTab(id) => {
@@ -5145,7 +6398,13 @@ impl State {
         match b {
             Btn::Back => self.nav("history.back()"),
             Btn::Forward => self.nav("history.forward()"),
-            Btn::Reload => self.reload(),
+            Btn::Reload => {
+                if self.browser.active_loading() {
+                    self.stop_loading();
+                } else {
+                    self.reload();
+                }
+            }
             Btn::NewTab => self.new_tab(None),
             Btn::Min => self.window.set_minimized(true),
             Btn::Max => self.toggle_maximize(),
@@ -5173,6 +6432,14 @@ impl State {
 
         // Горячие клавиши — по физической клавише, чтобы работали в любой раскладке
         if let PhysicalKey::Code(code) = ev.physical_key {
+            if self.overlay.is_none() && self.browser.is_dragging_tab() && code == KeyCode::Escape {
+                self.end_tab_drag(true);
+                return;
+            }
+            if self.overlay.is_none() && !focused && !ev.repeat && code == KeyCode::Escape && self.browser.active_loading() {
+                self.stop_loading();
+                return;
+            }
             // Запись нового сочетания в параметрах перехватывает нажатия до срабатывания текущих хоткеев
             if self.overlay == Some(OverlayKind::Settings) && self.ui.is_open() && self.ui.is_recording_hotkey() {
                 if !ev.repeat {
@@ -5222,7 +6489,8 @@ impl State {
                     OverlayKind::PageInfo if self.page_info_ui.is_open() => {
                         match code {
                             KeyCode::Escape => {
-                                let pid = self.site_perms.pending_for_tab(self.browser.active).map(|r| r.id);
+                                let target_id = self.page_info_target_tab_id();
+                                let pid = self.site_perms.pending_for_tab(target_id).map(|r| r.id);
                                 let action = self.page_info_ui.handle_escape(pid);
                                 self.run_page_info_action(action);
                             }
@@ -5230,6 +6498,34 @@ impl State {
                                 let d = if code == KeyCode::ArrowUp { -1.0 } else { 1.0 };
                                 let (ax, ay) = self.browser.site_info_anchor();
                                 self.page_info_ui.scroll_at((ax + 60.0, ay + 80.0), d * panel::WHEEL_STEP);
+                            }
+                            _ => {}
+                        }
+                        self.window.request_redraw();
+                    }
+                    OverlayKind::ContextMenu if self.context_menu_ui.is_open() => {
+                        match code {
+                            KeyCode::Escape => {
+                                if !self.context_menu_ui.close_submenu() {
+                                    self.close_context_menu();
+                                }
+                            }
+                            KeyCode::ArrowDown => {
+                                self.context_menu_ui.move_selection(1);
+                            }
+                            KeyCode::ArrowUp => {
+                                self.context_menu_ui.move_selection(-1);
+                            }
+                            KeyCode::ArrowRight => {
+                                self.context_menu_ui.open_selected_submenu();
+                            }
+                            KeyCode::ArrowLeft => {
+                                self.context_menu_ui.close_submenu();
+                            }
+                            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
+                                if let Some(action) = self.context_menu_ui.activate_selected() {
+                                    self.run_context_menu_action(action);
+                                }
                             }
                             _ => {}
                         }
@@ -5377,6 +6673,89 @@ fn hook_hotkeys(webview: &wry::WebView, proxy: EventLoopProxy<UserEvent>) {
     }
 }
 
+/// Подписывается напрямую на события навигации WebView2 (`NavigationStarting`,
+/// `ContentLoading`, `DOMContentLoaded`, `NavigationCompleted`) с передачей `NavigationId`.
+fn hook_navigation_events(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProxy<UserEvent>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+    use webview2_com::{
+        ContentLoadingEventHandler, DOMContentLoadedEventHandler, NavigationCompletedEventHandler,
+        NavigationStartingEventHandler, take_pwstr,
+    };
+    use windows_core::{Interface, PWSTR};
+
+    let wv = webview.webview();
+
+    let p_start = proxy.clone();
+    let start_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        unsafe {
+            let mut uri_pw = PWSTR::null();
+            let url = if args.Uri(&mut uri_pw).is_ok() { take_pwstr(uri_pw) } else { String::new() };
+            let mut nav_id = 0u64;
+            let _ = args.NavigationId(&mut nav_id);
+            let _ = p_start.send_event(UserEvent::Nav(tab_id, NavEvent::Starting { nav_id, url }));
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe {
+        let _ = wv.add_NavigationStarting(&start_handler, &mut token);
+    }
+
+    let p_content = proxy.clone();
+    let content_handler = ContentLoadingEventHandler::create(Box::new(move |wv, args| {
+        let (Some(wv), Some(args)) = (wv, args) else { return Ok(()) };
+        unsafe {
+            let mut pw = PWSTR::null();
+            let url = if wv.Source(&mut pw).is_ok() { take_pwstr(pw) } else { String::new() };
+            let mut nav_id = 0u64;
+            let _ = args.NavigationId(&mut nav_id);
+            let _ = p_content.send_event(UserEvent::Nav(tab_id, NavEvent::ContentLoading { nav_id, url }));
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe {
+        let _ = wv.add_ContentLoading(&content_handler, &mut token);
+    }
+
+    if let Ok(wv2) = wv.cast::<ICoreWebView2_2>() {
+        let p_dom = proxy.clone();
+        let dom_handler = DOMContentLoadedEventHandler::create(Box::new(move |wv, args| {
+            let (Some(wv), Some(args)) = (wv, args) else { return Ok(()) };
+            unsafe {
+                let mut pw = PWSTR::null();
+                let url = if wv.Source(&mut pw).is_ok() { take_pwstr(pw) } else { String::new() };
+                let mut nav_id = 0u64;
+                let _ = args.NavigationId(&mut nav_id);
+                let _ = p_dom.send_event(UserEvent::Nav(tab_id, NavEvent::DomContentLoaded { nav_id, url }));
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv2.add_DOMContentLoaded(&dom_handler, &mut token);
+        }
+    }
+
+    let p_done = proxy;
+    let done_handler = NavigationCompletedEventHandler::create(Box::new(move |wv, args| {
+        let (Some(wv), Some(args)) = (wv, args) else { return Ok(()) };
+        unsafe {
+            let mut pw = PWSTR::null();
+            let url = if wv.Source(&mut pw).is_ok() { take_pwstr(pw) } else { String::new() };
+            let mut nav_id = 0u64;
+            let _ = args.NavigationId(&mut nav_id);
+            let _ = p_done.send_event(UserEvent::Nav(tab_id, NavEvent::Completed { nav_id, url }));
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe {
+        let _ = wv.add_NavigationCompleted(&done_handler, &mut token);
+    }
+}
+
 /// Отслеживает смену адреса страницы, включая SPA-переходы (`history.pushState`)
 /// в Chrome Web Store, Microsoft Edge Add-ons и на обычных веб-приложениях.
 fn hook_source_changed(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProxy<UserEvent>) {
@@ -5472,6 +6851,31 @@ fn hwnd_of(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
         RawWindowHandle::Win32(h) => Some(windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _)),
         _ => None,
     }
+}
+
+fn capture_mouse(window: &Window) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, SetCapture};
+    let Some(hwnd) = hwnd_of(window) else { return false };
+    unsafe {
+        let _ = SetCapture(hwnd);
+        GetCapture() == hwnd
+    }
+}
+
+fn release_mouse_capture(window: &Window) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+    let Some(hwnd) = hwnd_of(window) else { return };
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+fn has_mouse_capture(window: &Window) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+    let Some(hwnd) = hwnd_of(window) else { return false };
+    unsafe { GetCapture() == hwnd }
 }
 
 /// DWM-«плащ»: окно существует и рисуется, но на экране его не видно.
@@ -5575,6 +6979,23 @@ fn begin_clipped_reveal(t: &mut browser::Tab, bounds: Rect) {
     let _ = t.webview.set_visible(true);
 }
 
+/// Включает скрытый живой режим WebView2 без перехвата фокуса: контейнер обрезан пустым
+/// регионом 0×0 (`SetWindowRgn`), но `IsVisible = true`, чтобы Chromium отрисовывал изменения
+/// страницы за кадром для немедленного `CapturePreview`.
+fn show_webview_clipped_noactivate(t: &mut browser::Tab, bounds: Rect) {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+    let hwnd = t.webview.hwnd();
+    if !t.reveal.clipped {
+        set_webview_clipped(hwnd, true);
+        t.reveal.clipped = true;
+    }
+    let _ = t.webview.set_bounds(bounds);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = t.webview.controller().SetIsVisible(true);
+    }
+}
+
 /// Обрезает контейнер WebView2 (вместе со всеми дочерними окнами, включая DirectComposition
 /// `Intermediate D3D Window`) пустым регионом 0×0 или возвращает нормальную прямоугольную область.
 fn set_webview_clipped(wv_hwnd: windows::Win32::Foundation::HWND, clipped: bool) {
@@ -5582,7 +7003,7 @@ fn set_webview_clipped(wv_hwnd: windows::Win32::Foundation::HWND, clipped: bool)
     unsafe {
         if clipped {
             let rgn = CreateRectRgn(0, 0, 0, 0);
-            if !rgn.is_invalid() && SetWindowRgn(wv_hwnd, Some(rgn), false) == 0 {
+            if !rgn.is_invalid() && SetWindowRgn(wv_hwnd, Some(rgn), true) == 0 {
                 let _ = DeleteObject(rgn.into());
             }
         } else {
@@ -5748,6 +7169,25 @@ fn set_dark_background(hwnd: windows::Win32::Foundation::HWND) {
 }
 
 /// Текст из адресной строки → URL (или поиск в Google)
+fn encode_search_query(s: &str) -> String {
+    let mut q = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => q.push(b as char),
+            b' ' => q.push('+'),
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(q, "%{b:02X}");
+            }
+        }
+    }
+    q
+}
+
+fn search_url(query: &str, search: Search) -> String {
+    search.url(&encode_search_query(query))
+}
+
 fn to_url(s: &str, search: Search) -> String {
     let looks_like_url = !s.contains(' ')
         && (s.contains("://")

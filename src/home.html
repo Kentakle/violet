@@ -540,7 +540,9 @@
     animation: folderReceivePulse 380ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  .folder-preview.folder-anim-source-hidden {
+  .folder-preview.folder-anim-source-hidden,
+  .tile-title.folder-anim-source-hidden,
+  .tile-sub.folder-anim-source-hidden {
     opacity: 0 !important;
     transition: none !important;
   }
@@ -814,16 +816,43 @@
     will-change: transform, width, height, border-radius;
   }
 
-  .folder-morph-head {
-    position: absolute;
-    margin: 0 !important;
+  .folder-morph-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 56;
     pointer-events: none;
-    transform-origin: left center;
+    overflow: visible;
+  }
+
+  .folder-morph-title {
+    position: fixed;
+    left: 0;
+    top: 0;
+    margin: 0;
+    pointer-events: none;
+    transform-origin: 50% 50%;
     will-change: transform, opacity;
   }
 
-  .folder-morph-empty-ico {
-    position: absolute;
+  .folder-morph-badge {
+    position: fixed;
+    left: 0;
+    top: 0;
+    margin: 0;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+    transform-origin: 50% 50%;
+    will-change: transform, opacity, background-color;
+  }
+
+  .folder-morph-ficon {
+    position: fixed;
+    left: 0;
+    top: 0;
+    margin: 0;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -832,14 +861,29 @@
     will-change: transform, opacity;
   }
 
-  .folder-morph-empty-ico svg {
+  .folder-morph-ficon svg {
     width: 100%;
     height: 100%;
   }
 
+  .folder-morph-close {
+    position: absolute;
+    left: 0;
+    top: 0;
+    margin: 0 !important;
+    pointer-events: none;
+    transform-origin: 50% 50%;
+    transition: none !important;
+    will-change: transform, opacity;
+  }
+
   .folder-morph-empty-hint {
     position: absolute;
+    left: 0;
+    top: 0;
+    margin: 0 !important;
     pointer-events: none;
+    transform-origin: 50% 50%;
     will-change: transform, opacity;
   }
 
@@ -925,8 +969,9 @@
     top: 0;
     margin: 0 !important;
     pointer-events: none;
+    transform-origin: 50% 50%;
     transition: none !important;
-    will-change: transform, width, height, border-radius, opacity;
+    will-change: transform, opacity;
   }
 
   /* Подсветка выноса плитки за край открытой папки */
@@ -1192,27 +1237,67 @@
   }
   .tab-chip:hover { background: var(--accent-soft); color: var(--text); border-color: var(--border-hover); }
 
-  /* Палитра цветов */
-  .swatches {
+  /* Выбор цвета акцента (Нет / Серый / Классический / Авто) */
+  .accent-options {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     flex-wrap: wrap;
   }
 
-  .swatch {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
-    border: 2px solid transparent;
+  .accent-opt {
+    height: 34px;
+    padding: 0 11px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--surface-deep);
+    color: var(--text-dim);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
     cursor: pointer;
-    transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    transition: background 130ms ease, border-color 130ms ease, color 130ms ease, box-shadow 130ms ease, transform 110ms ease;
   }
 
-  .swatch:hover { transform: scale(1.1); }
-  .swatch.active {
-    border-color: #fff;
-    box-shadow: 0 0 0 2px rgba(159, 143, 224, 0.55);
+  .accent-opt:hover {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.16);
+    color: var(--text);
+  }
+
+  .accent-opt:active { transform: scale(0.98); }
+
+  .accent-opt.active {
+    background: rgba(159, 143, 224, 0.18);
+    border-color: var(--accent);
+    color: var(--text);
+    box-shadow: 0 0 0 1px rgba(159, 143, 224, 0.34);
+  }
+
+  .accent-dot {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
+  }
+
+  .accent-dot.is-none {
+    background: rgba(255, 255, 255, 0.04);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
+    color: var(--text-dim);
+  }
+
+  .accent-dot.is-none svg { width: 10px; height: 10px; }
+
+  .accent-dot.is-auto-spectrum {
+    background: conic-gradient(from 20deg, #F25252, #F0AE4A, #3AD474, #4AB7F0, #9F8FE0, #F25252);
   }
 
   .form-error {
@@ -1449,6 +1534,10 @@
       folderLabel: "Папка",
       rootFolder: "На главную (без папки)",
       colorLabel: "Цвет акцента",
+      accentNone: "Нет",
+      accentGray: "Серый",
+      accentClassic: "Классический",
+      accentAuto: "Авто",
       openTabsLabel: "Быстро из открытых вкладок:",
       pinLabel: "PIN-код",
       pinPlaceholder: "Оставьте пустым — без PIN-кода",
@@ -1503,6 +1592,10 @@
       folderLabel: "Folder",
       rootFolder: "Home (top level)",
       colorLabel: "Accent color",
+      accentNone: "None",
+      accentGray: "Gray",
+      accentClassic: "Classic",
+      accentAuto: "Auto",
       openTabsLabel: "Quick pick from open tabs:",
       pinLabel: "PIN code",
       pinPlaceholder: "Leave empty for no PIN",
@@ -1546,7 +1639,8 @@
     trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
     ext: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6M10 14L21 3"/></svg>',
     out: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14l-4-4 4-4"/><path d="M5 10h11a4 4 0 0 1 0 8h-1"/></svg>',
-    eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>'
+    eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>',
+    none: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M5 19L19 5"/></svg>'
   };
 
   function svgEl(markup) {
@@ -1588,11 +1682,40 @@
     }
   };
 
-  window.__violetHomeApplyState = function(next) {
+  let pendingPaintSeq = 0;
+  let paintRaf1 = 0;
+  let paintRaf2 = 0;
+
+  function notifyPainted(seq) {
+    if (!seq) return;
+    pendingPaintSeq = Math.max(pendingPaintSeq, seq);
+    if (paintRaf1 || paintRaf2) return;
+    paintRaf1 = requestAnimationFrame(() => {
+      paintRaf1 = 0;
+      paintRaf2 = requestAnimationFrame(() => {
+        paintRaf2 = 0;
+        const s = pendingPaintSeq;
+        pendingPaintSeq = 0;
+        if (s && window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+          window.chrome.webview.postMessage(JSON.stringify({
+            violet_home: true,
+            token: IPC_TOKEN,
+            cmd: "painted",
+            seq: s
+          }));
+        }
+      });
+    });
+  }
+
+  window.__violetHomeApplyState = function(next, paintSeq) {
     if (!next) return;
     state = next;
     applyThemeSettings();
     renderAll();
+    if (paintSeq) {
+      notifyPainted(paintSeq);
+    }
   };
 
   // ── UI состояние и движок анимаций перелёта / упругого сдвига ──
@@ -1607,10 +1730,10 @@
   let pendingAnim = null;
 
   const DRAG_THRESHOLD_PX = 6;
-  const FOLDER_OPEN_OMEGA = 19.5;
-  const FOLDER_OPEN_ZETA = 0.88;
-  const FOLDER_CLOSE_OMEGA = 22.0;
-  const FOLDER_CLOSE_ZETA = 1.0;
+  const FOLDER_OPEN_OMEGA = 16.5;
+  const FOLDER_OPEN_ZETA = 0.86;
+  const FOLDER_CLOSE_OMEGA = 19.0;
+  const FOLDER_CLOSE_ZETA = 0.98;
   const gridSprings = new Map();
   const activeFlights = [];
   let folderAnim = null;
@@ -1625,8 +1748,14 @@
   const elModalBackdrop = document.getElementById("modal-backdrop");
   const elCtx = document.getElementById("ctx-menu");
 
+  const canvasAccentCache = new Map();
+
+  function hasHexColor(hex) {
+    return typeof hex === "string" && hex.length >= 7 && hex.charCodeAt(0) === 35;
+  }
+
   function parseHexRgb(hex) {
-    if (!hex || hex.length < 7) return [159, 143, 224];
+    if (!hasHexColor(hex)) return [159, 143, 224];
     const r = parseInt(hex.slice(1, 3), 16);
     const g = parseInt(hex.slice(3, 5), 16);
     const b = parseInt(hex.slice(5, 7), 16);
@@ -1642,6 +1771,143 @@
     return "rgba(" + r + "," + g + "," + b + "," + alpha + ")";
   }
 
+  function tileTintCss(hex) {
+    return hasHexColor(hex) ? hexToRgba(hex, 0.2) : "transparent";
+  }
+
+  function tileIconBgCss(hex) {
+    return hasHexColor(hex) ? hexToRgba(hex, 0.2) : "rgba(255, 255, 255, 0.045)";
+  }
+
+  function tileIconFgCss(hex) {
+    return hasHexColor(hex) ? hex : "#D5D0E2";
+  }
+
+  function folderIconColorCss(hex) {
+    return hasHexColor(hex) ? hex : "#8F8A9C";
+  }
+
+  function folderPreviewBgCss(hex) {
+    return hasHexColor(hex) ? hexToRgba(hex, 0.14) : "rgba(255, 255, 255, 0.045)";
+  }
+
+  function folderPreviewBorderCss(hex) {
+    return hasHexColor(hex) ? hexToRgba(hex, 0.28) : "rgba(255, 255, 255, 0.1)";
+  }
+
+  function miniSlotBgCss(hex) {
+    return hasHexColor(hex) ? hexToRgba(hex, 0.32) : "rgba(255, 255, 255, 0.08)";
+  }
+
+  function hsvToHex(h, s, v) {
+    h = ((h % 360) + 360) % 360;
+    s = clamp(s, 0, 1);
+    v = clamp(v, 0, 1);
+    const c = v * s;
+    const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+    const m = v - c;
+    let r1 = 0, g1 = 0, b1 = 0;
+    if (h < 60) { r1 = c; g1 = x; }
+    else if (h < 120) { r1 = x; g1 = c; }
+    else if (h < 180) { g1 = c; b1 = x; }
+    else if (h < 240) { g1 = x; b1 = c; }
+    else if (h < 300) { r1 = x; b1 = c; }
+    else { r1 = c; b1 = x; }
+    const toHex = (f) => Math.round(clamp(f + m, 0, 1) * 255).toString(16).padStart(2, "0").toUpperCase();
+    return "#" + toHex(r1) + toHex(g1) + toHex(b1);
+  }
+
+  // Резервное извлечение цвета акцента через <canvas> для редких форматов (например, сложный SVG или WebP без WIC-кодека)
+  function extractAccentFromImage(img, dataUri) {
+    if (dataUri && canvasAccentCache.has(dataUri)) {
+      return canvasAccentCache.get(dataUri);
+    }
+    try {
+      const sz = 32;
+      const cv = document.createElement("canvas");
+      cv.width = sz;
+      cv.height = sz;
+      const ctx = cv.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0, sz, sz);
+      const data = ctx.getImageData(0, 0, sz, sz).data;
+      const binW = new Float32Array(36);
+      const binCos = new Float32Array(36);
+      const binSin = new Float32Array(36);
+      const binS = new Float32Array(36);
+      const binV = new Float32Array(36);
+      let opaque = 0;
+      let chromatic = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const a = data[i + 3];
+        if (a < 96) continue;
+        opaque++;
+        const r = data[i] / 255;
+        const g = data[i + 1] / 255;
+        const b = data[i + 2] / 255;
+        const max = Math.max(r, g, b);
+        const min = Math.min(r, g, b);
+        const d = max - min;
+        const v = max;
+        const s = max > 1e-6 ? d / max : 0;
+        if (s < 0.16 || v < 0.12 || (v > 0.94 && s < 0.2)) continue;
+        let h = 0;
+        if (d > 1e-6) {
+          if (max === r) h = 60 * (((g - b) / d + 6) % 6);
+          else if (max === g) h = 60 * ((b - r) / d + 2);
+          else h = 60 * ((r - g) / d + 4);
+        }
+        chromatic++;
+        const vw = Math.pow(Math.min(v, 0.85) / 0.85, 0.65) * (0.35 + 0.65 * (1 - Math.min(Math.abs(v - 0.68), 0.68)));
+        const w = (a / 255) * Math.pow(s, 1.5) * vw;
+        const idx = Math.floor(h / 10) % 36;
+        const rad = (h * Math.PI) / 180;
+        binW[idx] += w;
+        binCos[idx] += w * Math.cos(rad);
+        binSin[idx] += w * Math.sin(rad);
+        binS[idx] += w * s;
+        binV[idx] += w * v;
+      }
+      if (opaque === 0) return null;
+      const grayHex = (state.accent_colors && state.accent_colors.gray) || "#9B95AB";
+      let result = grayHex;
+      if (chromatic > 0 && chromatic / opaque >= 0.035) {
+        let bestBin = 0;
+        let bestScore = -1;
+        for (let idx = 0; idx < 36; idx++) {
+          const prev = (idx + 35) % 36;
+          const next = (idx + 1) % 36;
+          const score = binW[prev] * 0.45 + binW[idx] + binW[next] * 0.45;
+          if (score > bestScore) { bestScore = score; bestBin = idx; }
+        }
+        if (bestScore > 1e-4) {
+          const prev = (bestBin + 35) % 36;
+          const next = (bestBin + 1) % 36;
+          let sw = 0, sc = 0, ss = 0, sSum = 0, vSum = 0;
+          [[prev, 0.6], [bestBin, 1.0], [next, 0.6]].forEach(([idx, k]) => {
+            sw += binW[idx] * k;
+            sc += binCos[idx] * k;
+            ss += binSin[idx] * k;
+            sSum += binS[idx] * k;
+            vSum += binV[idx] * k;
+          });
+          if (sw > 1e-5) {
+            const hue = ((Math.atan2(ss, sc) * 180) / Math.PI + 360) % 360;
+            let sat = clamp(sSum / sw, 0.42, 0.8);
+            let val = clamp(vSum / sw, 0.74, 0.95);
+            if (hue >= 215 && hue <= 265) { val = Math.max(val, 0.84); sat = Math.min(sat, 0.74); }
+            else if (hue >= 45 && hue <= 72) { sat = Math.min(sat, 0.76); val = Math.min(val, 0.94); }
+            result = hsvToHex(hue, sat, val);
+          }
+        }
+      }
+      if (dataUri) canvasAccentCache.set(dataUri, result);
+      return result;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function animSpeed() {
     const v = state && state.settings && Number(state.settings.anim_speed);
     return (v > 0.2 && v < 4) ? v : 1.0;
@@ -1649,8 +1915,40 @@
 
   function lerp(a, b, t) { return a + (b - a) * t; }
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function smoothstep(t) { const c = clamp(t, 0, 1); return c * c * (3 - 2 * c); }
   function easeOutCubic(t) { const k = 1 - t; return 1 - k * k * k; }
   function easeInOutCubic(t) { return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; }
+
+  function measureTextVisualRect(el) {
+    if (!el) return null;
+    const elRect = el.getBoundingClientRect();
+    if (elRect.width < 1 || elRect.height < 1) return null;
+    let left = elRect.left;
+    let right = elRect.right;
+    if (el.firstChild && el.firstChild.nodeType === Node.TEXT_NODE) {
+      const range = document.createRange();
+      range.selectNodeContents(el.firstChild);
+      const tr = range.getBoundingClientRect();
+      if (tr.width > 0.5 && tr.height > 0.5) {
+        const cl = Math.max(elRect.left, tr.left);
+        const cr = Math.min(elRect.right, tr.right);
+        if (cr - cl > 1) {
+          left = cl;
+          right = cr;
+        }
+      }
+    }
+    const width = right - left;
+    return {
+      left,
+      top: elRect.top,
+      width,
+      height: elRect.height,
+      cx: left + width * 0.5,
+      cy: elRect.top + elRect.height * 0.5,
+      truncated: el.scrollWidth > el.clientWidth + 1
+    };
+  }
 
   function scopeKeyFor(folderId) {
     return folderId == null ? "main" : ("f" + folderId);
@@ -1839,15 +2137,27 @@
     }
   }
 
+  function removeFolderAnimDom(anim) {
+    if (!anim) return;
+    if (anim.shellEl && anim.shellEl.parentNode) anim.shellEl.remove();
+    if (anim.overlayEl && anim.overlayEl.parentNode) anim.overlayEl.remove();
+  }
+
   function syncSourceFolderPreviewHidden() {
     const hiddenId = openFolderId != null ? openFolderId : (folderAnim ? folderAnim.folderId : null);
-    elGrid.querySelectorAll(".folder-preview.folder-anim-source-hidden").forEach((el) => {
+    elGrid.querySelectorAll(".folder-anim-source-hidden").forEach((el) => {
       el.classList.remove("folder-anim-source-hidden");
     });
     if (hiddenId != null) {
       const fc = findCardInGrid(elGrid, "folder:" + hiddenId);
-      const pr = fc ? fc.querySelector(".folder-preview") : null;
-      if (pr) pr.classList.add("folder-anim-source-hidden");
+      if (fc) {
+        const pr = fc.querySelector(".folder-preview");
+        if (pr) pr.classList.add("folder-anim-source-hidden");
+        const titleEl = fc.querySelector(".tile-title");
+        if (titleEl) titleEl.classList.add("folder-anim-source-hidden");
+        const subEl = fc.querySelector(".tile-sub");
+        if (subEl) subEl.classList.add("folder-anim-source-hidden");
+      }
     }
   }
 
@@ -1871,7 +2181,7 @@
   function completeFolderAnim(anim, skipSettle) {
     if (!anim) return;
     if (folderAnim === anim) folderAnim = null;
-    if (anim.shellEl && anim.shellEl.parentNode) anim.shellEl.remove();
+    removeFolderAnimDom(anim);
 
     if (anim.dir === "open") {
       if (openFolderId === anim.folderId) {
@@ -1898,7 +2208,7 @@
   }
 
   function buildFolderMorphAnim(opts) {
-    const { folderId, folder, dir, modal, previewEl, verifiedPin, lockOnClose } = opts;
+    const { folderId, folder, dir, modal, cardEl, previewEl, verifiedPin, lockOnClose } = opts;
     const pr = previewEl.getBoundingClientRect();
     const mr = modal.getBoundingClientRect();
     if (pr.width < 4 || pr.height < 4 || mr.width < 16 || mr.height < 16) return null;
@@ -1916,6 +2226,8 @@
       top: mr.top,
       width: mr.width,
       height: mr.height,
+      right: mr.right,
+      bottom: mr.bottom,
       cx: mr.left + mr.width * 0.5,
       cy: mr.top + mr.height * 0.5
     };
@@ -1924,12 +2236,17 @@
     const previewRadius = parseFloat(getComputedStyle(previewEl).borderRadius) || 10;
     const modalRadius = parseFloat(getComputedStyle(modal).borderRadius) || 16;
     const tileRadius = (state.settings && state.settings.radius != null) ? Number(state.settings.radius) : 14;
-    const folderRgb = parseHexRgb(folder.color);
+    const folderHasColor = hasHexColor(folder.color);
+    const folderRgb = folderHasColor ? parseHexRgb(folder.color) : [255, 255, 255];
     const baseRgb = isIconsStyle ? [26, 24, 31] : [34, 31, 41];
-    const startBg = [
+    const startBg = folderHasColor ? [
       Math.round(baseRgb[0] * 0.86 + folderRgb[0] * 0.14),
       Math.round(baseRgb[1] * 0.86 + folderRgb[1] * 0.14),
       Math.round(baseRgb[2] * 0.86 + folderRgb[2] * 0.14)
+    ] : [
+      Math.round(baseRgb[0] * 0.955 + 255 * 0.045),
+      Math.round(baseRgb[1] * 0.955 + 255 * 0.045),
+      Math.round(baseRgb[2] * 0.955 + 255 * 0.045)
     ];
 
     const miniSlotRects = Array.from(previewEl.querySelectorAll(".folder-mini")).map((el) => el.getBoundingClientRect());
@@ -1941,61 +2258,184 @@
     shellEl.style.pointerEvents = dir === "open" ? "auto" : "none";
     shellEl.addEventListener("click", (ev) => ev.stopPropagation());
 
-    // Заголовок окна папки
-    let headObj = null;
-    const headSrc = modal.querySelector(".modal-head");
-    if (headSrc) {
-      const hr = headSrc.getBoundingClientRect();
-      if (hr.bottom > M.top - 12 && hr.top < M.bottom + 12) {
-        const headClone = headSrc.cloneNode(true);
-        headClone.classList.add("folder-morph-head");
-        headClone.style.left = (hr.left - M.left).toFixed(2) + "px";
-        headClone.style.top = (hr.top - M.top).toFixed(2) + "px";
-        headClone.style.width = hr.width.toFixed(2) + "px";
-        headClone.style.height = hr.height.toFixed(2) + "px";
-        headClone.style.zIndex = "16";
-        shellEl.appendChild(headClone);
-        headObj = { el: headClone };
+    const overlayEl = document.createElement("div");
+    overlayEl.className = "folder-morph-overlay";
+
+    const children = folder.children || [];
+    const folderCard = cardEl || previewEl.closest(".tile.is-folder");
+
+    // 1. Название папки: плавный перелёт из миниатюры (.tile-title) в заголовок окна (.modal-title)
+    let titleObj = null;
+    const dstTitleEl = modal.querySelector(".modal-title");
+    if (dstTitleEl) {
+      const dr = dstTitleEl.getBoundingClientRect();
+      if (dr.width > 1 && dr.height > 1) {
+        const scrolledOut = dr.bottom < M.top - 4 || dr.top > M.bottom + 4;
+        const srcTitleEl = folderCard ? folderCard.querySelector(".tile-title") : null;
+        const srcVis = measureTextVisualRect(srcTitleEl);
+        const dstFs = parseFloat(getComputedStyle(dstTitleEl).fontSize) || 16;
+        const srcFs = srcVis ? (parseFloat(getComputedStyle(srcTitleEl).fontSize) || 13) : dstFs * 0.78;
+        const scale0 = clamp(srcFs / dstFs, 0.55, 1.15);
+        const fromCard = !!srcVis;
+        const endW = dr.width;
+        const endH = dr.height;
+        const startW = (fromCard && srcVis.truncated)
+          ? Math.min(endW, Math.max(24, srcVis.width / scale0))
+          : endW;
+        const flyTitleEl = document.createElement("div");
+        flyTitleEl.className = "modal-title folder-morph-title";
+        flyTitleEl.textContent = dstTitleEl.textContent;
+        flyTitleEl.style.width = startW.toFixed(2) + "px";
+        flyTitleEl.style.height = endH.toFixed(2) + "px";
+        overlayEl.appendChild(flyTitleEl);
+        titleObj = {
+          el: flyTitleEl,
+          fromCard,
+          scrolledOut,
+          offX0: fromCard ? (srcVis.cx - P.cx) : 0,
+          offY0: fromCard ? (srcVis.cy - P.cy) : (-P.height * 0.14),
+          endCx: dr.left + endW * 0.5,
+          endCy: scrolledOut ? (M.top + 18) : (dr.top + endH * 0.5),
+          startW,
+          endW,
+          endH,
+          scale0,
+          arcLift: fromCard ? clamp((srcVis.cy - P.cy) * 0.38, 0, 20) : 8
+        };
       }
     }
 
-    // Иконка и подсказка пустой папки
-    const children = folder.children || [];
-    let emptyIcoObj = null;
+    // 2. Количество вкладок: плавный перелёт из миниатюры (.tile-sub) в бейдж заголовка (.modal-badge)
+    let badgeObj = null;
+    const dstBadgeEl = modal.querySelector(".modal-badge");
+    if (dstBadgeEl) {
+      const br = dstBadgeEl.getBoundingClientRect();
+      if (br.width > 1 && br.height > 1) {
+        const scrolledOut = br.bottom < M.top - 4 || br.top > M.bottom + 4;
+        const srcSubEl = folderCard ? folderCard.querySelector(".tile-sub") : null;
+        const srcSubVis = measureTextVisualRect(srcSubEl);
+        const dstFs = parseFloat(getComputedStyle(dstBadgeEl).fontSize) || 11.5;
+        const srcFs = srcSubVis ? (parseFloat(getComputedStyle(srcSubEl).fontSize) || 11) : dstFs * 0.84;
+        const scale0 = clamp(srcFs / dstFs, 0.65, 1.15);
+        const fromCard = !!srcSubVis;
+        const flyBadgeEl = document.createElement("div");
+        flyBadgeEl.className = "modal-badge folder-morph-badge";
+        flyBadgeEl.textContent = dstBadgeEl.textContent;
+        flyBadgeEl.style.width = br.width.toFixed(2) + "px";
+        flyBadgeEl.style.height = br.height.toFixed(2) + "px";
+        flyBadgeEl.style.background = "rgba(255,255,255,0)";
+        overlayEl.appendChild(flyBadgeEl);
+        badgeObj = {
+          el: flyBadgeEl,
+          fromCard,
+          scrolledOut,
+          offX0: fromCard ? (srcSubVis.cx - P.cx) : (titleObj ? titleObj.offX0 : 12),
+          offY0: fromCard ? (srcSubVis.cy - P.cy) : (titleObj ? titleObj.offY0 + 14 : P.height * 0.12),
+          endCx: br.left + br.width * 0.5,
+          endCy: scrolledOut ? (M.top + 18) : (br.top + br.height * 0.5),
+          w: br.width,
+          h: br.height,
+          scale0,
+          arcLift: fromCard ? clamp((srcSubVis.cy - P.cy) * 0.34, 0, 22) : (titleObj ? titleObj.arcLift : 8),
+          delay: 0.016
+        };
+      }
+    }
+
+    // 3. Иконка папки в заголовке: для пустой папки перелетает прямо из центра миниатюры,
+    //    для заполненной — мягко проявляется рядом с летящим названием
+    let folderIcoObj = null;
+    const dstIcoEl = modal.querySelector(".modal-title-wrap svg");
+    if (dstIcoEl) {
+      const ir = dstIcoEl.getBoundingClientRect();
+      if (ir.width > 1 && ir.height > 1 && ir.bottom > M.top - 8 && ir.top < M.bottom + 8) {
+        const emptyIcoSrc = children.length === 0 ? previewEl.querySelector(".folder-empty-ico svg") : null;
+        const esr = emptyIcoSrc ? emptyIcoSrc.getBoundingClientRect() : null;
+        const fromPreview = children.length === 0 && !!(esr && esr.width > 2);
+        let offX0, offY0, scale0, arcLift;
+        if (fromPreview) {
+          offX0 = esr.left + esr.width * 0.5 - P.cx;
+          offY0 = esr.top + esr.height * 0.5 - P.cy;
+          scale0 = esr.width / Math.max(ir.width, 1);
+          arcLift = 0;
+        } else if (titleObj && titleObj.fromCard) {
+          offX0 = titleObj.offX0 - (titleObj.startW * titleObj.scale0) * 0.5 - 12;
+          offY0 = titleObj.offY0;
+          scale0 = 0.52;
+          arcLift = titleObj.arcLift;
+        } else {
+          offX0 = -10;
+          offY0 = -P.height * 0.14;
+          scale0 = 0.52;
+          arcLift = 8;
+        }
+        const flyIcoEl = document.createElement("div");
+        flyIcoEl.className = "folder-morph-ficon";
+        flyIcoEl.style.width = ir.width.toFixed(2) + "px";
+        flyIcoEl.style.height = ir.height.toFixed(2) + "px";
+        flyIcoEl.style.color = folderIconColorCss(folder.color);
+        flyIcoEl.appendChild(svgEl(SVG.folder));
+        overlayEl.appendChild(flyIcoEl);
+        folderIcoObj = {
+          el: flyIcoEl,
+          fromPreview,
+          offX0,
+          offY0,
+          endCx: ir.left + ir.width * 0.5,
+          endCy: ir.top + ir.height * 0.5,
+          w: ir.width,
+          h: ir.height,
+          scale0,
+          arcLift
+        };
+      }
+    }
+
+    // 4. Кнопка закрытия «×» — привязана к правому верхнему углу растущей оболочки без обрезки
+    let closeObj = null;
+    const closeSrc = modal.querySelector(".modal-head-actions .icon-btn");
+    if (closeSrc) {
+      const cr = closeSrc.getBoundingClientRect();
+      if (cr.width > 1 && cr.height > 1 && cr.bottom > M.top - 8 && cr.top < M.bottom + 8) {
+        const closeClone = closeSrc.cloneNode(true);
+        closeClone.classList.add("folder-morph-close");
+        closeClone.style.width = cr.width.toFixed(2) + "px";
+        closeClone.style.height = cr.height.toFixed(2) + "px";
+        closeClone.style.zIndex = "16";
+        shellEl.appendChild(closeClone);
+        closeObj = {
+          el: closeClone,
+          w: cr.width,
+          h: cr.height,
+          rightInset: M.right - cr.right,
+          topInset: cr.top - M.top
+        };
+      }
+    }
+
+    // 5. Подсказка пустой папки — центрируется по живой ширине оболочки без обрезки краями
     let emptyHintObj = null;
     if (children.length === 0) {
-      const emptyIcoSrc = previewEl.querySelector(".folder-empty-ico svg");
-      const esr = emptyIcoSrc ? emptyIcoSrc.getBoundingClientRect() : null;
-      const ew = esr && esr.width > 2 ? esr.width : P.width * 0.48;
-      const eh = esr && esr.height > 2 ? esr.height : P.height * 0.48;
-      const ecx0 = esr && esr.width > 2 ? (esr.left + esr.width * 0.5 - P.left) : P.width * 0.5;
-      const ecy0 = esr && esr.height > 2 ? (esr.top + esr.height * 0.5 - P.top) : P.height * 0.5;
-      const emptyIcoEl = document.createElement("div");
-      emptyIcoEl.className = "folder-morph-empty-ico";
-      emptyIcoEl.style.width = ew.toFixed(2) + "px";
-      emptyIcoEl.style.height = eh.toFixed(2) + "px";
-      emptyIcoEl.style.color = folder.color || "#9F8FE0";
-      emptyIcoEl.style.zIndex = "12";
-      emptyIcoEl.appendChild(svgEl(SVG.folder));
-      shellEl.appendChild(emptyIcoEl);
-      emptyIcoObj = { el: emptyIcoEl, w: ew, h: eh, cx0: ecx0, cy0: ecy0 };
-
       const hintSrc = modal.querySelector(".folder-empty-hint");
       if (hintSrc) {
         const ehRect = hintSrc.getBoundingClientRect();
         const hintClone = hintSrc.cloneNode(true);
         hintClone.classList.add("folder-morph-empty-hint");
-        hintClone.style.left = (ehRect.left - M.left).toFixed(2) + "px";
-        hintClone.style.top = (ehRect.top - M.top).toFixed(2) + "px";
         hintClone.style.width = ehRect.width.toFixed(2) + "px";
         hintClone.style.height = ehRect.height.toFixed(2) + "px";
         hintClone.style.zIndex = "3";
         shellEl.appendChild(hintClone);
-        emptyHintObj = { el: hintClone };
+        emptyHintObj = {
+          el: hintClone,
+          w1: ehRect.width,
+          h1: ehRect.height,
+          cxFrac: (ehRect.left + ehRect.width * 0.5 - M.left) / Math.max(M.width, 1),
+          cy1: ehRect.top + ehRect.height * 0.5 - M.top
+        };
       }
     }
 
-    // Морфинг каждой вкладки папки из мини-окошка 2×2 в полноценную карточку и обратно
+    // 6. Морфинг каждой вкладки папки из мини-окошка 2×2 в полноценную карточку и обратно
     const items = [];
     const modalTiles = Array.from(modal.querySelectorAll(".folder-grid .tile.is-site"));
     for (let idx = 0; idx < modalTiles.length; idx++) {
@@ -2017,7 +2457,8 @@
       const endFontPx = monoSrc ? (parseFloat(getComputedStyle(monoSrc).fontSize) || 22) : 22;
       const hasImg = !!(iconElSrc && iconElSrc.classList.contains("has-img"));
       const iconR1 = iconElSrc ? (parseFloat(getComputedStyle(iconElSrc).borderRadius) || 10) : tileRadius;
-      const tileRgb = parseHexRgb(tileData.color);
+      const tileHasColor = hasHexColor(tileData.color);
+      const tileRgb = tileHasColor ? parseHexRgb(tileData.color) : [213, 208, 226];
       const ch = ((tileData.title || tileData.host || "?").trim().charAt(0) || "?").toUpperCase();
 
       let sL0, sT0, sW0, sH0, isPreviewSlot;
@@ -2041,7 +2482,7 @@
         isPreviewSlot = false;
       }
 
-      const delay = isPreviewSlot ? (idx * 0.012) : Math.min(0.11, 0.045 + (idx - 4) * 0.011);
+      const delay = isPreviewSlot ? (idx * 0.015) : Math.min(0.18, 0.055 + (idx - 4) * 0.018);
       const zIdx = isPreviewSlot ? (10 + (4 - idx)) : (2 + Math.min(6, Math.max(0, 7 - idx)));
 
       const iconEl = document.createElement("div");
@@ -2105,6 +2546,7 @@
           isPreviewSlot,
           delay,
           locked: !!tileData.locked,
+          hasColor: tileHasColor,
           tileRgb,
           endFontPx,
           iconR1,
@@ -2135,8 +2577,9 @@
 
         const tintEl = document.createElement("div");
         tintEl.className = "folder-morph-item-tint";
-        tintEl.style.background =
-          "radial-gradient(circle at 50% 0%, " + hexToRgba(tileData.color, 0.2) + ", transparent 70%)";
+        tintEl.style.background = tileHasColor
+          ? ("radial-gradient(circle at 50% 0%, " + hexToRgba(tileData.color, 0.2) + ", transparent 70%)")
+          : "none";
         itemEl.appendChild(tintEl);
 
         const blurWrapEl = document.createElement("div");
@@ -2152,6 +2595,7 @@
           isPreviewSlot,
           delay,
           locked: !!tileData.locked,
+          hasColor: tileHasColor,
           tileRgb,
           endFontPx,
           iconR1,
@@ -2180,44 +2624,41 @@
       }
     }
 
-    // Плитка «+ Добавить» внутри папки
+    // 7. Плитка «+ Добавить» внутри папки — сохраняет натуральные пропорции и плавно выплывает с масштабом
     let addObj = null;
     const addSrc = modal.querySelector(".folder-grid .tile-add");
     if (addSrc) {
       const ar = addSrc.getBoundingClientRect();
       if (ar.width > 2 && ar.height > 2 && ar.bottom >= M.top - 24 && ar.top <= M.bottom + 24) {
-        let aL0, aT0, aW0, aH0;
+        let cx0, cy0;
         if (children.length > 0 && children.length < 4 && miniSlotRects[children.length] && miniSlotRects[children.length].width > 1) {
           const sr = miniSlotRects[children.length];
-          aL0 = sr.left - P.left;
-          aT0 = sr.top - P.top;
-          aW0 = sr.width;
-          aH0 = sr.height;
+          cx0 = sr.left - P.left + sr.width * 0.5;
+          cy0 = sr.top - P.top + sr.height * 0.5;
         } else {
-          aW0 = fallbackMiniW;
-          aH0 = fallbackMiniH;
-          aL0 = (P.width - aW0) * 0.5;
-          aT0 = (P.height - aH0) * 0.5;
+          cx0 = P.width * 0.5;
+          cy0 = P.height * 0.5;
         }
         const addClone = addSrc.cloneNode(true);
         addClone.classList.add("folder-morph-add");
+        addClone.style.width = ar.width.toFixed(2) + "px";
+        addClone.style.height = ar.height.toFixed(2) + "px";
         addClone.style.zIndex = "1";
         shellEl.appendChild(addClone);
         addObj = {
           el: addClone,
-          plusEl: addClone.querySelector(".tile-add-plus"),
-          labelEl: addClone.querySelector(".tile-add-label"),
-          delay: Math.min(0.12, 0.04 + items.length * 0.01),
-          sL0: aL0, sT0: aT0, sW0: aW0, sH0: aH0,
-          sL1: ar.left - M.left,
-          sT1: ar.top - M.top,
+          delay: Math.min(0.14, 0.045 + items.length * 0.012),
+          cx0,
+          cy0,
+          cx1: ar.left - M.left + ar.width * 0.5,
+          cy1: ar.top - M.top + ar.height * 0.5,
           sW1: ar.width,
           sH1: ar.height
         };
       }
     }
 
-    // Пустые мини-слоты 2×2 (если в папке 1–3 вкладки) — мягко исчезают при раскрытии и возвращаются при сворачивании
+    // 8. Пустые мини-слоты 2×2 (если в папке 1–3 вкладки) — мягко исчезают при раскрытии и возвращаются при сворачивании
     const emptySlots = [];
     if (children.length > 0 && children.length < 4) {
       for (let si = children.length; si < 4; si++) {
@@ -2239,6 +2680,7 @@
     }
 
     document.body.appendChild(shellEl);
+    document.body.appendChild(overlayEl);
     const speed = animSpeed();
     return {
       folderId,
@@ -2256,11 +2698,15 @@
       previewRadius,
       modalRadius,
       tileRadius,
+      folderHasColor,
       folderRgb,
       startBg,
       shellEl,
-      headObj,
-      emptyIcoObj,
+      overlayEl,
+      titleObj,
+      badgeObj,
+      folderIcoObj,
+      closeObj,
       emptyHintObj,
       emptySlots,
       items,
@@ -2302,7 +2748,7 @@
     const bdR = Math.round(lerp(anim.folderRgb[0], 255, pc));
     const bdG = Math.round(lerp(anim.folderRgb[1], 255, pc));
     const bdB = Math.round(lerp(anim.folderRgb[2], 255, pc));
-    const bdA = lerp(0.28, 0.1, pc);
+    const bdA = lerp(anim.folderHasColor ? 0.28 : 0.1, 0.1, pc);
     const shY = lerp(anim.isIconsStyle ? 4 : 1, 24, pc);
     const shB = lerp(anim.isIconsStyle ? 14 : 6, 64, pc);
     const shA = lerp(anim.isIconsStyle ? 0.24 : 0.12, 0.56, pc);
@@ -2316,46 +2762,106 @@
       "), inset 0 0 0 1px rgba(" + bdR + "," + bdG + "," + bdB + "," + bdA.toFixed(3) + ")";
     anim.shellEl.style.transform = "translate3d(" + sLeft.toFixed(2) + "px," + sTop.toFixed(2) + "px,0)";
 
-    // 3. Заголовок папки
-    if (anim.headObj) {
-      const hp = easeOutCubic(clamp((pc - 0.32) / 0.56, 0, 1));
-      anim.headObj.el.style.opacity = hp.toFixed(3);
-      anim.headObj.el.style.transform =
-        "translate3d(0," + lerp(-5, 0, hp).toFixed(2) + "px,0) scale(" + lerp(0.94, 1, hp).toFixed(4) + ")";
+    // 3. Летящие элементы шапки: название, количество вкладок и иконка папки
+    if (anim.titleObj) {
+      const to = anim.titleObj;
+      const t = anim.p;
+      const tc = clamp(t, 0, 1);
+      const startCx = anim.P.cx + to.offX0;
+      const startCy = anim.P.cy + to.offY0;
+      const cx = lerp(startCx, to.endCx, t);
+      const cy = lerp(startCy, to.endCy, t) - to.arcLift * Math.sin(Math.PI * tc);
+      const sc = lerp(to.scale0, 1, tc);
+      const curW = to.startW !== to.endW ? lerp(to.startW, to.endW, smoothstep(tc)) : to.endW;
+      if (to.startW !== to.endW) {
+        to.el.style.width = curW.toFixed(2) + "px";
+      }
+      const baseOp = to.fromCard ? 1 : smoothstep(clamp((tc - 0.16) / 0.64, 0, 1));
+      const op = to.scrolledOut ? baseOp * (1 - smoothstep(clamp((tc - 0.55) / 0.45, 0, 1))) : baseOp;
+      to.el.style.opacity = op.toFixed(3);
+      to.el.style.transform =
+        "translate3d(" + (cx - curW * 0.5).toFixed(2) + "px," +
+        (cy - to.endH * 0.5).toFixed(2) + "px,0) scale(" + sc.toFixed(4) + ")";
     }
 
-    // 4. Состояние пустой папки
-    if (anim.emptyIcoObj) {
-      const eo = easeOutCubic(clamp(pc / 0.34, 0, 1));
-      const eCx = lerp(anim.emptyIcoObj.cx0, sW * 0.5, eo);
-      const eCy = lerp(anim.emptyIcoObj.cy0, sH * 0.42, eo);
-      const eSc = lerp(1, 1.38, eo);
-      anim.emptyIcoObj.el.style.opacity = (1 - eo).toFixed(3);
-      anim.emptyIcoObj.el.style.transform =
-        "translate3d(" + (eCx - anim.emptyIcoObj.w * 0.5).toFixed(2) + "px," +
-        (eCy - anim.emptyIcoObj.h * 0.5).toFixed(2) + "px,0) scale(" + eSc.toFixed(3) + ")";
+    if (anim.badgeObj) {
+      const bo = anim.badgeObj;
+      const t = folderItemProgress(anim.p, bo.delay);
+      const tc = clamp(t, 0, 1);
+      const startCx = anim.P.cx + bo.offX0;
+      const startCy = anim.P.cy + bo.offY0;
+      const cx = lerp(startCx, bo.endCx, t);
+      const cy = lerp(startCy, bo.endCy, t) - bo.arcLift * Math.sin(Math.PI * tc);
+      const sc = lerp(bo.scale0, 1, tc);
+      const baseOp = bo.fromCard ? 1 : smoothstep(clamp((tc - 0.24) / 0.62, 0, 1));
+      const op = bo.scrolledOut ? baseOp * (1 - smoothstep(clamp((tc - 0.55) / 0.45, 0, 1))) : baseOp;
+      const bgA = 0.055 * smoothstep(clamp((tc - 0.2) / 0.66, 0, 1));
+      bo.el.style.opacity = op.toFixed(3);
+      bo.el.style.background = "rgba(255,255,255," + bgA.toFixed(4) + ")";
+      bo.el.style.transform =
+        "translate3d(" + (cx - bo.w * 0.5).toFixed(2) + "px," +
+        (cy - bo.h * 0.5).toFixed(2) + "px,0) scale(" + sc.toFixed(4) + ")";
     }
+
+    if (anim.folderIcoObj) {
+      const io = anim.folderIcoObj;
+      const t = anim.p;
+      const tc = clamp(t, 0, 1);
+      const startCx = anim.P.cx + io.offX0;
+      const startCy = anim.P.cy + io.offY0;
+      const cx = lerp(startCx, io.endCx, t);
+      const cy = lerp(startCy, io.endCy, t) - io.arcLift * Math.sin(Math.PI * tc);
+      const sc = io.fromPreview
+        ? lerp(io.scale0, 1, tc)
+        : lerp(io.scale0, 1, smoothstep(clamp((tc - 0.16) / 0.7, 0, 1)));
+      const op = io.fromPreview
+        ? lerp(0.85, 1, tc)
+        : smoothstep(clamp((tc - 0.22) / 0.62, 0, 1));
+      io.el.style.opacity = op.toFixed(3);
+      io.el.style.transform =
+        "translate3d(" + (cx - io.w * 0.5).toFixed(2) + "px," +
+        (cy - io.h * 0.5).toFixed(2) + "px,0) scale(" + sc.toFixed(4) + ")";
+    }
+
+    // 4. Кнопка закрытия «×» — всегда в правом верхнем углу живой оболочки
+    if (anim.closeObj) {
+      const co = anim.closeObj;
+      const cp = smoothstep(clamp((pc - 0.36) / 0.54, 0, 1));
+      const x = sW - co.rightInset - co.w;
+      const y = lerp(Math.min(co.topInset, Math.max(4, sH * 0.22)), co.topInset, cp);
+      co.el.style.opacity = cp.toFixed(3);
+      co.el.style.transform =
+        "translate3d(" + x.toFixed(2) + "px," + y.toFixed(2) + "px,0) scale(" + lerp(0.72, 1, cp).toFixed(4) + ")";
+    }
+
+    // 5. Подсказка пустой папки и пустые мини-слоты 2×2
     if (anim.emptyHintObj) {
-      const hp = easeOutCubic(clamp((pc - 0.36) / 0.54, 0, 1));
-      anim.emptyHintObj.el.style.opacity = hp.toFixed(3);
-      anim.emptyHintObj.el.style.transform = "translate3d(0," + lerp(10, 0, hp).toFixed(2) + "px,0)";
+      const eh = anim.emptyHintObj;
+      const hp = smoothstep(clamp((pc - 0.36) / 0.54, 0, 1));
+      const cx = sW * eh.cxFrac;
+      const cy = lerp(sH * 0.45, eh.cy1, pc) + lerp(10, 0, hp);
+      eh.el.style.opacity = hp.toFixed(3);
+      eh.el.style.transform =
+        "translate3d(" + (cx - eh.w1 * 0.5).toFixed(2) + "px," +
+        (cy - eh.h1 * 0.5).toFixed(2) + "px,0) scale(" + lerp(0.92, 1, hp).toFixed(4) + ")";
     }
     if (anim.emptySlots && anim.emptySlots.length > 0) {
-      const esOp = (1 - clamp(pc / 0.2, 0, 1)).toFixed(3);
+      const esOp = (1 - smoothstep(clamp(pc / 0.28, 0, 1))).toFixed(3);
       for (let i = 0; i < anim.emptySlots.length; i++) {
         anim.emptySlots[i].style.opacity = esOp;
       }
     }
 
-    // 5. Морфинг всех вкладок внутри папки
+    // 6. Морфинг всех вкладок внутри папки
     const maxBlur = (state.settings && state.settings.pin_blur_px != null) ? state.settings.pin_blur_px : 16.8;
     for (let i = 0; i < anim.items.length; i++) {
       const it = anim.items[i];
       const t = folderItemProgress(anim.p, it.delay);
       const tc = clamp(t, 0, 1);
-      const slotAlpha = it.isPreviewSlot ? 1 : clamp((tc - 0.04) / 0.26, 0, 1);
+      const slotAlpha = it.isPreviewSlot ? 1 : smoothstep(clamp((tc - 0.14) / 0.48, 0, 1));
       const [tr, tg, tb] = it.tileRgb;
-      const lockP = it.locked ? clamp((tc - 0.34) / 0.56, 0, 1) : 0;
+      const lockP = it.locked ? smoothstep(clamp((tc - 0.34) / 0.58, 0, 1)) : 0;
+      const cardChrome = smoothstep(tc);
 
       if (it.isIconsStyle) {
         it.slotEl.style.opacity = slotAlpha.toFixed(3);
@@ -2364,20 +2870,20 @@
         const w = lerp(it.sW0, it.iconW1, t);
         const h = lerp(it.sH0, it.iconH1, t);
 
-        const iBgR = Math.round(lerp(tr, 34, tc));
-        const iBgG = Math.round(lerp(tg, 31, tc));
-        const iBgB = Math.round(lerp(tb, 41, tc));
-        const iBgA = lerp(0.32, 1.0, tc);
+        const iBgR = Math.round(lerp(it.hasColor ? tr : 255, 34, tc));
+        const iBgG = Math.round(lerp(it.hasColor ? tg : 255, 31, tc));
+        const iBgB = Math.round(lerp(it.hasColor ? tb : 255, 41, tc));
+        const iBgA = lerp(it.hasColor ? 0.32 : 0.08, 1.0, tc);
 
         it.iconEl.style.transform = "translate3d(" + l.toFixed(2) + "px," + tp.toFixed(2) + "px,0)";
         it.iconEl.style.width = w.toFixed(2) + "px";
         it.iconEl.style.height = h.toFixed(2) + "px";
         it.iconEl.style.borderRadius = lerp(4, it.iconR1, tc).toFixed(2) + "px";
         it.iconEl.style.background = "rgba(" + iBgR + "," + iBgG + "," + iBgB + "," + iBgA.toFixed(3) + ")";
-        it.iconEl.style.boxShadow = tc > 0.02
-          ? ("0 " + (4 * tc).toFixed(1) + "px " + (14 * tc).toFixed(1) +
-            "px rgba(0,0,0," + (0.24 * tc).toFixed(3) + "), inset 0 0 0 1px rgba(255,255,255," +
-            (0.075 * tc).toFixed(3) + ")")
+        it.iconEl.style.boxShadow = cardChrome > 0.01
+          ? ("0 " + (4 * cardChrome).toFixed(1) + "px " + (14 * cardChrome).toFixed(1) +
+            "px rgba(0,0,0," + (0.24 * cardChrome).toFixed(3) + "), inset 0 0 0 1px rgba(255,255,255," +
+            (0.075 * cardChrome).toFixed(3) + ")")
           : "none";
 
         if (it.locked) {
@@ -2401,14 +2907,14 @@
         }
 
         if (it.metaEl) {
-          const mp = clamp((tc - 0.42) / 0.48, 0, 1);
+          const mp = smoothstep(clamp((tc - 0.44) / 0.5, 0, 1));
           const mcx = lerp(l + w * 0.5, it.metaCx1, tc);
-          const mcy = lerp(tp + h + 6, it.metaCy1, tc);
+          const mcy = lerp(tp + h + 8, it.metaCy1, tc) + lerp(5, 0, mp);
           it.metaEl.style.opacity = (mp * (it.locked ? lerp(1, 0.72, lockP) : 1)).toFixed(3);
           it.metaEl.style.filter = (it.locked && lockP > 0.02) ? ("blur(" + (maxBlur * lockP).toFixed(1) + "px)") : "";
           it.metaEl.style.transform =
             "translate3d(" + (mcx - it.metaW1 * 0.5).toFixed(2) + "px," +
-            (mcy - it.metaH1 * 0.5).toFixed(2) + "px,0) scale(" + lerp(0.8, 1, mp).toFixed(3) + ")";
+            (mcy - it.metaH1 * 0.5).toFixed(2) + "px,0) scale(" + lerp(0.84, 1, mp).toFixed(3) + ")";
         }
 
         if (it.lockEl) {
@@ -2425,10 +2931,10 @@
         const w = lerp(it.sW0, it.sW1, t);
         const h = lerp(it.sH0, it.sH1, t);
 
-        const cBgR = Math.round(lerp(tr, 34, tc));
-        const cBgG = Math.round(lerp(tg, 31, tc));
-        const cBgB = Math.round(lerp(tb, 41, tc));
-        const cBgA = lerp(0.32, 1.0, tc);
+        const cBgR = Math.round(lerp(it.hasColor ? tr : 255, 34, tc));
+        const cBgG = Math.round(lerp(it.hasColor ? tg : 255, 31, tc));
+        const cBgB = Math.round(lerp(it.hasColor ? tb : 255, 41, tc));
+        const cBgA = lerp(it.hasColor ? 0.32 : 0.08, 1.0, tc);
 
         it.el.style.opacity = slotAlpha.toFixed(3);
         it.el.style.transform = "translate3d(" + l.toFixed(2) + "px," + tp.toFixed(2) + "px,0)";
@@ -2436,19 +2942,19 @@
         it.el.style.height = h.toFixed(2) + "px";
         it.el.style.borderRadius = lerp(4, anim.tileRadius, tc).toFixed(2) + "px";
         it.el.style.background = "rgba(" + cBgR + "," + cBgG + "," + cBgB + "," + cBgA.toFixed(3) + ")";
-        it.el.style.boxShadow = tc > 0.02
-          ? ("0 " + (2 * tc).toFixed(1) + "px " + (10 * tc).toFixed(1) +
-            "px rgba(0,0,0," + (0.16 * tc).toFixed(3) + "), inset 0 0 0 1px rgba(255,255,255," +
-            (0.075 * tc).toFixed(3) + ")")
+        it.el.style.boxShadow = cardChrome > 0.01
+          ? ("0 " + (2 * cardChrome).toFixed(1) + "px " + (10 * cardChrome).toFixed(1) +
+            "px rgba(0,0,0," + (0.16 * cardChrome).toFixed(3) + "), inset 0 0 0 1px rgba(255,255,255," +
+            (0.075 * cardChrome).toFixed(3) + ")")
           : "none";
 
-        it.tintEl.style.opacity = (0.55 * tc).toFixed(3);
+        it.tintEl.style.opacity = (it.hasColor ? 0.55 * cardChrome : 0).toFixed(3);
 
         const iw = lerp(it.sW0, it.iconW1, t);
         const ih = lerp(it.sH0, it.iconH1, t);
         const icx = lerp(it.sW0 * 0.5, it.iconCx1, t);
         const icy = lerp(it.sH0 * 0.5, it.iconCy1, t);
-        const chrome = clamp((tc - 0.14) / 0.72, 0, 1);
+        const chrome = smoothstep(clamp((tc - 0.16) / 0.72, 0, 1));
 
         it.iconEl.style.left = (icx - iw * 0.5).toFixed(2) + "px";
         it.iconEl.style.top = (icy - ih * 0.5).toFixed(2) + "px";
@@ -2456,7 +2962,9 @@
         it.iconEl.style.height = ih.toFixed(2) + "px";
         it.iconEl.style.borderRadius = lerp(4, it.iconR1, tc).toFixed(2) + "px";
         it.iconEl.style.background = chrome > 0.01
-          ? ("rgba(" + tr + "," + tg + "," + tb + "," + (0.2 * chrome).toFixed(3) + ")")
+          ? (it.hasColor
+            ? ("rgba(" + tr + "," + tg + "," + tb + "," + (0.2 * chrome).toFixed(3) + ")")
+            : ("rgba(255,255,255," + (0.045 * chrome).toFixed(3) + ")"))
           : "transparent";
         it.iconEl.style.boxShadow = chrome > 0.01
           ? ("inset 0 0 0 1px rgba(255,255,255," + (0.09 * chrome).toFixed(3) + ")")
@@ -2478,13 +2986,15 @@
         }
 
         if (it.metaEl) {
-          const mp = clamp((tc - 0.42) / 0.48, 0, 1);
-          const mcx = lerp(w * 0.5, it.metaCx1, tc);
-          const mcy = lerp(h * 0.66, it.metaCy1, tc);
+          const mp = smoothstep(clamp((tc - 0.46) / 0.48, 0, 1));
+          const mcx = (it.metaCx1 / Math.max(it.sW1, 1)) * w;
+          const mcy = (it.metaCy1 / Math.max(it.sH1, 1)) * h + lerp(6, 0, mp);
+          const fitScale = clamp(w / Math.max(it.sW1, 1), 0.65, 1);
+          const ms = lerp(0.84 * fitScale, 1, mp);
           it.metaEl.style.opacity = mp.toFixed(3);
           it.metaEl.style.transform =
             "translate3d(" + (mcx - it.metaW1 * 0.5).toFixed(2) + "px," +
-            (mcy - it.metaH1 * 0.5).toFixed(2) + "px,0) scale(" + lerp(0.8, 1, mp).toFixed(3) + ")";
+            (mcy - it.metaH1 * 0.5).toFixed(2) + "px,0) scale(" + ms.toFixed(3) + ")";
         }
 
         if (it.locked) {
@@ -2498,30 +3008,20 @@
       }
     }
 
-    // 6. Плитка «+ Добавить»
+    // 7. Плитка «+ Добавить»
     if (anim.addObj) {
       const a = anim.addObj;
       const t = folderItemProgress(anim.p, a.delay);
       const tc = clamp(t, 0, 1);
-      const l = lerp(a.sL0, a.sL1, t);
-      const tp = lerp(a.sT0, a.sT1, t);
-      const w = lerp(a.sW0, a.sW1, t);
-      const h = lerp(a.sH0, a.sH1, t);
-      const alpha = clamp((tc - 0.14) / 0.62, 0, 1);
-      const innerP = clamp((tc - 0.32) / 0.56, 0, 1);
+      const cx = lerp(a.cx0, a.cx1, t);
+      const cy = lerp(a.cy0, a.cy1, t);
+      const alpha = smoothstep(clamp((tc - 0.34) / 0.56, 0, 1));
+      const sc = lerp(0.68, 1.0, easeOutCubic(clamp((tc - 0.12) / 0.88, 0, 1)));
 
-      a.el.style.transform = "translate3d(" + l.toFixed(2) + "px," + tp.toFixed(2) + "px,0)";
-      a.el.style.width = w.toFixed(2) + "px";
-      a.el.style.height = h.toFixed(2) + "px";
-      a.el.style.borderRadius = lerp(4, anim.tileRadius, tc).toFixed(2) + "px";
       a.el.style.opacity = alpha.toFixed(3);
-      if (a.plusEl) {
-        a.plusEl.style.opacity = innerP.toFixed(3);
-        a.plusEl.style.transform = "scale(" + lerp(0.72, 1, innerP).toFixed(3) + ")";
-      }
-      if (a.labelEl) {
-        a.labelEl.style.opacity = innerP.toFixed(3);
-      }
+      a.el.style.transform =
+        "translate3d(" + (cx - a.sW1 * 0.5).toFixed(2) + "px," +
+        (cy - a.sH1 * 0.5).toFixed(2) + "px,0) scale(" + sc.toFixed(4) + ")";
     }
   }
 
@@ -2667,7 +3167,8 @@
     const startRadius = parseFloat(getComputedStyle(isIconsStyle && gIcon ? gIcon : ghostEl).borderRadius) || 14;
 
     const tileItem = anim.tileItem || {};
-    const tileRgb = parseHexRgb(tileItem.color);
+    const tileHasColor = hasHexColor(tileItem.color);
+    const tileRgb = tileHasColor ? parseHexRgb(tileItem.color) : [213, 208, 226];
     const ch = ((tileItem.title || tileItem.host || "?").trim().charAt(0) || "?").toUpperCase();
 
     // Создаём морфинг-объект, плавно превращающийся из карточки в мини-окошко папки 2×2
@@ -2703,7 +3204,7 @@
     }
 
     let tintEl = null;
-    if (!isIconsStyle) {
+    if (!isIconsStyle && tileHasColor) {
       tintEl = document.createElement("div");
       tintEl.className = "folder-dive-tint";
       tintEl.style.background =
@@ -2725,7 +3226,7 @@
     iconEl.style.height = iconStartH + "px";
     iconEl.style.borderRadius = iconStartRadius + "px";
     if (!isIconsStyle) {
-      iconEl.style.background = hexToRgba(tileItem.color, 0.2);
+      iconEl.style.background = tileIconBgCss(tileItem.color);
       iconEl.style.border = "1px solid rgba(255, 255, 255, 0.09)";
     }
 
@@ -2733,7 +3234,7 @@
     monoEl.className = "mono";
     monoEl.textContent = ch;
     monoEl.style.fontSize = startFontPx.toFixed(1) + "px";
-    monoEl.style.color = tileItem.color || "#9F8FE0";
+    monoEl.style.color = tileIconFgCss(tileItem.color);
     iconEl.appendChild(monoEl);
 
     let imgEl = null;
@@ -2819,6 +3320,7 @@
       lockEl,
       folderId: anim.folderId,
       slotIndex,
+      tileHasColor,
       tileRgb,
       tileLocked: !!tileItem.locked,
       isIconsStyle,
@@ -3094,10 +3596,10 @@
         const radius = lerp(f.startRadius, 4, sizeP);
 
         const [tr, tg, tb] = f.tileRgb;
-        const bgR = Math.round(lerp(34, tr, sizeP));
-        const bgG = Math.round(lerp(31, tg, sizeP));
-        const bgB = Math.round(lerp(41, tb, sizeP));
-        const bgA = lerp(1.0, 0.32, sizeP);
+        const bgR = Math.round(lerp(34, f.tileHasColor ? tr : 255, sizeP));
+        const bgG = Math.round(lerp(31, f.tileHasColor ? tg : 255, sizeP));
+        const bgB = Math.round(lerp(41, f.tileHasColor ? tb : 255, sizeP));
+        const bgA = lerp(1.0, f.tileHasColor ? 0.32 : 0.08, sizeP);
         const shadowA = Math.max(0, 1 - sizeP * 1.25);
 
         f.el.style.width = w.toFixed(2) + "px";
@@ -3130,7 +3632,9 @@
 
         const innerChrome = f.isIconsStyle ? 0 : Math.max(0, 1 - sizeP * 1.3);
         f.iconEl.style.background = innerChrome > 0.01
-          ? ("rgba(" + tr + "," + tg + "," + tb + "," + (0.2 * innerChrome).toFixed(3) + ")")
+          ? (f.tileHasColor
+            ? ("rgba(" + tr + "," + tg + "," + tb + "," + (0.2 * innerChrome).toFixed(3) + ")")
+            : ("rgba(255,255,255," + (0.045 * innerChrome).toFixed(3) + ")"))
           : "transparent";
         f.iconEl.style.border = innerChrome > 0.01
           ? ("1px solid rgba(255,255,255," + (0.09 * innerChrome).toFixed(3) + ")")
@@ -3224,29 +3728,31 @@
     syncSourceFolderPreviewHidden();
   }
 
-  function attachCachedIcon(container, dataUri) {
+  function attachCachedIcon(container, dataUri, onImgReady) {
     if (!dataUri) return;
     const img = document.createElement("img");
     img.alt = "";
     img.draggable = false;
     img.decoding = "sync";
-    img.onload = () => {
+    const handleReady = () => {
       if (img.naturalWidth >= 8 && img.naturalHeight >= 8) {
         container.classList.add("has-img");
+        if (typeof onImgReady === "function") onImgReady(img);
       }
     };
+    img.onload = handleReady;
     img.src = dataUri;
     if (img.complete && img.naturalWidth >= 8) {
-      container.classList.add("has-img");
+      handleReady();
     }
     container.appendChild(img);
   }
 
-  function makeTileIcon(item) {
+  function makeTileIcon(item, card) {
     const icon = document.createElement("div");
     icon.className = "tile-icon";
-    icon.style.setProperty("--icon-bg", hexToRgba(item.color, 0.2));
-    icon.style.setProperty("--icon-fg", item.color || "#9F8FE0");
+    icon.style.setProperty("--icon-bg", tileIconBgCss(item.color));
+    icon.style.setProperty("--icon-fg", tileIconFgCss(item.color));
 
     const mono = document.createElement("span");
     mono.className = "mono";
@@ -3254,16 +3760,27 @@
     mono.textContent = ch;
     icon.appendChild(mono);
 
-    attachCachedIcon(icon, item.icon);
+    const needCanvasFallback = item.effective_accent === "auto" && !item.auto_from_icon && !!item.icon;
+    attachCachedIcon(icon, item.icon, needCanvasFallback ? (img) => {
+      const hex = extractAccentFromImage(img, item.icon);
+      if (hex) {
+        item.color = hex;
+        item.auto_color = hex;
+        item.auto_from_icon = true;
+        icon.style.setProperty("--icon-bg", tileIconBgCss(hex));
+        icon.style.setProperty("--icon-fg", tileIconFgCss(hex));
+        if (card) card.style.setProperty("--tile-tint", tileTintCss(hex));
+      }
+    } : null);
     return icon;
   }
 
   function makeFolderPreview(folder) {
     const box = document.createElement("div");
     box.className = "folder-preview";
-    box.style.setProperty("--folder-accent", folder.color || "#9F8FE0");
-    box.style.background = hexToRgba(folder.color, 0.14);
-    box.style.borderColor = hexToRgba(folder.color, 0.28);
+    box.style.setProperty("--folder-accent", folderIconColorCss(folder.color));
+    box.style.background = folderPreviewBgCss(folder.color);
+    box.style.borderColor = folderPreviewBorderCss(folder.color);
 
     const previews = folder.preview || [];
     if (previews.length === 0) {
@@ -3281,7 +3798,7 @@
       if (!p) {
         slot.classList.add("empty-slot");
       } else {
-        slot.style.background = hexToRgba(p.color, 0.32);
+        slot.style.background = miniSlotBgCss(p.color);
         const span = document.createElement("span");
         span.textContent = ((p.title || p.host || "?").trim().charAt(0) || "?").toUpperCase();
         slot.appendChild(span);
@@ -3301,14 +3818,14 @@
     card.dataset.kind = item.kind;
     card.dataset.id = String(item.id);
     card.dataset.key = item.kind + ":" + item.id;
-    card.style.setProperty("--tile-tint", hexToRgba(item.color, 0.2));
+    card.style.setProperty("--tile-tint", tileTintCss(item.color));
     if (!item.locked) {
       card.title = isFolder ? item.title : (item.title + (item.host ? " — " + item.host : ""));
     }
 
     const blurWrap = document.createElement("div");
     blurWrap.className = "tile-blur-wrap";
-    blurWrap.appendChild(isFolder ? makeFolderPreview(item) : makeTileIcon(item));
+    blurWrap.appendChild(isFolder ? makeFolderPreview(item) : makeTileIcon(item, card));
 
     const meta = document.createElement("div");
     meta.className = "tile-meta";
@@ -3950,6 +4467,7 @@
       folder,
       dir: "open",
       modal,
+      cardEl: fc,
       previewEl,
       verifiedPin,
       lockOnClose: !!folder.has_pin
@@ -4031,7 +4549,7 @@
     const folder = findFolderById(openFolderId);
     if (!folder || folder.locked) {
       if (folderAnim) {
-        if (folderAnim.shellEl && folderAnim.shellEl.parentNode) folderAnim.shellEl.remove();
+        removeFolderAnimDom(folderAnim);
         folderAnim = null;
       }
       openFolderId = null;
@@ -4066,7 +4584,7 @@
     const fIco = svgEl(SVG.folder);
     fIco.style.width = "19px";
     fIco.style.height = "19px";
-    fIco.style.color = folder.color || "#9F8FE0";
+    fIco.style.color = folderIconColorCss(folder.color);
     fIco.style.flexShrink = "0";
     const titleEl = document.createElement("div");
     titleEl.className = "modal-title";
@@ -4078,41 +4596,6 @@
 
     const headActs = document.createElement("div");
     headActs.className = "modal-head-actions";
-
-    const addBtn = document.createElement("button");
-    addBtn.type = "button";
-    addBtn.className = "btn";
-    addBtn.style.height = "30px";
-    addBtn.style.padding = "0 10px";
-    addBtn.style.fontSize = "12px";
-    addBtn.append(svgEl(SVG.plus), document.createTextNode(t.add));
-    addBtn.addEventListener("click", () => openEditorModal({ mode: "create", kind: "tile", folderId: folder.id }));
-    headActs.appendChild(addBtn);
-
-    if ((folder.children || []).length > 0) {
-      const openAllBtn = document.createElement("button");
-      openAllBtn.type = "button";
-      openAllBtn.className = "icon-btn";
-      openAllBtn.title = t.openAll;
-      openAllBtn.appendChild(svgEl(SVG.ext));
-      openAllBtn.addEventListener("click", () => sendIpc("open_folder_all", { folder_id: folder.id }));
-      headActs.appendChild(openAllBtn);
-    }
-
-    const editBtn = document.createElement("button");
-    editBtn.type = "button";
-    editBtn.className = "icon-btn";
-    editBtn.title = t.edit;
-    editBtn.appendChild(svgEl(SVG.edit));
-    editBtn.addEventListener("click", () => openEditorModal({
-      mode: "edit",
-      kind: "folder",
-      item: folder,
-      folderId: null,
-      verifiedPin: openFolderVerifiedPin,
-      lockOnClose: false
-    }));
-    headActs.appendChild(editBtn);
 
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
@@ -4158,7 +4641,7 @@
       const folder = findFolderById(fid);
       const hadPin = !!(folder && folder.has_pin);
       if (immediate) {
-        if (folderAnim.shellEl && folderAnim.shellEl.parentNode) folderAnim.shellEl.remove();
+        removeFolderAnimDom(folderAnim);
         folderAnim = null;
         openFolderId = null;
         renderedOpenFolderId = null;
@@ -4209,6 +4692,7 @@
           folder,
           dir: "close",
           modal,
+          cardEl: fc,
           previewEl,
           verifiedPin: savedPin,
           lockOnClose: hadPin
@@ -4703,8 +5187,15 @@
     const isEdit = opts.mode === "edit";
     let kind = opts.kind || "tile";
     const item = opts.item || null;
-    const palette = state.palette || ["#9F8FE0", "#5CA8FF", "#4CD8E8", "#4ED68A", "#F4BE4F", "#F2825A", "#EC689A", "#9B95AB"];
-    let chosenColor = (item && item.color) || palette[0];
+    const autoEnabled = !(state.settings && state.settings.auto_accent === false);
+    const accentColors = state.accent_colors || { classic: "#9F8FE0", gray: "#9B95AB" };
+    const classicHex = accentColors.classic || "#9F8FE0";
+    const grayHex = accentColors.gray || "#9B95AB";
+    const storedAccent = (isEdit && item && item.accent) ? item.accent : "default";
+    let chosenAccent = (isEdit && item && item.effective_accent)
+      ? item.effective_accent
+      : (autoEnabled ? "auto" : "classic");
+    let accentTouched = false;
     let urlVal = (item && item.url) || "";
     let titleVal = (item && item.title) || "";
     let selectedFolderId = opts.folderId != null ? opts.folderId : null;
@@ -4859,21 +5350,41 @@
       fCol.className = "field";
       const lCol = document.createElement("label");
       lCol.textContent = t.colorLabel;
-      const swatches = document.createElement("div");
-      swatches.className = "swatches";
-      palette.forEach((hex) => {
-        const sw = document.createElement("button");
-        sw.type = "button";
-        sw.className = "swatch" + (chosenColor.toUpperCase() === hex.toUpperCase() ? " active" : "");
-        sw.style.background = hex;
-        sw.addEventListener("click", () => {
-          chosenColor = hex;
-          swatches.querySelectorAll(".swatch").forEach((b) => b.classList.remove("active"));
-          sw.classList.add("active");
+      const accentWrap = document.createElement("div");
+      accentWrap.className = "accent-options";
+      const autoPreviewHex = (isEdit && item && hasHexColor(item.auto_color) && (item.kind === "folder" || item.auto_from_icon))
+        ? item.auto_color
+        : null;
+      const accentChoices = [
+        { key: "none", label: t.accentNone },
+        { key: "gray", label: t.accentGray, hex: grayHex },
+        { key: "classic", label: t.accentClassic, hex: classicHex },
+        { key: "auto", label: t.accentAuto, hex: autoPreviewHex }
+      ];
+      accentChoices.forEach((opt) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "accent-opt" + (chosenAccent === opt.key ? " active" : "");
+        const dot = document.createElement("span");
+        dot.className = "accent-dot";
+        if (opt.key === "none") {
+          dot.classList.add("is-none");
+          dot.appendChild(svgEl(SVG.none));
+        } else if (opt.key === "auto" && !opt.hex) {
+          dot.classList.add("is-auto-spectrum");
+        } else {
+          dot.style.background = opt.hex;
+        }
+        btn.append(dot, document.createTextNode(opt.label));
+        btn.addEventListener("click", () => {
+          chosenAccent = opt.key;
+          accentTouched = true;
+          accentWrap.querySelectorAll(".accent-opt").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
         });
-        swatches.appendChild(sw);
+        accentWrap.appendChild(btn);
       });
-      fCol.append(lCol, swatches);
+      fCol.append(lCol, accentWrap);
       form.appendChild(fCol);
 
       // Простая строка для PIN-кода: есть текст → PIN активен, пусто → PIN выключен
@@ -4992,6 +5503,15 @@
           }
         }
 
+        let submitAccent;
+        if (!accentTouched) {
+          submitAccent = storedAccent;
+        } else if (chosenAccent === "auto") {
+          submitAccent = autoEnabled ? "default" : "auto";
+        } else {
+          submitAccent = chosenAccent;
+        }
+
         busy = true;
         okBtn.disabled = true;
         let resp;
@@ -4999,14 +5519,14 @@
           resp = await sendIpc("create_tile", {
             title: titleInput.value,
             url: urlInput.value,
-            color: chosenColor,
+            accent: submitAccent,
             folder_id: selectedFolderId,
             pin: pinRaw
           });
         } else if (!isEdit && kind === "folder") {
           resp = await sendIpc("create_folder", {
             title: titleInput.value,
-            color: chosenColor,
+            accent: submitAccent,
             pin: pinRaw
           });
         } else if (isEdit && kind === "tile") {
@@ -5016,7 +5536,7 @@
             target_folder_id: selectedFolderId,
             title: titleInput.value,
             url: urlInput.value,
-            color: chosenColor,
+            accent: submitAccent,
             pin_action: pinAction,
             pin: pinRaw
           });
@@ -5024,7 +5544,7 @@
           resp = await sendIpc("update_folder", {
             id: item.id,
             title: titleInput.value,
-            color: chosenColor,
+            accent: submitAccent,
             pin_action: pinAction,
             pin: pinRaw
           });

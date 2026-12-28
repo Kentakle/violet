@@ -1175,6 +1175,44 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])? as u32;
+        let b = val(chunk[1])? as u32;
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        if c_pad && !d_pad {
+            return None;
+        }
+        let c = if c_pad { 0 } else { val(chunk[2])? as u32 };
+        let d = if d_pad { 0 } else { val(chunk[3])? as u32 };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xFF) as u8);
+        if !c_pad {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if !d_pad {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
 // ─────────── IPC-команды от страниц магазинов ───────────
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1804,6 +1842,10 @@ mod tests {
         assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
         assert_eq!(base64_encode(b"a"), "YQ==");
         assert_eq!(base64_encode(b"ab"), "YWI=");
+        assert_eq!(base64_decode("aGVsbG8gd29ybGQ=").as_deref(), Some(&b"hello world"[..]));
+        assert_eq!(base64_decode("YQ==").as_deref(), Some(&b"a"[..]));
+        assert_eq!(base64_decode("YWI=").as_deref(), Some(&b"ab"[..]));
+        assert!(base64_decode("invalid!").is_none());
     }
 
     fn make_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {

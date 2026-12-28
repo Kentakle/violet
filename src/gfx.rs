@@ -217,8 +217,8 @@ fn fs_v(i: VOut) -> @location(0) vec4<f32> {
 const BLUR_LEVELS: usize = 4;
 /// Формат снимка: BitBlt отдаёт пиксели в порядке BGRX
 const SHOT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
-/// Картинок за кадр: два уровня размытия снимка (или заплатка) и слой параметров
-const IMAGE_SLOTS: usize = 3;
+/// Картинок за кадр: страница, два уровня размытия фона и слой параметров
+const IMAGE_SLOTS: usize = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -260,6 +260,32 @@ struct LayerTex {
     /// Она же — для чтения, когда кладём слой на экран
     group: wgpu::BindGroup,
     size: (u32, u32),
+}
+
+/// Текстура области веб-страницы (формат `Bgra8Unorm`), рисуется под окнами меню поверх живого интерфейса.
+struct PageBackdrop {
+    tex: wgpu::Texture,
+    group: wgpu::BindGroup,
+    size: (u32, u32),
+    generation: u64,
+}
+
+struct BlurLevel {
+    down: wgpu::TextureView,
+    down_group: wgpu::BindGroup,
+    tmp: wgpu::TextureView,
+    tmp_group: wgpu::BindGroup,
+    out: wgpu::TextureView,
+    out_group: wgpu::BindGroup,
+}
+
+/// Кэш композиции (живой интерфейс + снимок страницы) и её пирамиды размытия под текущий размер окна.
+struct BlurCache {
+    size: (u32, u32),
+    scene_view: wgpu::TextureView,
+    scene_group: wgpu::BindGroup,
+    levels: Vec<BlurLevel>,
+    last_key: Option<u64>,
 }
 
 // ───────────────────────────── Текст ─────────────────────────────
@@ -434,6 +460,8 @@ pub struct Gfx {
     viewport: Viewport,
     atlas: TextAtlas,
     text: TextRenderer,
+    /// Текст поверх базового слоя (перетаскиваемая вкладка в полосе)
+    text_float: TextRenderer,
     /// Текст слоя параметров (рисуется в его текстуру, у неё свой размер)
     text_over: TextRenderer,
     viewport_over: Viewport,
@@ -447,10 +475,12 @@ pub struct Gfx {
     blur_down: wgpu::RenderPipeline,
     blur_h: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
-    /// Снимок окна: чёткий (0) и уровни размытия с растущим радиусом
-    backdrop: Option<Vec<wgpu::BindGroup>>,
-    /// Размер снимка, физ. пиксели
-    backdrop_size: (u32, u32),
+    /// Снимок области страницы (обновляется в реальном времени при изменениях в меню)
+    page_backdrop: Option<PageBackdrop>,
+    /// Монотонный счётчик обновлений `page_backdrop`
+    page_backdrop_gen: u64,
+    /// Кэш композиции (живой интерфейс + страница) и уровней размытия
+    blur_cache: Option<BlurCache>,
     instance: wgpu::Instance,
     window: Arc<Window>,
 }
@@ -669,7 +699,7 @@ impl Gfx {
                     module: &blur_shader,
                     entry_point: Some(entry),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: SHOT_FORMAT,
+                        format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -705,6 +735,7 @@ impl Gfx {
         let viewport = Viewport::new(&device, &cache);
         let mut atlas = TextAtlas::with_color_mode(&device, &queue, &cache, format, ColorMode::Web);
         let text = TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
+        let text_float = TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
         let text_over = TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
         let viewport_over = Viewport::new(&device, &cache);
 
@@ -724,6 +755,7 @@ impl Gfx {
             viewport,
             atlas,
             text,
+            text_float,
             text_over,
             viewport_over,
             layer: None,
@@ -734,8 +766,9 @@ impl Gfx {
             blur_down,
             blur_h,
             blur_v,
-            backdrop: None,
-            backdrop_size: (0, 0),
+            page_backdrop: None,
+            page_backdrop_gen: 0,
+            blur_cache: None,
             instance,
             window,
         }
@@ -771,14 +804,14 @@ impl Gfx {
         })
     }
 
-    fn shot_texture(&self, w: u32, h: u32, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    fn shot_texture(&self, w: u32, h: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
         self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("backdrop"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: SHOT_FORMAT,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | usage,
             view_formats: &[],
         })
@@ -789,10 +822,9 @@ impl Gfx {
         &self,
         enc: &mut wgpu::CommandEncoder,
         pipeline: &wgpu::RenderPipeline,
-        src: &wgpu::TextureView,
+        src_group: &wgpu::BindGroup,
         dst: &wgpu::TextureView,
     ) {
-        let group = self.image_group(src);
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -807,50 +839,90 @@ impl Gfx {
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, src_group, &[]);
         pass.draw(0..3, 0..1);
     }
 
-    /// Снимок окна для фона параметров: загружаем чёткий, уровни размытия считает GPU
-    pub fn set_backdrop(&mut self, shot: &crate::capture::Shot) {
-        let (w, h) = (shot.w, shot.h);
-        let sharp = self.shot_texture(w, h, wgpu::TextureUsages::COPY_DST);
-        self.queue.write_texture(
-            sharp.as_image_copy(),
-            shot.px(),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-        let sharp = sharp.create_view(&Default::default());
-        let target = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let mut levels = vec![sharp.clone()];
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        // Уровень k = гаусс(уменьшенный вдвое k раз снимок); цепочка уменьшения — без размытия
-        let (mut src, mut lw, mut lh) = (sharp, w, h);
+    fn upload_page_backdrop(&mut self, w: u32, h: u32, bytes_per_row: u32, data: &[u8]) {
+        self.page_backdrop_gen = self.page_backdrop_gen.wrapping_add(1).max(1);
+        let generation = self.page_backdrop_gen;
+        let reuse = self.page_backdrop.as_ref().is_some_and(|p| p.size == (w, h));
+        if !reuse {
+            let tex = self.shot_texture(w, h, SHOT_FORMAT, wgpu::TextureUsages::COPY_DST);
+            let view = tex.create_view(&Default::default());
+            let group = self.image_group(&view);
+            self.page_backdrop = Some(PageBackdrop { tex, group, size: (w, h), generation });
+        }
+        if let Some(pb) = &mut self.page_backdrop {
+            pb.generation = generation;
+            self.queue.write_texture(
+                pb.tex.as_image_copy(),
+                data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: None },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+        }
+        if let Some(cache) = &mut self.blur_cache {
+            cache.last_key = None;
+        }
+    }
+
+    /// Начальный снимок области страницы из общего снимка окна (без копирования на CPU).
+    pub fn set_page_backdrop_from_shot(&mut self, shot: &crate::capture::Shot, rect: [u32; 4]) {
+        if shot.w == 0 || shot.h == 0 {
+            return;
+        }
+        let rx = rect[0].min(shot.w - 1);
+        let ry = rect[1].min(shot.h - 1);
+        let rw = rect[2].min(shot.w - rx).max(1);
+        let rh = rect[3].min(shot.h - ry).max(1);
+        let start = (ry as usize * shot.w as usize + rx as usize) * 4;
+        self.upload_page_backdrop(rw, rh, shot.w * 4, &shot.px()[start..]);
+    }
+
+    /// Живое обновление текстуры страницы из декодированного `CapturePreview` (BGRA8).
+    pub fn set_page_backdrop_bgra(&mut self, w: u32, h: u32, bgra: &[u8]) {
+        let Some(expected) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        if w == 0 || h == 0 || bgra.len() < expected {
+            return;
+        }
+        self.upload_page_backdrop(w, h, w * 4, &bgra[..expected]);
+    }
+
+    fn ensure_blur_cache(&mut self, w: u32, h: u32) {
+        if self.blur_cache.as_ref().is_some_and(|c| c.size == (w, h)) {
+            return;
+        }
+        let format = self.config.format;
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let scene_view = self.shot_texture(w, h, format, usage).create_view(&Default::default());
+        let scene_group = self.image_group(&scene_view);
+        let mut levels = Vec::with_capacity(BLUR_LEVELS);
+        let (mut lw, mut lh) = (w, h);
         for _ in 0..BLUR_LEVELS {
             lw = lw.div_ceil(2);
             lh = lh.div_ceil(2);
-            let down = self.shot_texture(lw, lh, target).create_view(&Default::default());
-            let tmp = self.shot_texture(lw, lh, target).create_view(&Default::default());
-            let out = self.shot_texture(lw, lh, target).create_view(&Default::default());
-            self.blur_pass(&mut enc, &self.blur_down, &src, &down);
-            self.blur_pass(&mut enc, &self.blur_h, &down, &tmp);
-            self.blur_pass(&mut enc, &self.blur_v, &tmp, &out);
-            levels.push(out);
-            src = down;
+            let down = self.shot_texture(lw, lh, format, usage).create_view(&Default::default());
+            let down_group = self.image_group(&down);
+            let tmp = self.shot_texture(lw, lh, format, usage).create_view(&Default::default());
+            let tmp_group = self.image_group(&tmp);
+            let out = self.shot_texture(lw, lh, format, usage).create_view(&Default::default());
+            let out_group = self.image_group(&out);
+            levels.push(BlurLevel { down, down_group, tmp, tmp_group, out, out_group });
         }
-        self.queue.submit(Some(enc.finish()));
-        self.backdrop = Some(levels.iter().map(|v| self.image_group(v)).collect());
-        self.backdrop_size = (w, h);
+        self.blur_cache = Some(BlurCache { size: (w, h), scene_view, scene_group, levels, last_key: None });
     }
 
     pub fn has_backdrop(&self) -> bool {
-        self.backdrop.is_some()
+        self.page_backdrop.is_some()
     }
 
-    /// Освобождаем видеопамять снимка и слоя, когда параметры закрыты
+    /// Освобождаем видеопамять снимка, пирамиды размытия и слоя, когда параметры закрыты
     pub fn clear_backdrop(&mut self) {
-        self.backdrop = None;
+        self.page_backdrop = None;
+        self.blur_cache = None;
         self.layer = None;
     }
 
@@ -893,32 +965,50 @@ impl Gfx {
     }
 
     /// Рисует кадр. Возвращает false, если кадр пропущен (окно свёрнуто и т.п.).
-    /// Если открыты параметры и есть снимок окна — вместо интерфейса рисуется снимок
-    /// (чёткий → размытый), поверх — затемнение и слой параметров.
-    /// `page` — прямоугольник страницы (физ. пиксели): там поверх интерфейса рисуется
-    /// чёткий снимок, пока страница после закрытия параметров не покажется снова.
+    /// При открытом окне меню живой интерфейс браузера (`base`) и снимок страницы
+    /// (`page_backdrop`) рисуются в реальном времени — напрямую при нулевом размытии
+    /// или через кэшированную пирамиду размытия GPU, перестраиваемую при любом изменении.
+    /// `patch` — рисовать снимок страницы поверх интерфейса после закрытия меню, пока
+    /// WebView2 не покажется снова.
     pub fn render(
         &mut self,
         fonts: &mut FontSystem,
         clear: Rgba,
         base: Layer,
+        floating: Layer,
         overlay: Option<Overlay>,
-        page: Option<[f32; 4]>,
+        page_rect: [f32; 4],
+        patch: bool,
     ) -> bool {
         let (w, h) = (self.config.width, self.config.height);
-        // Положение между уровнями размытия: целая часть — нижний уровень,
-        // дробная — насколько поверх проступает следующий
-        let backdrop = overlay.as_ref().and_then(|o| {
-            let n = self.backdrop.as_ref()?.len();
-            let pos = o.blur.clamp(0.0, 1.0) * (n - 1) as f32;
-            let lo = (pos.floor() as usize).min(n - 1);
-            Some((lo, if lo + 1 < n { pos - lo as f32 } else { 0.0 }))
-        });
-        // Заплатка на месте страницы — только если снимок того же размера, что окно
-        let patch = page.filter(|_| backdrop.is_none() && self.backdrop.is_some() && self.backdrop_size == (w, h));
-        // Под снимком интерфейс всё равно не виден — не рисуем
-        let base = if backdrop.is_some() { Layer::default() } else { base };
+        let has_overlay = overlay.is_some();
         let o = overlay.unwrap_or_default();
+        let use_blur = has_overlay && o.blur > 0.0001;
+
+        let mut blur_sample = None;
+        let mut rebuild_blur = false;
+        let mut blur_key = 0u64;
+        if use_blur {
+            self.ensure_blur_cache(w, h);
+            let page_gen = self.page_backdrop.as_ref().map_or(0, |p| p.generation);
+            let page_r = self.page_backdrop.as_ref().map(|_| page_rect);
+            blur_key = scene_signature(w, h, clear, &base, &floating, page_r, page_gen);
+            rebuild_blur = self.blur_cache.as_ref().is_none_or(|c| c.last_key != Some(blur_key));
+            let pos = o.blur.clamp(0.0, 1.0) * BLUR_LEVELS as f32;
+            let lo = (pos.floor() as usize).min(BLUR_LEVELS);
+            let frac = if lo < BLUR_LEVELS { pos - lo as f32 } else { 0.0 };
+            blur_sample = Some((lo, frac));
+        }
+
+        let render_base = !use_blur || rebuild_blur;
+        let show_patch = !has_overlay
+            && patch
+            && self.page_backdrop.as_ref().is_some_and(|p| {
+                (p.size.0 as f32 - page_rect[2]).abs() <= 1.5 && (p.size.1 as f32 - page_rect[3]).abs() <= 1.5
+            });
+        let draw_page = self.page_backdrop.is_some() && ((use_blur && rebuild_blur) || (!use_blur && (has_overlay || show_patch)));
+        let base_gpu = if render_base { base } else { Layer::default() };
+        let float_gpu = if render_base { floating } else { Layer::default() };
 
         // Слой параметров: его область в пределах окна
         let [bx, by, bw, bh] = o.bounds;
@@ -935,13 +1025,13 @@ impl Gfx {
         let dim: &[Quad] = if o.dim[3] > 0.0 { &dim_quad } else { &[] };
 
         // Квадраты: все слои в одном буфере
-        let parts = [base.bg, base.fg, over.bg, over.fg, dim];
+        let parts = [base_gpu.bg, base_gpu.fg, float_gpu.bg, float_gpu.fg, over.bg, over.fg, dim];
         let total: usize = parts.iter().map(|p| p.len()).sum();
         if total > self.capacity {
             self.capacity = total.next_power_of_two();
             self.instances = Self::make_instances(&self.device, self.capacity);
         }
-        let mut ranges = [0..0u32, 0..0, 0..0, 0..0, 0..0];
+        let mut ranges = [0..0u32, 0..0, 0..0, 0..0, 0..0, 0..0, 0..0];
         let mut at = 0usize;
         for (i, p) in parts.iter().enumerate() {
             if !p.is_empty() {
@@ -957,18 +1047,25 @@ impl Gfx {
             self.queue.write_buffer(&self.globals_layer, 0, bytemuck::cast_slice(&g));
         }
 
-        // Картинки: снимок (два соседних уровня размытия) или заплатка, затем слой
+        // Картинки: снимок страницы, два соседних уровня размытия (если blur > 0) и слой параметров
         let mut images: Vec<ImageInst> = Vec::with_capacity(IMAGE_SLOTS);
-        if let Some((_, frac)) = backdrop {
+        let page_slot = draw_page.then(|| {
+            let idx = images.len() as u32;
+            images.push(ImageInst { rect: page_rect, uv: [0.0, 0.0, 1.0, 1.0], params: [1.0, 0.0, 0.0, 0.0] });
+            idx
+        });
+        let blur_slots = blur_sample.map(|(_, frac)| {
             let full = [0.0, 0.0, w as f32, h as f32];
             let all = [0.0, 0.0, 1.0, 1.0];
+            let lo_i = images.len() as u32;
             images.push(ImageInst { rect: full, uv: all, params: [1.0, 0.0, 0.0, 0.0] });
-            images.push(ImageInst { rect: full, uv: all, params: [frac, 0.0, 0.0, 0.0] });
-        } else if let Some(r) = patch {
-            let (fw, fh) = (w as f32, h as f32);
-            let uv = [r[0] / fw, r[1] / fh, (r[0] + r[2]) / fw, (r[1] + r[3]) / fh];
-            images.push(ImageInst { rect: r, uv, params: [1.0, 0.0, 0.0, 0.0] });
-        }
+            let hi_i = (frac > 0.001).then(|| {
+                let i = images.len() as u32;
+                images.push(ImageInst { rect: full, uv: all, params: [frac, 0.0, 0.0, 0.0] });
+                i
+            });
+            (lo_i, hi_i)
+        });
         // Слой ложится пиксель в пиксель: выборки точно в центрах его текселей
         let layer_image = layered.then(|| {
             let (tw, th) = (layer_size.0 as f32, layer_size.1 as f32);
@@ -984,20 +1081,38 @@ impl Gfx {
         }
 
         // Текст
-        self.viewport.update(&self.queue, Resolution { width: w, height: h });
+        let mut ok1 = true;
+        let mut ok_float = true;
+        if render_base {
+            self.viewport.update(&self.queue, Resolution { width: w, height: h });
+            ok1 = self
+                .text
+                .prepare(
+                    &self.device,
+                    &self.queue,
+                    fonts,
+                    &mut self.atlas,
+                    &self.viewport,
+                    text_areas(base_gpu.texts, (0.0, 0.0)),
+                    &mut self.swash,
+                )
+                .is_ok();
+            if !float_gpu.texts.is_empty() {
+                ok_float = self
+                    .text_float
+                    .prepare(
+                        &self.device,
+                        &self.queue,
+                        fonts,
+                        &mut self.atlas,
+                        &self.viewport,
+                        text_areas(float_gpu.texts, (0.0, 0.0)),
+                        &mut self.swash,
+                    )
+                    .is_ok();
+            }
+        }
         self.viewport_over.update(&self.queue, Resolution { width: layer_size.0, height: layer_size.1 });
-        let ok1 = self
-            .text
-            .prepare(
-                &self.device,
-                &self.queue,
-                fonts,
-                &mut self.atlas,
-                &self.viewport,
-                text_areas(base.texts, (0.0, 0.0)),
-                &mut self.swash,
-            )
-            .is_ok();
         let ok2 = self
             .text_over
             .prepare(
@@ -1010,7 +1125,7 @@ impl Gfx {
                 &mut self.swash,
             )
             .is_ok();
-        if !(ok1 && ok2) {
+        if !(ok1 && ok_float && ok2) {
             // Атлас переполнен — очистим и попробуем в следующем кадре
             self.atlas.trim();
         }
@@ -1035,6 +1150,12 @@ impl Gfx {
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
+        let clear_color = wgpu::Color {
+            r: clear[0] as f64,
+            g: clear[1] as f64,
+            b: clear[2] as f64,
+            a: 1.0,
+        };
         let quads = |pass: &mut wgpu::RenderPass, globals: &wgpu::BindGroup, r: &std::ops::Range<u32>| {
             if !r.is_empty() {
                 pass.set_pipeline(&self.pipeline);
@@ -1043,6 +1164,56 @@ impl Gfx {
                 pass.draw(0..4, r.clone());
             }
         };
+        let image = |pass: &mut wgpu::RenderPass, group: &wgpu::BindGroup, i: u32| {
+            pass.set_pipeline(&self.image_pipeline);
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(1, group, &[]);
+            pass.set_vertex_buffer(0, self.image_inst.slice(..));
+            pass.draw(0..4, i..i + 1);
+        };
+
+        // Если нужно размытие и интерфейс/страница изменились — пересобираем сцену и пирамиду на GPU
+        if use_blur && rebuild_blur {
+            if let Some(cache) = &self.blur_cache {
+                {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &cache.scene_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear_color), store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    quads(&mut pass, &self.globals_bg, &ranges[0]);
+                    let _ = self.text.render(&self.atlas, &self.viewport, &mut pass);
+                    quads(&mut pass, &self.globals_bg, &ranges[1]);
+                    quads(&mut pass, &self.globals_bg, &ranges[2]);
+                    if !float_gpu.texts.is_empty() {
+                        let _ = self.text_float.render(&self.atlas, &self.viewport, &mut pass);
+                    }
+                    quads(&mut pass, &self.globals_bg, &ranges[3]);
+                    if let (Some(slot), Some(pb)) = (page_slot, &self.page_backdrop) {
+                        image(&mut pass, &pb.group, slot);
+                    }
+                }
+                let mut src_group = &cache.scene_group;
+                for lvl in &cache.levels {
+                    self.blur_pass(&mut enc, &self.blur_down, src_group, &lvl.down);
+                    self.blur_pass(&mut enc, &self.blur_h, &lvl.down_group, &lvl.tmp);
+                    self.blur_pass(&mut enc, &self.blur_v, &lvl.tmp_group, &lvl.out);
+                    src_group = &lvl.down_group;
+                }
+            }
+            if let Some(cache) = &mut self.blur_cache {
+                cache.last_key = Some(blur_key);
+            }
+        }
+
         // Слой параметров — непрозрачным в свою текстуру (прозрачна только область вокруг панели)
         if let (true, Some(layer)) = (layered, &self.layer) {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1058,9 +1229,9 @@ impl Gfx {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            quads(&mut pass, &self.globals_layer_bg, &ranges[2]);
+            quads(&mut pass, &self.globals_layer_bg, &ranges[4]);
             let _ = self.text_over.render(&self.atlas, &self.viewport_over, &mut pass);
-            quads(&mut pass, &self.globals_layer_bg, &ranges[3]);
+            quads(&mut pass, &self.globals_layer_bg, &ranges[5]);
         }
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1069,46 +1240,38 @@ impl Gfx {
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: clear[0] as f64,
-                            g: clear[1] as f64,
-                            b: clear[2] as f64,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear_color), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            // Интерфейс браузера
-            quads(&mut pass, &self.globals_bg, &ranges[0]);
-            let _ = self.text.render(&self.atlas, &self.viewport, &mut pass);
-            quads(&mut pass, &self.globals_bg, &ranges[1]);
-            let image = |pass: &mut wgpu::RenderPass, group: &wgpu::BindGroup, i: u32| {
-                pass.set_pipeline(&self.image_pipeline);
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, group, &[]);
-                pass.set_vertex_buffer(0, self.image_inst.slice(..));
-                pass.draw(0..4, i..i + 1);
-            };
-            if let Some(groups) = &self.backdrop {
-                if let Some((lo, frac)) = backdrop {
-                    // Снимок окна: нижний уровень размытия, поверх — следующий с частичной прозрачностью
-                    image(&mut pass, &groups[lo], 0);
-                    if frac > 0.001 {
-                        image(&mut pass, &groups[lo + 1], 1);
-                    }
-                } else if patch.is_some() {
-                    // Чёткий снимок на месте страницы
-                    image(&mut pass, &groups[0], 0);
+            if let (Some((lo, _)), Some((lo_i, hi_i)), Some(cache)) = (blur_sample, blur_slots, &self.blur_cache) {
+                let level_group = |idx: usize| {
+                    if idx == 0 { &cache.scene_group } else { &cache.levels[idx - 1].out_group }
+                };
+                // Размытый фон: нижний уровень, поверх — следующий с частичной прозрачностью
+                image(&mut pass, level_group(lo), lo_i);
+                if let Some(hi_i) = hi_i {
+                    image(&mut pass, level_group(lo + 1), hi_i);
+                }
+            } else {
+                // Живой интерфейс браузера (и снимок страницы под меню при blur == 0 или как заплатка)
+                quads(&mut pass, &self.globals_bg, &ranges[0]);
+                let _ = self.text.render(&self.atlas, &self.viewport, &mut pass);
+                quads(&mut pass, &self.globals_bg, &ranges[1]);
+                quads(&mut pass, &self.globals_bg, &ranges[2]);
+                if !float_gpu.texts.is_empty() {
+                    let _ = self.text_float.render(&self.atlas, &self.viewport, &mut pass);
+                }
+                quads(&mut pass, &self.globals_bg, &ranges[3]);
+                if let (Some(slot), Some(pb)) = (page_slot, &self.page_backdrop) {
+                    image(&mut pass, &pb.group, slot);
                 }
             }
             // Затемнение и панель параметров
-            quads(&mut pass, &self.globals_bg, &ranges[4]);
+            quads(&mut pass, &self.globals_bg, &ranges[6]);
             if let (Some(i), Some(layer)) = (layer_image, &self.layer) {
                 image(&mut pass, &layer.group, i);
             }
@@ -1118,5 +1281,84 @@ impl Gfx {
         self.queue.present(frame);
         self.atlas.trim();
         true
+    }
+}
+
+/// Быстрая подпись кадра фона (интерфейс + поколение снимка страницы) для кэширования пирамиды размытия.
+fn scene_signature(
+    w: u32,
+    h: u32,
+    clear: Rgba,
+    base: &Layer,
+    floating: &Layer,
+    page_rect: Option<[f32; 4]>,
+    page_gen: u64,
+) -> u64 {
+    let mut acc: u64 = 0xcbf29ce484222325;
+    let mix = |acc: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *acc ^= b as u64;
+            *acc = acc.wrapping_mul(0x100000001b3);
+        }
+    };
+    let mix_layer = |acc: &mut u64, layer: &Layer| {
+        mix(acc, &(layer.bg.len() as u64).to_le_bytes());
+        mix(acc, bytemuck::cast_slice(layer.bg));
+        mix(acc, &(layer.fg.len() as u64).to_le_bytes());
+        mix(acc, bytemuck::cast_slice(layer.fg));
+        mix(acc, &(layer.texts.len() as u64).to_le_bytes());
+        for t in layer.texts {
+            mix(acc, &t.x.to_bits().to_le_bytes());
+            mix(acc, &t.y.to_bits().to_le_bytes());
+            mix(acc, bytemuck::cast_slice(&t.clip));
+            mix(acc, bytemuck::cast_slice(&t.color));
+            mix(acc, &t.label.width().to_bits().to_le_bytes());
+            mix(acc, &t.label.line_h().to_bits().to_le_bytes());
+            mix(acc, t.label.text().as_bytes());
+            mix(acc, &[0xff]);
+        }
+    };
+    mix(&mut acc, &w.to_le_bytes());
+    mix(&mut acc, &h.to_le_bytes());
+    mix(&mut acc, bytemuck::cast_slice(&clear));
+    mix(&mut acc, &page_gen.to_le_bytes());
+    if let Some(r) = page_rect {
+        mix(&mut acc, bytemuck::cast_slice(&r));
+    }
+    mix_layer(&mut acc, base);
+    mix_layer(&mut acc, floating);
+    acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene_signature_detects_chrome_and_page_changes() {
+        let mut fs = make_font_system();
+        let mut l1 = Label::new(&mut fs, 12.5);
+        l1.set(&mut fs, "Главная", 1.0);
+        let mut l2 = Label::new(&mut fs, 12.5);
+        l2.set(&mut fs, "Home", 1.0);
+
+        let q1 = [Quad::new([0.0, 0.0, 100.0, 30.0], [0.5, 0.4, 0.8, 1.0], 4.0)];
+        let q2 = [Quad::new([0.0, 0.0, 100.0, 30.0], [0.2, 0.8, 0.4, 1.0], 4.0)];
+        let t1 = [Text { label: &l1, x: 10.0, y: 10.0, clip: [0.0, 0.0, 100.0, 30.0], color: [1.0; 4] }];
+        let t2 = [Text { label: &l2, x: 10.0, y: 10.0, clip: [0.0, 0.0, 100.0, 30.0], color: [1.0; 4] }];
+
+        let base1 = Layer { bg: &q1, texts: &t1, fg: &[] };
+        let base_color = Layer { bg: &q2, texts: &t1, fg: &[] };
+        let base_lang = Layer { bg: &q1, texts: &t2, fg: &[] };
+        let empty = Layer::default();
+        let pr = Some([5.0, 82.0, 1270.0, 713.0]);
+
+        let s0 = scene_signature(1280, 800, [0.1; 4], &base1, &empty, pr, 1);
+        assert_eq!(s0, scene_signature(1280, 800, [0.1; 4], &base1, &empty, pr, 1));
+        assert_ne!(s0, scene_signature(1280, 800, [0.1; 4], &base_color, &empty, pr, 1));
+        assert_ne!(s0, scene_signature(1280, 800, [0.1; 4], &base_lang, &empty, pr, 1));
+        assert_ne!(s0, scene_signature(1280, 800, [0.1; 4], &base1, &base1, pr, 1));
+        assert_ne!(s0, scene_signature(1280, 800, [0.1; 4], &base1, &empty, pr, 2));
+        assert_ne!(s0, scene_signature(1280, 800, [0.1; 4], &base1, &empty, Some([0.0, 82.0, 1280.0, 718.0]), 1));
     }
 }
