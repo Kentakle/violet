@@ -865,7 +865,7 @@ fn find_eocd(data: &[u8]) -> Option<usize> {
     }
 }
 
-fn extract_zip(data: &[u8], dest: &Path, lang: Lang) -> Result<(), String> {
+pub(crate) fn extract_zip(data: &[u8], dest: &Path, lang: Lang) -> Result<(), String> {
     let bad_zip = lang.pick("Повреждённый ZIP", "Corrupted ZIP");
     let bad_zip64 = lang.pick("Повреждённый ZIP64", "Corrupted ZIP64");
     let eocd = find_eocd(data).ok_or_else(|| {

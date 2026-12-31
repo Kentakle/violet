@@ -494,6 +494,14 @@ pub struct Settings {
     // ── Горячие клавиши ──
     /// Пользовательские сочетания клавиш (в `settings.ini` пишутся только отличия от умолчаний)
     pub hotkeys: HotkeyBindings,
+
+    // ── О браузере ──
+    /// Проверять наличие обновлений на GitHub при запуске браузера
+    pub check_updates_on_startup: bool,
+    /// Показывать всплывающее окно при обнаружении новой версии (если выключено — только в параметрах)
+    pub update_popup: bool,
+    /// Версия обновления, для которой пользователь нажал «Пропустить это обновление» (например, "0.4.0")
+    pub skipped_update_version: String,
 }
 
 impl Default for Settings {
@@ -535,6 +543,9 @@ impl Default for Settings {
             tab_menu_items: TabMenuItem::DEFAULTS.to_vec(),
             tab_menu_style: ContextMenuStyle::default(),
             hotkeys: HotkeyBindings::defaults(),
+            check_updates_on_startup: true,
+            update_popup: true,
+            skipped_update_version: String::new(),
         }
     }
 }
@@ -739,6 +750,9 @@ impl Settings {
                 "tab_menu_icons" => s.tab_menu_style.show_icons = v != "false",
                 "tab_menu_shortcuts" => s.tab_menu_style.show_shortcuts = v != "false",
                 "tab_menu_dividers" => s.tab_menu_style.show_dividers = v != "false",
+                "check_updates_on_startup" => s.check_updates_on_startup = v != "false",
+                "update_popup" => s.update_popup = v != "false",
+                "skipped_update_version" => s.skipped_update_version = v.trim().to_string(),
                 _ => {}
             }
         }
@@ -792,7 +806,9 @@ impl Settings {
              tab_menu_radius = {}\n\
              tab_menu_icons = {}\n\
              tab_menu_shortcuts = {}\n\
-             tab_menu_dividers = {}\n",
+             tab_menu_dividers = {}\n\
+             check_updates_on_startup = {}\n\
+             update_popup = {}\n",
             self.search.key(),
             self.lang.key(),
             self.remember_minutes,
@@ -835,7 +851,14 @@ impl Settings {
             self.tab_menu_style.show_icons,
             self.tab_menu_style.show_shortcuts,
             self.tab_menu_style.show_dividers,
+            self.check_updates_on_startup,
+            self.update_popup,
         );
+        if !self.skipped_update_version.trim().is_empty() {
+            out.push_str("skipped_update_version = ");
+            out.push_str(self.skipped_update_version.trim());
+            out.push('\n');
+        }
         for (action_key, value) in self.hotkeys.serialize_overrides() {
             out.push_str("hotkey.");
             out.push_str(action_key);
@@ -1260,5 +1283,28 @@ mod tests {
         assert_eq!(clamped.page_menu_mode, PageMenuMode::Violet);
         assert_eq!(clamped.page_menu_style.density, ContextMenuDensity::Normal);
         assert!(clamped.tab_menu_items.is_empty());
+    }
+
+    #[test]
+    fn update_settings_roundtrip_and_preserve_legacy_defaults() {
+        let mut s = Settings::default();
+        assert!(s.check_updates_on_startup);
+        assert!(s.update_popup);
+        assert!(s.skipped_update_version.is_empty());
+        assert!(!s.serialize().contains("skipped_update_version"));
+
+        s.check_updates_on_startup = false;
+        s.update_popup = false;
+        s.skipped_update_version = "0.4.0".into();
+        let ini = s.serialize();
+        let loaded = Settings::parse(&ini);
+        assert!(!loaded.check_updates_on_startup);
+        assert!(!loaded.update_popup);
+        assert_eq!(loaded.skipped_update_version, "0.4.0");
+
+        let legacy = Settings::parse("search = google\n");
+        assert!(legacy.check_updates_on_startup);
+        assert!(legacy.update_popup);
+        assert!(legacy.skipped_update_version.is_empty());
     }
 }

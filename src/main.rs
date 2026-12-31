@@ -28,12 +28,15 @@ mod settings_ui;
 mod site_permissions;
 mod speed_dial;
 mod theme;
+mod update_ui;
+mod updater;
 mod win_hello;
 mod window_state;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use browser::{Browser, Btn, Hit, MiddleAction, SiteIconKind};
@@ -67,6 +70,8 @@ use settings::{
 use settings_ui::{DragTarget, Field, Section, SettingsUi, UiHit};
 use site_permissions::{ConnectionSecurity, PermState, SitePermEvent, SitePermission, SitePermissions};
 use speed_dial::{FaviconCache, HomeUnlocked, OpenTabHint, PinAction, PinStatus, SpeedDialStore, TileAccent};
+use update_ui::{UpdateHit, UpdateUi, UpdateUiAction};
+use updater::{CheckOrigin, CheckOutcome, UpdateEvent, UpdatePhase, UpdateState};
 use win_hello::{HelloAvailability, VerifyOutcome};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -116,6 +121,8 @@ enum UserEvent {
     SitePerm(SitePermEvent),
     /// Запрос контекстного меню внутри страницы от WebView2
     PageContextMenu(PageContextMenuRequest),
+    /// Асинхронные события проверки и загрузки обновлений из GitHub Releases
+    Update(UpdateEvent),
     /// Асинхронно снятый и декодированный кадр активной страницы для живого фона меню
     PageCaptured { generation: u64, tab_id: u64, seq: u64, frame: Option<capture::PageFrame> },
     /// Окно погасло — выходим. Через событие: exit() вне обработчика сообщений
@@ -139,6 +146,7 @@ enum OverlayKind {
     Cookies,
     PageInfo,
     ContextMenu,
+    UpdatePopup,
 }
 
 impl From<panel::MenuKind> for OverlayKind {
@@ -177,6 +185,10 @@ struct State {
     /// чтобы не переключаться на эту вкладку и не менять адресную строку.
     page_info_tab: Option<u64>,
     context_menu_ui: ContextMenuUi,
+    update_state: UpdateState,
+    update_ui: UpdateUi,
+    update_cancel: Option<Arc<AtomicBool>>,
+    pending_update_popup: bool,
     speed_dial: SpeedDialStore,
     favicons: FaviconCache,
     home_ipc_token: String,
@@ -251,6 +263,7 @@ struct State {
 }
 
 fn main() {
+    updater::handle_startup_post_update();
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
     let proxy = event_loop.create_proxy();
     let mut app = App { proxy, st: None };
@@ -329,6 +342,10 @@ impl ApplicationHandler<UserEvent> for App {
             page_info_ui: PageInfoUi::new(),
             page_info_tab: None,
             context_menu_ui: ContextMenuUi::new(),
+            update_state: UpdateState::default(),
+            update_ui: UpdateUi::new(),
+            update_cancel: None,
+            pending_update_popup: false,
             speed_dial,
             favicons,
             home_ipc_token: speed_dial::generate_ipc_token(),
@@ -386,6 +403,9 @@ impl ApplicationHandler<UserEvent> for App {
         st.refresh_extensions();
         st.refresh_win_hello();
         st.refresh_favicons_on_startup();
+        if st.settings.check_updates_on_startup {
+            st.start_update_check(CheckOrigin::Startup);
+        }
         st.frame();
         self.st = Some(st);
     }
@@ -412,6 +432,9 @@ impl ApplicationHandler<UserEvent> for App {
             // Завершаем все отложенные запросы разрешений и контекстного меню, чтобы WebView2 не завис при закрытии
             site_permissions::cancel_all_pending_deferrals();
             context_menu::cancel_pending_page_menu();
+            if let Some(cancel) = st.update_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
             // Немедленно очищаем секреты менеджера паролей из RAM и буфера обмена
             st.passwords.clear_clipboard_now();
             st.passwords.lock();
@@ -574,6 +597,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Cookies(ev) => st.handle_cookie_event(ev),
             UserEvent::SitePerm(ev) => st.handle_site_perm_event(ev),
             UserEvent::PageContextMenu(req) => st.handle_page_context_menu(req),
+            UserEvent::Update(ev) => st.handle_update_event(ev),
             UserEvent::PageCaptured { generation, tab_id, seq, frame } => {
                 st.handle_page_captured(generation, tab_id, seq, frame);
             }
@@ -790,6 +814,16 @@ impl State {
             Some(OverlayKind::ContextMenu) => {
                 self.context_menu_ui.update(&mut self.fonts, self.scale, dt, self.browser.size)
             }
+            Some(OverlayKind::UpdatePopup) => {
+                self.update_ui.update(
+                    &mut self.fonts,
+                    self.scale,
+                    dt,
+                    &self.update_state,
+                    self.settings.lang,
+                    self.browser.size,
+                )
+            }
             None => false,
         };
         let fade_busy = self.step_fade();
@@ -807,6 +841,7 @@ impl State {
             Some(OverlayKind::Cookies) => self.cookies_ui.finished_closing(),
             Some(OverlayKind::PageInfo) => self.page_info_ui.finished_closing(),
             Some(OverlayKind::ContextMenu) => self.context_menu_ui.finished_closing(),
+            Some(OverlayKind::UpdatePopup) => self.update_ui.finished_closing(),
             None => false,
         };
         if closed {
@@ -827,6 +862,9 @@ impl State {
                         context_menu::complete_page_menu(req_id, None);
                     }
                     self.context_menu_ui.snap_closed();
+                }
+                Some(OverlayKind::UpdatePopup) => {
+                    self.update_ui.snap_closed();
                 }
                 None => {}
             }
@@ -862,6 +900,9 @@ impl State {
             self.update_hover();
             if !matches!(was, Some(OverlayKind::PageInfo | OverlayKind::ContextMenu)) {
                 self.maybe_present_pending_permission();
+            }
+            if !matches!(was, Some(OverlayKind::UpdatePopup)) {
+                self.maybe_present_update_popup();
             }
         }
 
@@ -959,6 +1000,16 @@ impl State {
                     bounds,
                 })
             }
+            Some(OverlayKind::UpdatePopup) => {
+                let bounds = self.update_ui.build(&mut self.obg, &mut otexts);
+                Some(gfx::Overlay {
+                    blur: 0.0,
+                    dim: [0.0; 4],
+                    layer: gfx::Layer { bg: &self.obg, texts: &otexts, fg: &[] },
+                    alpha: self.update_ui.alpha(),
+                    bounds,
+                })
+            }
             None => None,
         };
         // Место страницы в физических пикселях — с тем же округлением, что и у самой страницы
@@ -1004,6 +1055,7 @@ impl State {
             self.window.focus_window();
             self.fade = Some((Instant::now(), true));
             self.maybe_present_pending_permission();
+            self.maybe_present_update_popup();
             self.window.request_redraw();
         }
     }
@@ -1017,6 +1069,9 @@ impl State {
         self.closing = true;
         site_permissions::cancel_all_pending_deferrals();
         context_menu::cancel_pending_page_menu();
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         if self.settings.clear_history_on_exit {
             self.history.clear_all();
             if let Some(wv) = self.any_webview() {
@@ -1565,6 +1620,7 @@ impl State {
             Some(OverlayKind::Cookies) => self.cookies_ui.is_open(),
             Some(OverlayKind::PageInfo) => self.page_info_ui.is_open(),
             Some(OverlayKind::ContextMenu) => self.context_menu_ui.is_open(),
+            Some(OverlayKind::UpdatePopup) => self.update_ui.is_open(),
             None => false,
         }
     }
@@ -1640,8 +1696,17 @@ impl State {
                         self.context_menu_ui.snap_closed();
                         0.0
                     }
+                    OverlayKind::UpdatePopup => {
+                        self.update_ui.close();
+                        self.update_ui.snap_closed();
+                        0.0
+                    }
                 };
-                Some(if matches!(kind, OverlayKind::PageInfo | OverlayKind::ContextMenu) { 0.0 } else { v })
+                Some(if matches!(kind, OverlayKind::PageInfo | OverlayKind::ContextMenu | OverlayKind::UpdatePopup) {
+                    0.0
+                } else {
+                    v
+                })
             }
             _ => None,
         };
@@ -1726,6 +1791,7 @@ impl State {
                 OverlayKind::Cookies => self.cookies_ui.close(),
                 OverlayKind::PageInfo => self.page_info_ui.close(),
                 OverlayKind::ContextMenu => self.close_context_menu(),
+                OverlayKind::UpdatePopup => self.update_ui.close(),
             }
             self.window.request_redraw();
             return;
@@ -1777,7 +1843,7 @@ impl State {
                 self.refresh_site_permissions();
                 self.refresh_cookies();
             }
-            OverlayKind::ContextMenu => {}
+            OverlayKind::ContextMenu | OverlayKind::UpdatePopup => {}
         }
         self.finish_overlay_transition(kind, handoff);
     }
@@ -1844,6 +1910,204 @@ impl State {
         self.settings.autostart = autostart::is_enabled();
         self.ui.open_context_menu_settings(scope, prev_show);
         self.finish_overlay_transition(OverlayKind::Settings, handoff);
+    }
+
+    /// Открывает «Параметры → О браузере» (настройки и ручная проверка обновлений).
+    fn open_about_settings(&mut self) {
+        self.pending_update_popup = false;
+        self.update_state.popup_dismissed_session = true;
+        let (prev_show, handoff) = self.begin_overlay_transition(OverlayKind::Settings);
+        self.settings.autostart = autostart::is_enabled();
+        self.ui.open_section(Section::About, prev_show);
+        self.finish_overlay_transition(OverlayKind::Settings, handoff);
+    }
+
+    // ─────────── Обновления (GitHub Releases) ───────────
+
+    fn sync_update_ui_state(&mut self) {
+        self.ui.set_update_state(self.update_state.clone());
+    }
+
+    fn start_update_check(&mut self, origin: CheckOrigin) {
+        if self.update_state.is_busy() {
+            return;
+        }
+        self.update_state.phase = UpdatePhase::Checking;
+        self.sync_update_ui_state();
+        let lang = self.settings.lang;
+        let proxy = self.proxy.clone();
+        updater::spawn_check(origin, lang, move |ev| {
+            let _ = proxy.send_event(UserEvent::Update(ev));
+        });
+    }
+
+    fn start_update_download(&mut self) {
+        if self.update_state.is_downloading() || self.update_state.is_installing() {
+            return;
+        }
+        let Some(rel) = self.update_state.available.clone() else {
+            return;
+        };
+        self.update_state.phase = UpdatePhase::Downloading { downloaded: 0, total: rel.asset_size };
+        self.sync_update_ui_state();
+        let lang = self.settings.lang;
+        let proxy = self.proxy.clone();
+        let cancel = updater::spawn_download(rel, lang, move |ev| {
+            let _ = proxy.send_event(UserEvent::Update(ev));
+        });
+        self.update_cancel = Some(cancel);
+    }
+
+    fn cancel_update_download(&mut self) {
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if self.update_state.is_downloading() {
+            self.update_state.phase = if self.update_state.available.is_some() {
+                UpdatePhase::Available
+            } else {
+                UpdatePhase::Idle
+            };
+            self.sync_update_ui_state();
+        }
+    }
+
+    fn open_update_popup(&mut self) {
+        if self.overlay == Some(OverlayKind::UpdatePopup) && self.update_ui.is_open() {
+            return;
+        }
+        let (prev_show, handoff) = self.begin_overlay_transition(OverlayKind::UpdatePopup);
+        self.update_ui.open(prev_show);
+        self.finish_overlay_transition(OverlayKind::UpdatePopup, handoff);
+    }
+
+    fn maybe_present_update_popup(&mut self) {
+        if !self.pending_update_popup || !self.shown || self.reveal_at.is_some() || self.closing {
+            return;
+        }
+        if self.overlay.is_some() {
+            return;
+        }
+        self.pending_update_popup = false;
+        if self
+            .update_state
+            .should_show_popup(self.settings.update_popup, &self.settings.skipped_update_version)
+        {
+            self.open_update_popup();
+        }
+    }
+
+    fn run_update_ui_action(&mut self, action: UpdateUiAction) {
+        match action {
+            UpdateUiAction::None => {}
+            UpdateUiAction::Close => {
+                if !self.update_state.is_installing() {
+                    self.update_state.popup_dismissed_session = true;
+                    self.update_ui.close();
+                }
+            }
+            UpdateUiAction::Skip => {
+                if let Some(rel) = &self.update_state.available {
+                    self.settings.skipped_update_version = rel.version_key();
+                    self.settings.save();
+                }
+                self.update_state.popup_dismissed_session = true;
+                self.update_ui.close();
+                self.sync_update_ui_state();
+            }
+            UpdateUiAction::Download => {
+                self.start_update_download();
+            }
+            UpdateUiAction::Cancel => {
+                self.cancel_update_download();
+            }
+            UpdateUiAction::OpenSettings => {
+                self.open_about_settings();
+            }
+        }
+    }
+
+    fn handle_update_event(&mut self, ev: UpdateEvent) {
+        match ev {
+            UpdateEvent::Checked { origin, outcome } => {
+                match outcome {
+                    CheckOutcome::UpToDate => {
+                        self.update_state.available = None;
+                        self.update_state.phase = UpdatePhase::UpToDate;
+                        self.pending_update_popup = false;
+                    }
+                    CheckOutcome::Available(rel) => {
+                        self.update_state.available = Some(rel);
+                        self.update_state.phase = UpdatePhase::Available;
+                        if origin == CheckOrigin::Startup
+                            && self
+                                .update_state
+                                .should_show_popup(self.settings.update_popup, &self.settings.skipped_update_version)
+                        {
+                            self.pending_update_popup = true;
+                            self.maybe_present_update_popup();
+                        }
+                    }
+                    CheckOutcome::Error(msg) => match origin {
+                        CheckOrigin::Manual => {
+                            self.update_state.phase = UpdatePhase::Error(msg);
+                        }
+                        CheckOrigin::Startup => {
+                            // При старте сетевые сбои не тревожат пользователя красными ошибками
+                            self.update_state.phase = if self.update_state.available.is_some() {
+                                UpdatePhase::Available
+                            } else {
+                                UpdatePhase::Idle
+                            };
+                        }
+                    },
+                }
+                self.sync_update_ui_state();
+            }
+            UpdateEvent::Progress { downloaded, total } => {
+                if self.update_state.is_downloading() {
+                    self.update_state.phase = UpdatePhase::Downloading { downloaded, total };
+                    self.sync_update_ui_state();
+                }
+            }
+            UpdateEvent::Staged { staged_exe, release } => {
+                self.update_cancel = None;
+                self.update_state.phase = UpdatePhase::Installing;
+                self.sync_update_ui_state();
+                if self.settings.skipped_update_version.trim() == release.version_key() {
+                    self.settings.skipped_update_version.clear();
+                }
+                self.settings.save();
+                if let Some(ws) = hwnd_of(&self.window).and_then(window_state::WindowState::capture) {
+                    ws.save();
+                }
+                self.save_session();
+                self.history.flush_if_dirty();
+                match updater::apply_staged_and_relaunch(&staged_exe, self.settings.lang) {
+                    Ok(()) => {
+                        self.begin_close();
+                    }
+                    Err(msg) => {
+                        self.update_state.phase = UpdatePhase::Error(msg);
+                        self.sync_update_ui_state();
+                    }
+                }
+            }
+            UpdateEvent::Cancelled => {
+                self.update_cancel = None;
+                self.update_state.phase = if self.update_state.available.is_some() {
+                    UpdatePhase::Available
+                } else {
+                    UpdatePhase::Idle
+                };
+                self.sync_update_ui_state();
+            }
+            UpdateEvent::DownloadFailed(msg) => {
+                self.update_cancel = None;
+                self.update_state.phase = UpdatePhase::Error(msg);
+                self.sync_update_ui_state();
+            }
+        }
     }
 
     fn sync_page_menu_config(&self) {
@@ -2820,6 +3084,9 @@ impl State {
             UiHit::Section(i) => {
                 self.ui.set_query("");
                 self.ui.select_section(i);
+                if Section::from_index(i) == Section::About {
+                    self.pending_update_popup = false;
+                }
                 return;
             }
             UiHit::ClearSearch => {
@@ -2969,6 +3236,24 @@ impl State {
             UiHit::Button(Field::ManagePasswords) => {
                 self.open_or_toggle_overlay(OverlayKind::Passwords, true);
                 return;
+            }
+            UiHit::Button(Field::CheckUpdates) => {
+                self.start_update_check(CheckOrigin::Manual);
+                return;
+            }
+            UiHit::UpdateInstall => {
+                self.start_update_download();
+                return;
+            }
+            UiHit::UpdateCancel => {
+                self.cancel_update_download();
+                return;
+            }
+            UiHit::Toggle(Field::CheckUpdatesOnStartup) => {
+                s.check_updates_on_startup = !s.check_updates_on_startup;
+            }
+            UiHit::Toggle(Field::UpdatePopup) => {
+                s.update_popup = !s.update_popup;
             }
             UiHit::Choice(Field::PageMenuMode, i) => {
                 s.page_menu_mode = PageMenuMode::ALL[i.min(PageMenuMode::ALL.len() - 1)];
@@ -5036,6 +5321,7 @@ impl State {
             Some(OverlayKind::Cookies) => self.cookies_ui.scroll_at(p, -dy),
             Some(OverlayKind::PageInfo) => self.page_info_ui.scroll_at(p, -dy),
             Some(OverlayKind::ContextMenu) => self.context_menu_ui.scroll_at(p, -dy),
+            Some(OverlayKind::UpdatePopup) => false,
             None => return,
         };
         if scrolled {
@@ -6032,6 +6318,16 @@ impl State {
                 }
                 return;
             }
+            Some(OverlayKind::UpdatePopup) => {
+                let hit = self.update_ui.hit(self.cursor);
+                if hit != self.update_ui.hover() {
+                    self.update_ui.set_hover(hit);
+                    let icon = if hit.clickable() { CursorIcon::Pointer } else { CursorIcon::Default };
+                    self.window.set_cursor(icon);
+                    self.window.request_redraw();
+                }
+                return;
+            }
             None => {}
         }
         if let Some(drag_id) = self.browser.dragging_tab_id() {
@@ -6260,6 +6556,30 @@ impl State {
                             _ if on_toolbar_strip => self.open_toolbar_settings(),
                             _ => self.close_context_menu(),
                         }
+                    }
+                    _ => {}
+                }
+                self.window.request_redraw();
+                return;
+            }
+            Some(OverlayKind::UpdatePopup) => {
+                let hit = self.update_ui.hit(self.cursor);
+                match (button, state) {
+                    (MouseButton::Left, ElementState::Pressed) => match hit {
+                        UpdateHit::Outside => {
+                            if !self.update_state.is_installing() {
+                                self.update_state.popup_dismissed_session = true;
+                                self.update_ui.close();
+                            }
+                        }
+                        h if h.clickable() => self.update_ui.set_pressed(Some(h)),
+                        _ => {}
+                    },
+                    (MouseButton::Left, ElementState::Released)
+                        if self.update_ui.take_pressed() == Some(hit) =>
+                    {
+                        let action = self.update_ui.action_for_hit(hit);
+                        self.run_update_ui_action(action);
                     }
                     _ => {}
                 }
@@ -6526,6 +6846,21 @@ impl State {
                                 if let Some(action) = self.context_menu_ui.activate_selected() {
                                     self.run_context_menu_action(action);
                                 }
+                            }
+                            _ => {}
+                        }
+                        self.window.request_redraw();
+                    }
+                    OverlayKind::UpdatePopup if self.update_ui.is_open() => {
+                        match code {
+                            KeyCode::Escape if !self.update_state.is_installing() => {
+                                self.update_state.popup_dismissed_session = true;
+                                self.update_ui.close();
+                            }
+                            KeyCode::Enter | KeyCode::NumpadEnter
+                                if !self.update_state.is_busy() && self.update_state.available.is_some() =>
+                            {
+                                self.start_update_download();
                             }
                             _ => {}
                         }

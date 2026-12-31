@@ -32,6 +32,7 @@ use crate::settings::{
     TrackingPrevention, VAULT_LOCK_MAX, settings_panel_max_height,
 };
 use crate::theme::{self, Rgba, mix, with_alpha};
+use crate::updater::{CURRENT_VERSION, UpdatePhase, UpdateState, format_bytes};
 
 const ICON_ADD: &str = "\u{E710}";
 const ICON_RESET: &str = "\u{E7A7}";
@@ -45,6 +46,11 @@ const ICON_BACK: &str = "\u{E72B}";
 const ICON_FWD: &str = "\u{E72A}";
 const ICON_RELOAD: &str = "\u{E72C}";
 const ICON_LOCK: &str = "\u{E72E}";
+const ICON_DOWNLOAD: &str = "\u{E896}";
+const ICON_WARN: &str = "\u{E7BA}";
+
+const GOOD_GREEN: Rgba = [0.40, 0.84, 0.58, 1.0];
+const ERR_RED: Rgba = [0.96, 0.42, 0.48, 1.0];
 
 /// Разделы бокового меню параметров (порядок зафиксирован в правилах `AGENTS.md`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,16 +61,18 @@ pub enum Section {
     Privacy,
     ContextMenu,
     Hotkeys,
+    About,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 7] = [
         Section::General,
         Section::Appearance,
         Section::Performance,
         Section::Privacy,
         Section::ContextMenu,
         Section::Hotkeys,
+        Section::About,
     ];
 
     pub const fn title(self, lang: Lang) -> &'static str {
@@ -75,10 +83,11 @@ impl Section {
             Section::Privacy => lang.pick("Приватность", "Privacy"),
             Section::ContextMenu => lang.pick("Контекстное меню", "Context menu"),
             Section::Hotkeys => lang.pick("Горячие клавиши", "Shortcuts"),
+            Section::About => lang.pick("О браузере", "About"),
         }
     }
 
-    pub const fn titles(lang: Lang) -> [&'static str; 6] {
+    pub const fn titles(lang: Lang) -> [&'static str; 7] {
         [
             Section::General.title(lang),
             Section::Appearance.title(lang),
@@ -86,6 +95,7 @@ impl Section {
             Section::Privacy.title(lang),
             Section::ContextMenu.title(lang),
             Section::Hotkeys.title(lang),
+            Section::About.title(lang),
         ]
     }
 
@@ -160,11 +170,15 @@ pub enum Field {
     TabMenuIcons,
     TabMenuShortcuts,
     TabMenuDividers,
+    // О браузере
+    CheckUpdates,
+    CheckUpdatesOnStartup,
+    UpdatePopup,
 }
 
 impl Field {
     #[cfg(test)]
-    const ALL: [Field; 48] = [
+    const ALL: [Field; 51] = [
         Field::Search,
         Field::RestoreTabs,
         Field::Autostart,
@@ -213,6 +227,9 @@ impl Field {
         Field::TabMenuIcons,
         Field::TabMenuShortcuts,
         Field::TabMenuDividers,
+        Field::CheckUpdates,
+        Field::CheckUpdatesOnStartup,
+        Field::UpdatePopup,
     ];
 }
 
@@ -264,6 +281,10 @@ pub enum UiHit {
     /// Сбросить состав и порядок пунктов к умолчанию
     ContextMenuReset(ContextMenuScope),
     Button(Field),
+    /// Запустить загрузку и установку доступного обновления
+    UpdateInstall,
+    /// Отменить активную загрузку обновления
+    UpdateCancel,
     /// Клик по сочетанию клавиш (или по «Не назначено» при slot = None) — начать запись
     HotkeySlot(Action, Option<usize>),
     /// Кнопка «+» — добавить второе сочетание для действия
@@ -316,6 +337,8 @@ enum Ctl {
     ContextMenuItems { field: Field, scope: ContextMenuScope },
     /// Кнопка действия (например, открыть менеджер cookie)
     Button(Field, &'static str),
+    /// Статус версии и кнопки проверки / установки обновлений из GitHub Releases
+    UpdateControl(Field),
     /// Редактируемые сочетания клавиш действия
     Keys { action: Action, bindings: Vec<KeyCombo>, is_default: bool },
 }
@@ -332,7 +355,8 @@ impl Ctl {
             | Ctl::Color { field: f, .. }
             | Ctl::ToolbarButtons { field: f, .. }
             | Ctl::ContextMenuItems { field: f, .. }
-            | Ctl::Button(f, _) => Some(*f),
+            | Ctl::Button(f, _)
+            | Ctl::UpdateControl(f) => Some(*f),
             Ctl::Keys { .. } => None,
         }
     }
@@ -1317,6 +1341,45 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                 (!rows.is_empty()).then(|| Group::new(g.title(lang), rows))
             })
             .collect(),
+        Section::About => vec![Group::new(
+            lang.pick("Обновления", "Updates"),
+            vec![
+                Row::new(
+                    lang.pick("Версия Violet", "Violet version"),
+                    Some(format!("v{CURRENT_VERSION} · GitHub Releases")),
+                    Ctl::UpdateControl(Field::CheckUpdates),
+                )
+                .with_keywords(
+                    "обновление обновления версия гит гитхаб проверить загрузить установить релиз update updates version git github release check download install about",
+                ),
+                Row::new(
+                    lang.pick("Проверять при запуске", "Check on startup"),
+                    Some(
+                        lang.pick(
+                            "Автоматически искать новые релизы на GitHub при старте",
+                            "Automatically check GitHub Releases when Violet starts",
+                        )
+                        .into(),
+                    ),
+                    Ctl::Toggle(Field::CheckUpdatesOnStartup, s.check_updates_on_startup),
+                )
+                .with_keywords("обновление автопроверка запуск старт гит github update startup auto check"),
+                Row::new(
+                    lang.pick("Всплывающее окно обновлений", "Update popup window"),
+                    Some(
+                        lang.pick(
+                            "Показывать окно о новой версии (иначе только в параметрах)",
+                            "Show prompt on new version (otherwise only in Settings)",
+                        )
+                        .into(),
+                    ),
+                    Ctl::Toggle(Field::UpdatePopup, s.update_popup),
+                )
+                .with_keywords(
+                    "всплывающее контекстное окно уведомление обновление пропустить popup prompt notification dialog update",
+                ),
+            ],
+        )],
     }
 }
 
@@ -1440,7 +1503,13 @@ fn row_head_h(row: &Row) -> f32 {
     if row.sub.is_some() { 64.0 } else { 42.0 }
 }
 
-fn row_h(row: &Row, color_picker: Option<Field>, expanded_menus: (bool, bool), inner_w: f32) -> f32 {
+fn row_h(
+    row: &Row,
+    color_picker: Option<Field>,
+    expanded_menus: (bool, bool),
+    update_extra_h: f32,
+    inner_w: f32,
+) -> f32 {
     let base = row_head_h(row);
     match &row.ctl {
         Ctl::Color { field, .. } if color_picker == Some(*field) => base + COLOR_PICKER_EXTRA_H,
@@ -1456,26 +1525,47 @@ fn row_h(row: &Row, color_picker: Option<Field>, expanded_menus: (bool, bool), i
                 base
             }
         }
+        Ctl::UpdateControl(_) => base + update_extra_h,
         _ => base,
     }
 }
 
-fn group_card_h(group: &Group, color_picker: Option<Field>, expanded_menus: (bool, bool), inner_w: f32) -> f32 {
+fn update_control_extra_h(state: &UpdateState) -> f32 {
+    match state.phase {
+        UpdatePhase::Idle if state.available.is_none() => 0.0,
+        UpdatePhase::Downloading { .. } => 68.0,
+        _ => 46.0,
+    }
+}
+
+fn group_card_h(
+    group: &Group,
+    color_picker: Option<Field>,
+    expanded_menus: (bool, bool),
+    update_extra_h: f32,
+    inner_w: f32,
+) -> f32 {
     group_preview_h(group.preview)
         + group
             .rows
             .iter()
-            .map(|r| row_h(r, color_picker, expanded_menus, inner_w))
+            .map(|r| row_h(r, color_picker, expanded_menus, update_extra_h, inner_w))
             .sum::<f32>()
 }
 
-fn total_groups_h(groups: &[Group], color_picker: Option<Field>, expanded_menus: (bool, bool), inner_w: f32) -> f32 {
+fn total_groups_h(
+    groups: &[Group],
+    color_picker: Option<Field>,
+    expanded_menus: (bool, bool),
+    update_extra_h: f32,
+    inner_w: f32,
+) -> f32 {
     if groups.is_empty() {
         return 0.0;
     }
     let body: f32 = groups
         .iter()
-        .map(|g| GROUP_HEAD_H + group_card_h(g, color_picker, expanded_menus, inner_w))
+        .map(|g| GROUP_HEAD_H + group_card_h(g, color_picker, expanded_menus, update_extra_h, inner_w))
         .sum();
     body + GROUP_GAP * (groups.len().saturating_sub(1) as f32) + LIST_BOTTOM_PAD
 }
@@ -1485,6 +1575,7 @@ fn field_row_range(
     target: Field,
     color_picker: Option<Field>,
     expanded_menus: (bool, bool),
+    update_extra_h: f32,
     inner_w: f32,
 ) -> Option<(f32, f32)> {
     let mut y = 0.0;
@@ -1497,7 +1588,7 @@ fn field_row_range(
         let prev_h = group_preview_h(g.preview);
         y += prev_h;
         for (ri, row) in g.rows.iter().enumerate() {
-            let h = row_h(row, color_picker, expanded_menus, inner_w);
+            let h = row_h(row, color_picker, expanded_menus, update_extra_h, inner_w);
             let matches_target = match &row.ctl {
                 Ctl::Choice(f, _, _)
                 | Ctl::Toggle(f, _)
@@ -1507,7 +1598,8 @@ fn field_row_range(
                 | Ctl::Color { field: f, .. }
                 | Ctl::ToolbarButtons { field: f, .. }
                 | Ctl::ContextMenuItems { field: f, .. }
-                | Ctl::Button(f, _) => *f == target,
+                | Ctl::Button(f, _)
+                | Ctl::UpdateControl(f) => *f == target,
                 Ctl::Keys { .. } => false,
             };
             if matches_target {
@@ -1595,6 +1687,8 @@ pub struct SettingsUi {
     confirm_reset_all: bool,
     /// Плашка уведомления / ошибки под заголовком
     notice: Option<Notice>,
+    /// Текущее состояние проверки и загрузки обновлений (отображается в «О браузере»)
+    update_state: UpdateState,
 }
 
 impl SettingsUi {
@@ -1614,7 +1708,12 @@ impl SettingsUi {
             rec_mods: (false, false, false),
             confirm_reset_all: false,
             notice: None,
+            update_state: UpdateState::default(),
         }
+    }
+
+    pub fn set_update_state(&mut self, state: UpdateState) {
+        self.update_state = state;
     }
 
     pub fn is_open(&self) -> bool {
@@ -2046,6 +2145,10 @@ impl SettingsUi {
         };
 
         let sections = Section::titles(lang);
+        let mut badges = [0usize; Section::ALL.len()];
+        if self.update_state.has_available() {
+            badges[Section::ALL.len() - 1] = 1;
+        }
         let hint = settings_close_hint(st);
         let cfg = ChromeCfg {
             current: MenuKind::Settings,
@@ -2054,7 +2157,7 @@ impl SettingsUi {
             search_placeholder: lang.pick("Поиск параметров", "Search settings"),
             search_results_title: i18n::search_results_title(lang),
             sections: &sections,
-            badges: None,
+            badges: Some(&badges),
             hint: &hint,
             outside: UiHit::Outside,
             panel: UiHit::Panel,
@@ -2154,10 +2257,12 @@ impl SettingsUi {
         let inner_w = (g.cw - 2.0 * CARD_PAD).max(80.0);
         let color_picker = self.color_picker;
         let expanded_menus = (self.page_menu_expanded, self.tab_menu_expanded);
-        let total = total_groups_h(&groups, color_picker, expanded_menus, inner_w);
+        let update_extra_h = update_control_extra_h(&self.update_state);
+        let total = total_groups_h(&groups, color_picker, expanded_menus, update_extra_h, inner_w);
         let lg = self.p.setup_list(&mut l, &g, list_top, total, dt);
         if let Some((target, snap)) = self.pending_reveal_field.take()
-            && let Some((top, bot)) = field_row_range(&groups, target, color_picker, expanded_menus, inner_w)
+            && let Some((top, bot)) =
+                field_row_range(&groups, target, color_picker, expanded_menus, update_extra_h, inner_w)
         {
             let view_h = (lg.bottom - lg.first_y).max(0.0);
             let need = if bot - top > view_h {
@@ -2196,7 +2301,7 @@ impl SettingsUi {
             if gi > 0 {
                 y += GROUP_GAP;
             }
-            let card_h = group_card_h(&group, color_picker, expanded_menus, inner_w);
+            let card_h = group_card_h(&group, color_picker, expanded_menus, update_extra_h, inner_w);
             let group_h = GROUP_HEAD_H + card_h;
             if y >= lg.bottom {
                 break;
@@ -2290,7 +2395,7 @@ impl SettingsUi {
             }
             for (ri, row) in group.rows.into_iter().enumerate() {
                 let head_h = row_head_h(&row);
-                let h = row_h(&row, color_picker, expanded_menus, inner_w);
+                let h = row_h(&row, color_picker, expanded_menus, update_extra_h, inner_w);
                 if ry >= lg.bottom {
                     break;
                 }
@@ -3474,6 +3579,285 @@ impl SettingsUi {
                         l.hit(cut([bx, by, bw, bh]), hit);
                         bx
                     }
+                    Ctl::UpdateControl(field) => {
+                        let fid = field_id(field);
+                        let ust = self.update_state.clone();
+                        let bh = 30.0;
+                        let by = mid - bh * 0.5;
+                        let left_x = match &ust.phase {
+                            UpdatePhase::Checking => {
+                                let lbl = self.p.label(fs, lang.pick("Проверка…", "Checking…"), 12.5, false);
+                                let bw = (self.p.text_w(lbl) + 24.0).max(94.0);
+                                let bx = inner_right - bw;
+                                let ba = l.pin(rr, ra, bx, by);
+                                let b_br = l.pin(rr, ba, inner_right, by + bh);
+                                l.quad(
+                                    fill(Place::new([bx, by, bw, bh], ba).far(b_br, b_br), fa(theme::FIELD_BG), 8.0)
+                                        .border(1.0, fa(CARD_BORDER)),
+                                );
+                                l.text(lbl, ba, (bx + bw * 0.5, mid), 0.5, lg.clip, fa(theme::TEXT_DIM));
+                                bx
+                            }
+                            UpdatePhase::Downloading { .. } => {
+                                let hit = UiHit::UpdateCancel;
+                                let lbl = self.p.label(fs, lang.pick("Отмена", "Cancel"), 12.5, false);
+                                let bw = (self.p.text_w(lbl) + 28.0).max(84.0);
+                                let bx = inner_right - bw;
+                                let ba = l.pin(rr, ra, bx, by);
+                                let b_br = l.pin(rr, ba, inner_right, by + bh);
+                                let hv = self.p.hover_anim(anim_id(19, fid, 2), hit, dt);
+                                let bg = mix(theme::FIELD_BG, theme::TAB_HOVER, hv);
+                                let brd = mix(CARD_BORDER, with_alpha(theme::ACCENT_DIM, 0.85), hv);
+                                l.quad(
+                                    fill(Place::new([bx, by, bw, bh], ba).far(b_br, b_br), fa(bg), 8.0)
+                                        .border(1.0, fa(brd)),
+                                );
+                                l.text(lbl, ba, (bx + bw * 0.5, mid), 0.5, lg.clip, fa(mix(theme::TEXT_DIM, theme::TEXT, hv)));
+                                l.hit(cut([bx, by, bw, bh]), hit);
+                                bx
+                            }
+                            UpdatePhase::Installing => {
+                                let lbl = self.p.label(fs, lang.pick("Установка…", "Installing…"), 12.5, false);
+                                let bw = (self.p.text_w(lbl) + 24.0).max(98.0);
+                                let bx = inner_right - bw;
+                                let ba = l.pin(rr, ra, bx, by);
+                                let b_br = l.pin(rr, ba, inner_right, by + bh);
+                                l.quad(
+                                    fill(
+                                        Place::new([bx, by, bw, bh], ba).far(b_br, b_br),
+                                        fa(with_alpha(theme::ACCENT_DIM, 0.45)),
+                                        8.0,
+                                    )
+                                    .border(1.0, fa(with_alpha(theme::ACCENT, 0.42))),
+                                );
+                                l.text(lbl, ba, (bx + bw * 0.5, mid), 0.5, lg.clip, fa(theme::TEXT));
+                                bx
+                            }
+                            _ => {
+                                // Если обновление найдено (даже если всплывающее окно было отклонено или выключено) —
+                                // справа всегда доступна акцентная кнопка «Обновить»
+                                let mut cur_right = inner_right;
+                                if ust.available.is_some() {
+                                    let hit = UiHit::UpdateInstall;
+                                    let lbl = self.p.label(fs, lang.pick("Обновить", "Update"), 12.5, true);
+                                    let bw = (self.p.text_w(lbl) + 26.0).max(88.0);
+                                    let bx = cur_right - bw;
+                                    let ba = l.pin(rr, ra, bx, by);
+                                    let b_br = l.pin(rr, ba, cur_right, by + bh);
+                                    let hv = self.p.hover_anim(anim_id(19, fid, 1), hit, dt);
+                                    let bg = mix(
+                                        with_alpha(theme::ACCENT_DIM, 0.62),
+                                        with_alpha(theme::ACCENT_DIM, 0.96),
+                                        hv,
+                                    );
+                                    let brd =
+                                        mix(with_alpha(theme::ACCENT, 0.45), with_alpha(theme::ACCENT, 0.85), hv);
+                                    l.quad(
+                                        fill(Place::new([bx, by, bw, bh], ba).far(b_br, b_br), fa(bg), 8.0)
+                                            .border(1.0, fa(brd)),
+                                    );
+                                    l.text(
+                                        lbl,
+                                        ba,
+                                        (bx + bw * 0.5, mid),
+                                        0.5,
+                                        lg.clip,
+                                        fa(mix(theme::TEXT, [1.0; 4], hv * 0.35)),
+                                    );
+                                    l.hit(cut([bx, by, bw, bh]), hit);
+                                    cur_right = bx - 8.0;
+                                }
+
+                                // Кнопка ручной проверки «Проверить»
+                                let check_hit = UiHit::Button(field);
+                                let check_txt = if ust.available.is_some() {
+                                    lang.pick("Проверить", "Check")
+                                } else {
+                                    lang.pick("Проверить", "Check now")
+                                };
+                                let cl = self.p.label(fs, check_txt, 12.5, false);
+                                let cw_b = (self.p.text_w(cl) + 24.0).max(84.0);
+                                let cx_b = cur_right - cw_b;
+                                let ca_b = l.pin(rr, ra, cx_b, by);
+                                let cb_br = l.pin(rr, ca_b, cur_right, by + bh);
+                                let chv = self.p.hover_anim(anim_id(19, fid, 0), check_hit, dt);
+                                let (cbg, cbrd, ctc) = if ust.available.is_some() {
+                                    (
+                                        mix(theme::FIELD_BG, theme::TAB_HOVER, chv),
+                                        mix(CARD_BORDER, with_alpha(theme::ACCENT_DIM, 0.85), chv),
+                                        mix(theme::TEXT_DIM, theme::TEXT, chv),
+                                    )
+                                } else {
+                                    (
+                                        mix(with_alpha(theme::ACCENT_DIM, 0.55), with_alpha(theme::ACCENT_DIM, 0.90), chv),
+                                        mix(with_alpha(theme::ACCENT, 0.35), with_alpha(theme::ACCENT, 0.72), chv),
+                                        mix(theme::TEXT, [1.0; 4], chv * 0.35),
+                                    )
+                                };
+                                l.quad(
+                                    fill(Place::new([cx_b, by, cw_b, bh], ca_b).far(cb_br, cb_br), fa(cbg), 8.0)
+                                        .border(1.0, fa(cbrd)),
+                                );
+                                l.text(cl, ca_b, (cx_b + cw_b * 0.5, mid), 0.5, lg.clip, fa(ctc));
+                                l.hit(cut([cx_b, by, cw_b, bh]), check_hit);
+                                cx_b
+                            }
+                        };
+
+                        // Нижняя строка статуса / прогресса (если проверка уже выполнялась или есть доступное обновление)
+                        if update_extra_h > 0.5 {
+                            let box_y = ry + head_h;
+                            let box_h = (update_extra_h - 10.0).max(32.0);
+                            let box_r: R = [inner_x, box_y, inner_w, box_h];
+                            let box_a = l.pin(ra, ra, box_r[0], box_r[1]);
+                            let box_br = l.pin(rr, box_a, inner_right, box_r[1] + box_h);
+
+                            let is_err = matches!(ust.phase, UpdatePhase::Error(_));
+                            let (bg, brd) = if is_err {
+                                (with_alpha(ERR_RED, 0.10), with_alpha(ERR_RED, 0.38))
+                            } else if ust.available.is_some() {
+                                (with_alpha(theme::ACCENT_DIM, 0.18), with_alpha(theme::ACCENT, 0.34))
+                            } else {
+                                (theme::FIELD_BG, CARD_BORDER)
+                            };
+                            l.quad(
+                                fill(Place::new(box_r, box_a).far(box_br, box_br), fa(bg), 8.0)
+                                    .border(1.0, fa(brd)),
+                            );
+
+                            match &ust.phase {
+                                UpdatePhase::Downloading { downloaded, total } => {
+                                    let ver = ust
+                                        .available
+                                        .as_ref()
+                                        .map(|r| r.version.v_string())
+                                        .unwrap_or_default();
+                                    let frac = if *total > 0 {
+                                        (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let smooth = self.p.anim(anim_id(19, fid, 10), frac, NORMAL, dt);
+                                    let left_txt = if *total > 0 {
+                                        let pct = (frac * 100.0).round() as u32;
+                                        match lang {
+                                            Lang::Ru => format!("Загрузка {ver}… {pct}%"),
+                                            Lang::En => format!("Downloading {ver}… {pct}%"),
+                                        }
+                                    } else {
+                                        lang.pick("Подготовка загрузки…", "Preparing download…").into()
+                                    };
+                                    let right_txt = if *total > 0 {
+                                        format!("{} / {}", format_bytes(*downloaded, lang), format_bytes(*total, lang))
+                                    } else if *downloaded > 0 {
+                                        format_bytes(*downloaded, lang)
+                                    } else {
+                                        String::new()
+                                    };
+
+                                    let rl_w = if right_txt.is_empty() {
+                                        0.0
+                                    } else {
+                                        let rl = self.p.label(fs, &right_txt, 11.5, false);
+                                        let w = self.p.text_w(rl);
+                                        let rclip = lg.text_clip(&mut l, inner_right - w - 16.0, w + 8.0, box_br, Some(box_br));
+                                        l.text(rl, box_br, (inner_right - 12.0, box_y + 20.0), 1.0, rclip, fa(theme::TEXT_DIM));
+                                        w + 16.0
+                                    };
+                                    let l_avail = (inner_w - 24.0 - rl_w).max(60.0);
+                                    let ll = ellipsize_label(&mut self.p, fs, &left_txt, 12.0, l_avail);
+                                    let lclip = lg.text_clip(&mut l, inner_x + 12.0, l_avail + 2.0, box_a, None);
+                                    l.text(ll, box_a, (inner_x + 12.0, box_y + 20.0), 0.0, lclip, fa(theme::TEXT));
+
+                                    let track_r: R = [inner_x + 12.0, box_y + 38.0, (inner_w - 24.0).max(40.0), 6.0];
+                                    let ta = l.pin(box_a, box_a, track_r[0], track_r[1]);
+                                    let tb = l.pin(box_br, ta, track_r[0] + track_r[2], track_r[1] + track_r[3]);
+                                    l.quad(fill(Place::new(track_r, ta).far(tb, tb), fa(theme::FIELD_BG), 3.0));
+                                    if smooth > 0.005 {
+                                        let fw = (track_r[2] * smooth).max(6.0).min(track_r[2]);
+                                        let end = l.tween(ta, tb, (fw / track_r[2]).clamp(0.0, 1.0), true);
+                                        l.quad(fill(
+                                            Place::new([track_r[0], track_r[1], fw, track_r[3]], ta).far(end, tb),
+                                            fa(theme::ACCENT),
+                                            3.0,
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    let (icon, icon_col, text_col, msg) = match &ust.phase {
+                                        UpdatePhase::Checking => (
+                                            ICON_RELOAD,
+                                            theme::ACCENT,
+                                            theme::TEXT_DIM,
+                                            lang.pick(
+                                                "Проверка новых релизов на GitHub…",
+                                                "Checking GitHub for new releases…",
+                                            )
+                                            .to_string(),
+                                        ),
+                                        UpdatePhase::UpToDate => (
+                                            ICON_CHECK,
+                                            GOOD_GREEN,
+                                            theme::TEXT,
+                                            match lang {
+                                                Lang::Ru => format!("Установлена последняя версия v{CURRENT_VERSION}"),
+                                                Lang::En => format!("Up to date — v{CURRENT_VERSION}"),
+                                            },
+                                        ),
+                                        UpdatePhase::Installing => (
+                                            ICON_DOWNLOAD,
+                                            theme::ACCENT,
+                                            theme::TEXT,
+                                            lang.pick(
+                                                "Проверка файла и перезапуск Violet…",
+                                                "Verifying package and restarting Violet…",
+                                            )
+                                            .to_string(),
+                                        ),
+                                        UpdatePhase::Error(err) => (
+                                            ICON_WARN,
+                                            ERR_RED,
+                                            [1.0, 0.80, 0.82, 1.0],
+                                            err.clone(),
+                                        ),
+                                        _ => {
+                                            if let Some(rel) = &ust.available {
+                                                let skipped = st.skipped_update_version.trim() == rel.version_key();
+                                                let ver = rel.version.v_string();
+                                                let mut txt = match (lang, skipped) {
+                                                    (Lang::Ru, true) => {
+                                                        format!("Доступна версия {ver} (всплывающее окно пропущено)")
+                                                    }
+                                                    (Lang::Ru, false) => format!("Доступна новая версия {ver}"),
+                                                    (Lang::En, true) => {
+                                                        format!("Version {ver} available (popup skipped)")
+                                                    }
+                                                    (Lang::En, false) => format!("New version {ver} available"),
+                                                };
+                                                if rel.asset_size > 0 && !skipped {
+                                                    txt.push_str(" · ");
+                                                    txt.push_str(&format_bytes(rel.asset_size, lang));
+                                                }
+                                                (ICON_DOWNLOAD, theme::ACCENT, theme::TEXT, txt)
+                                            } else {
+                                                (ICON_CHECK, GOOD_GREEN, theme::TEXT_DIM, String::new())
+                                            }
+                                        }
+                                    };
+                                    let bmid = box_y + box_h * 0.5;
+                                    let il = self.p.label_of(fs, icon, 12.0, Font::Icon);
+                                    let iclip = lg.text_clip(&mut l, inner_x + 6.0, 22.0, box_a, None);
+                                    l.text(il, box_a, (inner_x + 18.0, bmid), 0.5, iclip, fa(icon_col));
+                                    let avail_w = (inner_w - 42.0).max(60.0);
+                                    let ml = ellipsize_label(&mut self.p, fs, &msg, 12.0, avail_w);
+                                    let mclip = lg.text_clip(&mut l, inner_x + 32.0, avail_w + 2.0, box_a, Some(box_br));
+                                    l.text(ml, box_a, (inner_x + 32.0, bmid), 0.0, mclip, fa(text_col));
+                                }
+                            }
+                        }
+
+                        left_x
+                    }
                     Ctl::Keys { action, bindings, is_default } => {
                         let aid = action.index() as u64;
                         let rec_slot = self.recording.filter(|e| e.action == action).map(|e| e.slot);
@@ -3728,6 +4112,30 @@ impl SettingsUi {
     pub fn build<'a>(&'a self, bg: &mut Vec<Quad>, texts: &mut Vec<Text<'a>>) -> [u32; 4] {
         self.p.build(bg, texts)
     }
+}
+
+fn ellipsize_label(p: &mut Panel<UiHit>, fs: &mut FontSystem, text: &str, size: f32, max_w: f32) -> usize {
+    let full = p.label(fs, text, size, false);
+    if p.text_w(full) <= max_w {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut s: String = chars[..mid].iter().collect();
+        s.push('…');
+        let cand = p.label(fs, &s, size, false);
+        if p.text_w(cand) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut s: String = chars[..lo].iter().collect();
+    s.push('…');
+    p.label(fs, &s, size, false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4536,9 +4944,10 @@ mod tests {
 
         // В английском интерфейсе поиск работает по английским названиям разделов и подразделов
         let en = Settings { lang: Lang::En, ..Settings::default() };
-        let startup_en = search_groups("startup", &en);
+        let startup_en = search_groups("startup & session", &en);
         assert_eq!(startup_en.len(), 1);
         assert_eq!(startup_en[0].title, "General · Startup & session");
+        assert!(search_groups("startup", &en).iter().any(|g| g.title == "About · Updates"));
 
         let appearance_en = search_groups("appearance", &en);
         let titles_en: Vec<&str> = appearance_en.iter().map(|g| g.title.as_str()).collect();
@@ -5632,6 +6041,129 @@ mod tests {
                 "every TabMenuItem must be clickable in expanded Tab editor ({lang:?})"
             );
             assert!(seen_tab_moves, "Tab menu reorder buttons must be clickable ({lang:?})");
+        }
+    }
+
+    #[test]
+    fn about_section_exposes_manual_check_update_button_and_popup_toggle() {
+        use crate::updater::{RELEASES_PAGE_URL, ReleaseInfo, Version};
+
+        let mut fs = gfx::make_font_system();
+        let mut ui = SettingsUi::new();
+        let win = (1280.0, 800.0);
+        let rel = ReleaseInfo {
+            version: Version { major: 0, minor: 4, patch: 0 },
+            tag: "v0.4.0".into(),
+            name: "Violet v0.4.0".into(),
+            notes: String::new(),
+            html_url: RELEASES_PAGE_URL.into(),
+            asset_name: "violet.exe".into(),
+            asset_url: "https://github.com/Kentakle/violet/releases/download/v0.4.0/violet.exe".into(),
+            asset_size: 5 * 1024 * 1024,
+            sha256_url: None,
+            expected_sha256: None,
+        };
+
+        for lang in Lang::ALL {
+            let mut s = Settings { lang, ..Settings::default() };
+
+            // Поиск находит все 3 поля раздела «О браузере» на обоих языках
+            for (q, expected) in [
+                (lang.pick("обновление", "update"), Field::CheckUpdates),
+                (lang.pick("при запуске", "on startup"), Field::CheckUpdatesOnStartup),
+                (lang.pick("всплывающее", "popup"), Field::UpdatePopup),
+            ] {
+                let found = search_groups(q, &s);
+                let fields: Vec<Field> = found.iter().flat_map(|g| &g.rows).filter_map(|r| r.ctl.field()).collect();
+                assert!(fields.contains(&expected), "query {q:?} did not find {expected:?} ({lang:?})");
+            }
+
+            // 1. В состоянии Available (даже когда эта версия пропущена во всплывающем окне)
+            //    доступны кнопки «Проверить», «Обновить» и оба переключателя
+            s.skipped_update_version = "0.4.0".into();
+            ui.set_update_state(UpdateState {
+                phase: UpdatePhase::Available,
+                available: Some(rel.clone()),
+                popup_dismissed_session: true,
+            });
+            ui.snap_closed();
+            ui.open_section(Section::About, Some(1.0));
+            ui.update(&mut fs, 1.0, 0.016, &s, win);
+
+            let mut bg = Vec::new();
+            let mut texts = Vec::new();
+            ui.build(&mut bg, &mut texts);
+            for t in &texts {
+                assert!(
+                    t.x + t.label.width() <= t.clip[2] + 1.5,
+                    "text clipped in About Available ({lang:?}): {:?} right={} > clip={}",
+                    t.label.text(),
+                    t.x + t.label.width(),
+                    t.clip[2]
+                );
+            }
+
+            let mut hits = Vec::new();
+            for y in (160..620).step_by(6) {
+                for x in (480..1040).step_by(8) {
+                    let h = ui.hit((x as f32, y as f32));
+                    if h.clickable() && !hits.contains(&h) {
+                        hits.push(h);
+                    }
+                }
+            }
+            assert!(hits.contains(&UiHit::Button(Field::CheckUpdates)), "Check button missing ({lang:?})");
+            assert!(hits.contains(&UiHit::UpdateInstall), "Update button must remain even after skip ({lang:?})");
+            assert!(hits.contains(&UiHit::Toggle(Field::CheckUpdatesOnStartup)), "Startup toggle missing ({lang:?})");
+            assert!(hits.contains(&UiHit::Toggle(Field::UpdatePopup)), "Popup toggle missing ({lang:?})");
+
+            // 2. Во время загрузки отображается прогресс и кнопка «Отмена» без обрезки
+            ui.set_update_state(UpdateState {
+                phase: UpdatePhase::Downloading { downloaded: 2 * 1024 * 1024, total: 5 * 1024 * 1024 },
+                available: Some(rel.clone()),
+                popup_dismissed_session: false,
+            });
+            ui.update(&mut fs, 1.0, 0.016, &s, win);
+            let mut bg = Vec::new();
+            let mut texts = Vec::new();
+            ui.build(&mut bg, &mut texts);
+            for t in &texts {
+                assert!(
+                    t.x + t.label.width() <= t.clip[2] + 1.5,
+                    "text clipped in About Downloading ({lang:?}): {:?} right={} > clip={}",
+                    t.label.text(),
+                    t.x + t.label.width(),
+                    t.clip[2]
+                );
+            }
+            let mut found_cancel = false;
+            for y in (160..340).step_by(6) {
+                for x in (800..1040).step_by(8) {
+                    if ui.hit((x as f32, y as f32)) == UiHit::UpdateCancel {
+                        found_cancel = true;
+                        break;
+                    }
+                }
+            }
+            assert!(found_cancel, "Cancel button missing during download ({lang:?})");
+
+            // 3. При ошибке с уже найденным релизом кнопка «Обновить» остаётся доступной
+            ui.set_update_state(UpdateState {
+                phase: UpdatePhase::Error("Сетевая ошибка".into()),
+                available: Some(rel.clone()),
+                popup_dismissed_session: false,
+            });
+            ui.update(&mut fs, 1.0, 0.016, &s, win);
+            let mut found_retry = false;
+            for y in (160..340).step_by(6) {
+                for x in (800..1040).step_by(8) {
+                    if ui.hit((x as f32, y as f32)) == UiHit::UpdateInstall {
+                        found_retry = true;
+                        break;
+                    }
+                }
+            }
+            assert!(found_retry, "Update button must remain after error ({lang:?})");
         }
     }
 }

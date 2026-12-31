@@ -827,7 +827,7 @@ impl<H: Copy + PartialEq> Panel<H> {
         }
 
         // ── Прокручиваемая область боковой колонки (разделы + переходы в другие окна) ──
-        let item_h = 36.0;
+        let item_h = if cfg.sections.len() >= 7 { 34.0 } else { 36.0 };
         let step = item_h + 2.0;
         let side_top = my + 92.0;
         let side_first_y = my + 98.0;
