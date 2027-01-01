@@ -10,6 +10,8 @@ mod context_menu_ui;
 mod cookies;
 mod cookies_ui;
 mod crypto;
+mod downloads;
+mod downloads_ui;
 mod ext_store;
 mod extensions;
 mod extensions_ui;
@@ -19,6 +21,7 @@ mod history_ui;
 mod hotkeys;
 mod i18n;
 mod page_info_ui;
+mod page_source;
 mod panel;
 mod passwords;
 mod passwords_ui;
@@ -49,6 +52,8 @@ use context_menu_ui::{ContextMenuHit, ContextMenuUi};
 use cookies::{CookieEvent, CookieItem, CookiePolicy, CookieStore};
 use cookies_ui::{CookieAction, CookieHit, CookiesUi};
 use crypto::VaultAuth;
+use downloads::{DownloadEvent, DownloadStore, TaskbarProgress};
+use downloads_ui::{DownloadsAction, DownloadsHit, DownloadsUi};
 use ext_store::{StoreCmd, StoreKind};
 use extensions::{ExtEvent, ExtensionsState, InstallSource};
 use extensions_ui::{ExtHit, ExtensionsUi};
@@ -58,14 +63,16 @@ use history_ui::{HistoryAction, HistoryHit, HistoryUi};
 use hotkeys::{Action, KeyCombo};
 use i18n::Lang;
 use page_info_ui::{PageInfoAction, PageInfoCtx, PageInfoHit, PageInfoUi, PageInfoView};
+use page_source::SourceFetchResult;
 use passwords::{HelloPurpose, MatchKind, PasswordStore, VaultEvent, VaultStatus};
 use passwords_ui::{ImportPickKind, InputTarget, PasswordsUi, PmAction, PmHit};
 use settings::{
-    AnimSpeed, CLIPBOARD_CLEAR_MAX, HOME_MAX_COLS_MAX, HOME_MAX_COLS_MIN, HOME_PIN_BLUR_MAX,
-    HOME_TILE_GAP_MAX, HOME_TILE_GAP_MIN, HOME_TILE_RADIUS_MAX, HOME_TILE_RADIUS_MIN,
-    HomeGridAlign, HomeTileLabels, HomeTileSize, HomeTileStyle, REMEMBER_MAX,
-    SETTINGS_HEIGHT_STRETCH_MAX, Search, Settings, SettingsHeight, TAB_TRACE_MAX, TAB_TRACE_MIN,
-    TAB_TRACE_PRESETS, ToolbarButton, TrackingPrevention, VAULT_LOCK_MAX,
+    AnimSpeed, CLIPBOARD_CLEAR_MAX, DOWNLOAD_DISPLAY_LIMIT_STEPS, HISTORY_DISPLAY_LIMIT_STEPS,
+    HOME_MAX_COLS_MAX, HOME_MAX_COLS_MIN, HOME_PIN_BLUR_MAX, HOME_TILE_GAP_MAX, HOME_TILE_GAP_MIN,
+    HOME_TILE_RADIUS_MAX, HOME_TILE_RADIUS_MIN, HistoryDisplayScope, HomeGridAlign, HomeTileLabels,
+    HomeTileSize, HomeTileStyle, REMEMBER_MAX, SETTINGS_HEIGHT_STRETCH_MAX, Search, Settings,
+    SettingsHeight, TAB_TRACE_MAX, TAB_TRACE_MIN, TAB_TRACE_PRESETS, ToolbarButton,
+    TrackingPrevention, VAULT_LOCK_MAX, step_display_limit,
 };
 use settings_ui::{DragTarget, Field, Section, SettingsUi, UiHit};
 use site_permissions::{ConnectionSecurity, PermState, SitePermEvent, SitePermission, SitePermissions};
@@ -105,12 +112,22 @@ enum UserEvent {
     Hotkey(Action, bool),
     /// Асинхронный ответ от WebView2 (расширения) или диалога выбора папки
     Ext(ExtEvent),
+    /// Событие менеджера загрузок (WebView2, WinHTTP, диалог сохранения/папки, SHA-256)
+    Download(DownloadEvent),
     /// IPC-сообщение от доверенной страницы магазина расширений (tab_id, source_url, body)
     StoreIpc(u64, String, String),
     /// Перехват отправки формы входа в WebView2 (tab_id, проверенный WebView2 source_url, body)
     PmCapture(u64, String, String),
     /// IPC-сообщение от встроенной главной страницы Speed Dial (tab_id, source_url, body)
     HomeIpc(u64, String, String),
+    /// Снимок исходного кода и DOM-атрибутов от инспектируемой вкладки (origin_tab_id, envelope)
+    SourceSnap(u64, String),
+    /// IPC-сообщение от вкладки просмотрщика кода страницы (viewer_tab_id, source_url, body)
+    SourceUiIpc(u64, String, String),
+    /// Результат фоновой HTTP/file загрузки для прямого `view-source:<url>`
+    SourceFetched(SourceFetchResult),
+    /// Результат сохранения исходного кода через системный диалог Windows
+    SourceSaved(u64, Result<Option<PathBuf>, String>),
     /// Фоновая загрузка или обновление иконки сайта главной страницы (host, data_uri)
     FaviconLoaded(String, String),
     /// Асинхронный результат криптооперации или файлового диалога менеджера паролей
@@ -137,10 +154,21 @@ enum TabPlacement {
     Reopen { closed_tab_id: u64, fallback_open_idx: Option<usize> },
 }
 
+/// Состояние встроенной вкладки просмотрщика исходного кода и атрибутов (`view-source:`).
+struct SourceTabState {
+    origin_tab_id: Option<u64>,
+    target_url: String,
+    payload_json: Option<String>,
+    pending_req_id: Option<u64>,
+    pending_deadline: Option<Instant>,
+    viewer_ready: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum OverlayKind {
     Settings,
     History,
+    Downloads,
     Extensions,
     Passwords,
     Cookies,
@@ -154,6 +182,7 @@ impl From<panel::MenuKind> for OverlayKind {
         match k {
             panel::MenuKind::Settings => OverlayKind::Settings,
             panel::MenuKind::History => OverlayKind::History,
+            panel::MenuKind::Downloads => OverlayKind::Downloads,
             panel::MenuKind::Extensions => OverlayKind::Extensions,
             panel::MenuKind::Passwords => OverlayKind::Passwords,
             panel::MenuKind::Cookies => OverlayKind::Cookies,
@@ -173,6 +202,9 @@ struct State {
     ui: SettingsUi,
     history: HistoryStore,
     history_ui: HistoryUi,
+    downloads: DownloadStore,
+    downloads_ui: DownloadsUi,
+    taskbar: Option<TaskbarProgress>,
     extensions: ExtensionsState,
     ext_ui: ExtensionsUi,
     passwords: PasswordStore,
@@ -193,6 +225,9 @@ struct State {
     favicons: FaviconCache,
     home_ipc_token: String,
     home_unlocked: HashMap<u64, HomeUnlocked>,
+    source_ipc_token: String,
+    source_req_seq: u64,
+    source_tabs: HashMap<u64, SourceTabState>,
     /// Поколение сеанса живого захвата страницы (растёт при закрытии меню или смене вкладки)
     page_capture_gen: u64,
     /// Номер последнего изменения страницы при открытом меню
@@ -313,6 +348,7 @@ impl ApplicationHandler<UserEvent> for App {
         browser.set_tab_trace_config(settings.tab_traces, settings.tab_trace_limit, settings.tab_trace_color);
         browser.set_toolbar_buttons(&settings.toolbar_buttons);
         context_menu::sync_page_menu_hook_config(settings.page_menu_mode, &settings.page_menu_items);
+        downloads::sync_hook_config(&settings);
         let size = window.inner_size().to_logical::<f32>(scale as f64);
         browser.size = (size.width, size.height);
         browser.maximized = window.is_maximized();
@@ -332,6 +368,9 @@ impl ApplicationHandler<UserEvent> for App {
             ui: SettingsUi::new(),
             history: HistoryStore::load(),
             history_ui: HistoryUi::new(),
+            downloads: DownloadStore::load(lang),
+            downloads_ui: DownloadsUi::new(),
+            taskbar: TaskbarProgress::new(),
             extensions: ExtensionsState::new(lang),
             ext_ui: ExtensionsUi::new(),
             passwords: PasswordStore::new(),
@@ -350,6 +389,9 @@ impl ApplicationHandler<UserEvent> for App {
             favicons,
             home_ipc_token: speed_dial::generate_ipc_token(),
             home_unlocked: HashMap::new(),
+            source_ipc_token: speed_dial::generate_ipc_token(),
+            source_req_seq: 1,
+            source_tabs: HashMap::new(),
             page_capture_gen: 0,
             page_capture_seq: 0,
             overlay_live_tab: None,
@@ -396,6 +438,7 @@ impl ApplicationHandler<UserEvent> for App {
             st.new_tab(None);
         }
         st.apply_tracking_prevention();
+        st.apply_download_folder();
         st.purge_blocked_cookies();
         st.refresh_site_permissions();
         st.sync_site_mute_all();
@@ -429,9 +472,11 @@ impl ApplicationHandler<UserEvent> for App {
                     &st.cookies.rules,
                 );
             }
-            // Завершаем все отложенные запросы разрешений и контекстного меню, чтобы WebView2 не завис при закрытии
+            // Завершаем все отложенные запросы разрешений, контекстного меню и загрузок, чтобы WebView2 не завис при закрытии
             site_permissions::cancel_all_pending_deferrals();
             context_menu::cancel_pending_page_menu();
+            st.downloads.cancel_all_on_exit();
+            st.downloads.flush_if_dirty();
             if let Some(cancel) = st.update_cancel.take() {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -458,8 +503,13 @@ impl ApplicationHandler<UserEvent> for App {
             st.check_load_timers();
             st.check_password_timers();
             st.history.check_auto_save();
+            st.downloads.check_auto_save();
+            if st.downloads.expire_recent_completed() {
+                st.sync_downloads_indicator();
+            }
             st.check_exit_cleanup();
             st.check_page_capture_timer();
+            st.check_source_snap_timers();
             // Таймер мигания курсора
             st.window.request_redraw();
         }
@@ -473,8 +523,14 @@ impl ApplicationHandler<UserEvent> for App {
         st.check_load_timers();
         st.check_password_timers();
         st.history.check_auto_save();
+        st.downloads.check_auto_save();
+        if st.downloads.expire_recent_completed() {
+            st.sync_downloads_indicator();
+            st.window.request_redraw();
+        }
         st.check_exit_cleanup();
         st.check_page_capture_timer();
+        st.check_source_snap_timers();
         if !st.ui_busy && st.browser.has_retired() {
             st.browser.drop_retired();
         }
@@ -497,6 +553,15 @@ impl ApplicationHandler<UserEvent> for App {
             wake = Some(wake.map_or(t, |w| w.min(t)));
         }
         if let Some(t) = st.history.next_flush_time() {
+            wake = Some(wake.map_or(t, |w| w.min(t)));
+        }
+        if let Some(t) = st.downloads.next_flush_time() {
+            wake = Some(wake.map_or(t, |w| w.min(t)));
+        }
+        if let Some(t) = st.downloads.next_banner_deadline() {
+            wake = Some(wake.map_or(t, |w| w.min(t)));
+        }
+        if let Some(t) = st.next_source_snap_deadline() {
             wake = Some(wake.map_or(t, |w| w.min(t)));
         }
         if let Some(poll) = st.active_tab_reveal_poll() {
@@ -532,6 +597,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match ev {
             UserEvent::Title(id, title) => {
+                if st.source_tabs.contains_key(&id)
+                    && (title.trim().is_empty() || title.trim().eq_ignore_ascii_case("about:blank"))
+                {
+                    return;
+                }
                 let title = if title.trim().is_empty() {
                     st.browser
                         .tab(id)
@@ -557,6 +627,12 @@ impl ApplicationHandler<UserEvent> for App {
                 st.handle_nav_event(id, nav);
             }
             UserEvent::UrlChanged(id, url) => {
+                if st.source_tabs.contains_key(&id) {
+                    if url == "about:blank" || url.starts_with("data:") {
+                        return;
+                    }
+                    st.source_tabs.remove(&id);
+                }
                 let new_host = site_permissions::extract_host(&url);
                 if let Some(t) = st.browser.tab_mut(id) {
                     if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
@@ -585,9 +661,14 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Ext(ev) => st.handle_ext_event(ev),
+            UserEvent::Download(ev) => st.handle_download_event(ev),
             UserEvent::StoreIpc(tab_id, source, body) => st.handle_store_ipc(tab_id, &source, &body),
             UserEvent::PmCapture(tab_id, source, body) => st.handle_pm_capture(tab_id, &source, &body),
             UserEvent::HomeIpc(tab_id, source, body) => st.handle_home_ipc(tab_id, &source, &body),
+            UserEvent::SourceSnap(origin_tab_id, body) => st.handle_source_snap(origin_tab_id, &body),
+            UserEvent::SourceUiIpc(tab_id, source, body) => st.handle_source_ui_ipc(tab_id, &source, &body),
+            UserEvent::SourceFetched(res) => st.handle_source_fetched(res),
+            UserEvent::SourceSaved(tab_id, res) => st.handle_source_saved(tab_id, res),
             UserEvent::FaviconLoaded(host, uri) => {
                 if st.favicons.set_and_save(&host, uri) {
                     st.sync_all_home_tabs();
@@ -757,6 +838,21 @@ impl State {
                     &active_url,
                     self.settings.save_history,
                     self.settings.clear_history_on_exit,
+                    self.settings.history_display_scope,
+                    self.settings.history_display_limit,
+                    self.settings.lang,
+                    self.browser.size,
+                )
+            }
+            Some(OverlayKind::Downloads) => {
+                self.downloads_ui.set_max_height(panel_max_h);
+                self.downloads_ui.update(
+                    &mut self.fonts,
+                    self.scale,
+                    dt,
+                    &self.downloads,
+                    self.settings.download_display_scope,
+                    self.settings.download_display_limit,
                     self.settings.lang,
                     self.browser.size,
                 )
@@ -836,6 +932,7 @@ impl State {
         let closed = match self.overlay {
             Some(OverlayKind::Settings) => self.ui.finished_closing(),
             Some(OverlayKind::History) => self.history_ui.finished_closing(),
+            Some(OverlayKind::Downloads) => self.downloads_ui.finished_closing(),
             Some(OverlayKind::Extensions) => self.ext_ui.finished_closing(),
             Some(OverlayKind::Passwords) => self.pm_ui.finished_closing(),
             Some(OverlayKind::Cookies) => self.cookies_ui.finished_closing(),
@@ -849,6 +946,7 @@ impl State {
             match was {
                 Some(OverlayKind::Settings) => self.ui.snap_closed(),
                 Some(OverlayKind::History) => self.history_ui.snap_closed(),
+                Some(OverlayKind::Downloads) => self.downloads_ui.snap_closed(),
                 Some(OverlayKind::Extensions) => self.ext_ui.snap_closed(),
                 Some(OverlayKind::Passwords) => self.pm_ui.snap_closed(),
                 Some(OverlayKind::Cookies) => self.cookies_ui.snap_closed(),
@@ -944,6 +1042,17 @@ impl State {
                     dim: self.history_ui.dim(),
                     layer: gfx::Layer { bg: &self.obg, texts: &otexts, fg: &[] },
                     alpha: self.history_ui.alpha(),
+                    bounds,
+                })
+            }
+            Some(OverlayKind::Downloads) => {
+                let bounds = self.downloads_ui.build(&mut self.obg, &mut otexts);
+                let strength = self.settings.backdrop_blur as f32 / 100.0;
+                Some(gfx::Overlay {
+                    blur: self.downloads_ui.blur() * strength,
+                    dim: self.downloads_ui.dim(),
+                    layer: gfx::Layer { bg: &self.obg, texts: &otexts, fg: &[] },
+                    alpha: self.downloads_ui.alpha(),
                     bounds,
                 })
             }
@@ -1311,10 +1420,12 @@ impl State {
         let bounds = self.page_bounds();
         let env = self.any_webview().map(|wv| wv.environment());
         let (p1, p4) = (self.proxy.clone(), self.proxy.clone());
+        let is_view_source = url.is_some_and(page_source::is_view_source_url);
         let sync_store_script = lazy.is_none() && url.is_some_and(ext_store::is_trusted_store_url);
         let lang = self.settings.lang;
         let initial_home_html = (url.is_none() && lazy.is_none()).then(|| self.render_home_html(id));
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_ctx)
+            .with_devtools(true)
             .with_browser_extensions_enabled(true)
             .with_bounds(bounds)
             // Создаём скрытым: wry вызывает SetIsVisible(true) до SetBounds, из-за чего
@@ -1362,9 +1473,17 @@ impl State {
         hook_source_changed(&webview, id, self.proxy.clone());
         hook_web_ipc(&webview, id, self.proxy.clone());
         let p_dl = self.proxy.clone();
-        extensions::hook_crx_downloads(&webview, move |ev| {
-            let _ = p_dl.send_event(UserEvent::Ext(ev));
-        });
+        let p_ext = self.proxy.clone();
+        downloads::hook_downloads(
+            &webview,
+            id,
+            move |ev| {
+                let _ = p_dl.send_event(UserEvent::Download(ev));
+            },
+            move |ev| {
+                let _ = p_ext.send_event(UserEvent::Ext(ev));
+            },
+        );
         let p_perm = self.proxy.clone();
         site_permissions::hook_permission_requested(&webview, id, move |ev| {
             let _ = p_perm.send_event(UserEvent::SitePerm(ev));
@@ -1385,13 +1504,13 @@ impl State {
         // Стартуем загрузку после подписки на события WebView2, чтобы гарантированно
         // поймать первый NavigationStarting / DOMContentLoaded / NavigationCompleted.
         match (url, lazy) {
-            (Some(u), None) => {
+            (Some(u), None) if !is_view_source => {
                 let _ = webview.load_url(u);
             }
             (None, None) => {
                 let _ = webview.load_html(&initial_home_html.unwrap());
             }
-            (_, Some(_)) => {}
+            _ => {}
         }
         let title = match (url, lazy) {
             (None, _) => i18n::tab_home(lang),
@@ -1415,7 +1534,7 @@ impl State {
                 );
             }
         }
-        let wait_load = url.is_none() && lazy.is_none();
+        let wait_load = (url.is_none() || is_view_source) && lazy.is_none();
         if let Some(t) = self.browser.tab_mut(id) {
             t.reveal.wait_load = wait_load;
             if lazy.is_some() {
@@ -1423,8 +1542,18 @@ impl State {
                 t.pending = Some(t.url.clone());
             } else if let Some(u) = url {
                 t.url = u.to_string();
-                t.load.begin_request(Instant::now());
+                if !is_view_source {
+                    t.load.begin_request(Instant::now());
+                }
             }
+        }
+        if is_view_source
+            && lazy.is_none()
+            && let Some(u) = url
+        {
+            let target = page_source::strip_view_source_prefix(u).unwrap_or(u).to_string();
+            let matching_origin = self.find_open_tab_by_url(&target, Some(id));
+            self.load_source_viewer_in_tab(id, matching_origin, &target, None);
         }
         Some(id)
     }
@@ -1478,6 +1607,7 @@ impl State {
         self.browser.record_active_tab(id);
         // Отложенная вкладка — пора загрузить
         let mut need_home_sync = false;
+        let mut pending_view_source: Option<String> = None;
         let lazy_home_html = self
             .browser
             .tab(id)
@@ -1486,18 +1616,29 @@ impl State {
         if let Some(t) = self.browser.tab_mut(id) {
             if let Some(url) = t.pending.take() {
                 t.reveal.ready = false;
-                t.reveal.wait_load = url.is_empty();
                 if url.is_empty() {
+                    t.reveal.wait_load = true;
                     if let Some(html) = lazy_home_html {
                         let _ = t.webview.load_html(&html);
                     }
+                } else if page_source::is_view_source_url(&url) {
+                    t.reveal.wait_load = true;
+                    pending_view_source = Some(url);
                 } else {
+                    t.reveal.wait_load = false;
                     t.load.begin_request(Instant::now());
                     let _ = t.webview.load_url(&url);
                 }
             } else if browser::is_home(&t.url) && !t.load.is_loading() {
                 need_home_sync = true;
             }
+        }
+        if let Some(vs_url) = pending_view_source {
+            let target = page_source::strip_view_source_prefix(&vs_url)
+                .unwrap_or(&vs_url)
+                .to_string();
+            let matching_origin = self.find_open_tab_by_url(&target, Some(id));
+            self.load_source_viewer_in_tab(id, matching_origin, &target, None);
         }
         if need_home_sync {
             self.push_home_state(id);
@@ -1561,6 +1702,7 @@ impl State {
         }
         self.history.forget_tab(id);
         self.home_unlocked.remove(&id);
+        self.source_tabs.remove(&id);
         self.dismiss_pending_for_tab(id);
         self.browser.forget_tab_trace(id);
         if let Some(t) = self.browser.tab_mut(id) {
@@ -1615,6 +1757,7 @@ impl State {
         match self.overlay {
             Some(OverlayKind::Settings) => self.ui.is_open(),
             Some(OverlayKind::History) => self.history_ui.is_open(),
+            Some(OverlayKind::Downloads) => self.downloads_ui.is_open(),
             Some(OverlayKind::Extensions) => self.ext_ui.is_open(),
             Some(OverlayKind::Passwords) => self.pm_ui.is_open(),
             Some(OverlayKind::Cookies) => self.cookies_ui.is_open(),
@@ -1659,6 +1802,12 @@ impl State {
                         let v = self.history_ui.show_value();
                         self.history_ui.close();
                         self.history_ui.snap_closed();
+                        v
+                    }
+                    OverlayKind::Downloads => {
+                        let v = self.downloads_ui.show_value();
+                        self.downloads_ui.close();
+                        self.downloads_ui.snap_closed();
                         v
                     }
                     OverlayKind::Extensions => {
@@ -1783,6 +1932,7 @@ impl State {
                     self.ui.close();
                 }
                 OverlayKind::History => self.history_ui.close(),
+                OverlayKind::Downloads => self.downloads_ui.close(),
                 OverlayKind::Extensions => self.ext_ui.close(),
                 OverlayKind::Passwords => {
                     self.pending_auto_hello = false;
@@ -1807,6 +1957,13 @@ impl State {
             OverlayKind::History => {
                 self.history.clear_notice();
                 self.history_ui.open(remember, prev_show);
+            }
+            OverlayKind::Downloads => {
+                self.downloads.clear_notice();
+                self.downloads.mark_seen();
+                self.downloads.refresh_file_existence();
+                self.sync_downloads_indicator();
+                self.downloads_ui.open(remember, prev_show);
             }
             OverlayKind::Extensions => {
                 self.extensions.clear_notice();
@@ -1901,6 +2058,22 @@ impl State {
         let (prev_show, handoff) = self.begin_overlay_transition(OverlayKind::Settings);
         self.settings.autostart = autostart::is_enabled();
         self.ui.open_toolbar_buttons(prev_show);
+        self.finish_overlay_transition(OverlayKind::Settings, handoff);
+    }
+
+    /// Открывает «Параметры → Общие → Загрузки».
+    fn open_download_settings(&mut self) {
+        let (prev_show, handoff) = self.begin_overlay_transition(OverlayKind::Settings);
+        self.settings.autostart = autostart::is_enabled();
+        self.ui.open_download_settings(prev_show);
+        self.finish_overlay_transition(OverlayKind::Settings, handoff);
+    }
+
+    /// Открывает «Параметры → Приватность → История».
+    fn open_history_settings(&mut self) {
+        let (prev_show, handoff) = self.begin_overlay_transition(OverlayKind::Settings);
+        self.settings.autostart = autostart::is_enabled();
+        self.ui.open_history_settings(prev_show);
         self.finish_overlay_transition(OverlayKind::Settings, handoff);
     }
 
@@ -2291,6 +2464,10 @@ impl State {
     }
 
     fn reload_tab(&mut self, tab_id: u64) {
+        if self.source_tabs.contains_key(&tab_id) {
+            self.refresh_source_tab(tab_id);
+            return;
+        }
         let mut is_home = false;
         let mut pending_url = None;
         let mut is_loading = false;
@@ -2410,6 +2587,14 @@ impl State {
                         {
                             self.toggle_pin_url_to_home(&title, &url);
                         }
+                    }
+                    PageNativeAction::ViewSource => {
+                        self.context_menu_ui.close();
+                        self.view_active_page_source();
+                    }
+                    PageNativeAction::InspectDevTools => {
+                        self.restore_after_context_menu_for_webview();
+                        self.open_active_devtools();
                     }
                 }
             }
@@ -3068,10 +3253,12 @@ impl State {
             }
         }
         self.sync_all_home_tabs();
+        self.sync_all_source_tabs_lang();
         for (id, title) in retitle {
             self.browser.set_title(&mut self.fonts, id, title);
         }
         self.sync_password_indicators();
+        self.sync_downloads_indicator();
     }
 
     fn apply_ui(&mut self, hit: UiHit) {
@@ -3191,6 +3378,33 @@ impl State {
             UiHit::Step(Field::Remember, d) => {
                 s.remember_minutes = (s.remember_minutes as i32 + d).clamp(0, REMEMBER_MAX as i32) as u32;
             }
+            UiHit::Button(Field::DownloadDir) => {
+                self.pick_download_folder();
+                return;
+            }
+            UiHit::ResetDownloadDir => {
+                if !s.download_dir.is_empty() {
+                    s.download_dir.clear();
+                    downloads::sync_hook_config(&self.settings);
+                    self.apply_download_folder();
+                }
+            }
+            UiHit::Toggle(Field::DownloadAskPath) => {
+                s.download_ask_path = !s.download_ask_path;
+                downloads::sync_hook_config(&self.settings);
+            }
+            UiHit::Choice(Field::DownloadDisplayScope, i) => {
+                s.download_display_scope =
+                    HistoryDisplayScope::ALL[i.min(HistoryDisplayScope::ALL.len() - 1)];
+            }
+            UiHit::Step(Field::DownloadDisplayLimit, d) => {
+                s.download_display_limit =
+                    step_display_limit(s.download_display_limit, d, DOWNLOAD_DISPLAY_LIMIT_STEPS);
+            }
+            UiHit::Button(Field::ManageDownloads) => {
+                self.switch_overlay(OverlayKind::Downloads);
+                return;
+            }
             UiHit::Step(Field::VaultLock, d) => {
                 s.vault_lock_minutes = (s.vault_lock_minutes as i32 + d * 5).clamp(0, VAULT_LOCK_MAX as i32) as u32;
                 self.check_password_timers();
@@ -3221,6 +3435,14 @@ impl State {
             }
             UiHit::Toggle(Field::ClearHistoryOnExit) => {
                 s.clear_history_on_exit = !s.clear_history_on_exit;
+            }
+            UiHit::Choice(Field::HistoryDisplayScope, i) => {
+                s.history_display_scope =
+                    HistoryDisplayScope::ALL[i.min(HistoryDisplayScope::ALL.len() - 1)];
+            }
+            UiHit::Step(Field::HistoryDisplayLimit, d) => {
+                s.history_display_limit =
+                    step_display_limit(s.history_display_limit, d, HISTORY_DISPLAY_LIMIT_STEPS);
             }
             UiHit::Button(Field::ManageHistory) => {
                 self.switch_overlay(OverlayKind::History);
@@ -3992,7 +4214,7 @@ impl State {
                 self.history.set_notice(msg, false);
             }
             HistoryAction::OpenPrivacySettings => {
-                self.open_privacy_settings();
+                self.open_history_settings();
             }
             HistoryAction::SwitchMenu(kind) => self.switch_overlay(kind),
         }
@@ -4035,6 +4257,382 @@ impl State {
                     && let Some(text) = &ev.text
                 {
                     self.history_ui.type_text(text);
+                }
+            }
+        }
+    }
+
+    // ─────────── Менеджер загрузок ───────────
+
+    fn apply_download_folder(&self) {
+        if let Some(wv) = self.any_webview() {
+            downloads::apply_default_download_folder(wv, &self.settings.download_dir);
+        }
+    }
+
+    fn sync_downloads_indicator(&mut self) {
+        let sum = self.downloads.summary();
+        self.browser
+            .set_downloads_indicator(&mut self.fonts, &sum, self.settings.lang);
+        if let (Some(tb), Some(hwnd)) = (&mut self.taskbar, hwnd_of(&self.window)) {
+            tb.update(hwnd, &sum);
+        }
+    }
+
+    fn pick_download_folder(&mut self) {
+        if self.downloads.picking_dir {
+            return;
+        }
+        self.downloads.picking_dir = true;
+        let initial = downloads::effective_downloads_dir(&self.settings.download_dir);
+        let lang = self.settings.lang;
+        let proxy = self.proxy.clone();
+        downloads::pick_download_folder_async(initial, lang, move |picked| {
+            let _ = proxy.send_event(UserEvent::Download(DownloadEvent::DownloadDirPicked(picked)));
+        });
+    }
+
+    fn start_url_download(&mut self, url: String, source_url: String) {
+        let base_dir = downloads::effective_downloads_dir(&self.settings.download_dir);
+        let _ = std::fs::create_dir_all(&base_dir);
+        let suggested = downloads::filename_from_url(&url);
+        if self.settings.download_ask_path {
+            let proxy = self.proxy.clone();
+            let lang = self.settings.lang;
+            downloads::pick_save_path_async(base_dir, suggested, lang, move |picked| {
+                let _ = proxy.send_event(UserEvent::Download(DownloadEvent::DirectSavePicked {
+                    url,
+                    picked,
+                }));
+            });
+            return;
+        }
+        let target = downloads::unique_download_path(&base_dir, &suggested);
+        let proxy = self.proxy.clone();
+        self.downloads.start_direct_download(
+            url,
+            target,
+            source_url,
+            self.settings.lang,
+            move |ev| {
+                let _ = proxy.send_event(UserEvent::Download(ev));
+            },
+        );
+        self.sync_downloads_indicator();
+    }
+
+    fn handle_download_event(&mut self, ev: DownloadEvent) {
+        let overlay_open = self.overlay == Some(OverlayKind::Downloads) && self.downloads_ui.is_open();
+        let lang = self.settings.lang;
+        match ev {
+            DownloadEvent::WebViewStarted {
+                op_id,
+                tab_id,
+                url,
+                file_path,
+                mime_type,
+                total_bytes,
+            } => {
+                let source_url = self
+                    .browser
+                    .tab(tab_id)
+                    .map(|t| t.url.clone())
+                    .filter(|u| !browser::is_home(u))
+                    .unwrap_or_default();
+                self.downloads
+                    .on_webview_started(op_id, url, source_url, file_path, mime_type, total_bytes);
+                self.sync_downloads_indicator();
+            }
+            DownloadEvent::WebViewProgress { op_id, received, total } => {
+                self.downloads.on_webview_progress(op_id, received, total);
+                self.sync_downloads_indicator();
+            }
+            DownloadEvent::WebViewState {
+                op_id,
+                state,
+                can_resume,
+                received,
+                total,
+                file_path,
+            } => {
+                self.downloads.on_webview_state(
+                    op_id,
+                    state,
+                    can_resume,
+                    received,
+                    total,
+                    file_path,
+                    overlay_open,
+                );
+                self.sync_downloads_indicator();
+            }
+            DownloadEvent::AskSaveDone { req_id, picked } => {
+                let proxy = self.proxy.clone();
+                downloads::complete_ask_save(req_id, picked, move |ev| {
+                    let _ = proxy.send_event(UserEvent::Download(ev));
+                });
+            }
+            DownloadEvent::DirectProgress {
+                id,
+                received,
+                total,
+                file_path,
+                mime_type,
+            } => {
+                self.downloads
+                    .on_direct_progress(id, received, total, file_path, mime_type);
+                self.sync_downloads_indicator();
+            }
+            DownloadEvent::DirectPaused {
+                id,
+                received,
+                total,
+                can_resume,
+            } => {
+                self.downloads.on_direct_paused(id, received, total, can_resume);
+                self.sync_downloads_indicator();
+            }
+            DownloadEvent::DirectFinished { id, result } => {
+                self.downloads.on_direct_finished(id, result, overlay_open);
+                self.sync_downloads_indicator();
+            }
+            DownloadEvent::DownloadDirPicked(picked) => {
+                self.downloads.picking_dir = false;
+                if let Some(dir) = picked {
+                    self.settings.download_dir = dir.to_string_lossy().into_owned();
+                    self.settings.save();
+                    downloads::sync_hook_config(&self.settings);
+                    self.apply_download_folder();
+                }
+            }
+            DownloadEvent::DirectSavePicked { url, picked } => {
+                if let Some(path) = picked {
+                    let proxy = self.proxy.clone();
+                    self.downloads.start_direct_download(
+                        url,
+                        path,
+                        String::new(),
+                        lang,
+                        move |ev| {
+                            let _ = proxy.send_event(UserEvent::Download(ev));
+                        },
+                    );
+                    self.sync_downloads_indicator();
+                }
+            }
+            DownloadEvent::Sha256Done { id, result } => {
+                if let Some(e) = self.downloads.find_mut(id) {
+                    e.sha256 = Some(match result {
+                        Ok(hex) => downloads::Sha256State::Ready(hex),
+                        Err(err) => downloads::Sha256State::Error(err),
+                    });
+                }
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn run_downloads_action(&mut self, action: DownloadsAction) {
+        let lang = self.settings.lang;
+        match action {
+            DownloadsAction::None => {}
+            DownloadsAction::ClearNotice => self.downloads.clear_notice(),
+            DownloadsAction::SetError(msg) => self.downloads.set_notice(msg, true),
+            DownloadsAction::StartUrlDownload(url) => {
+                self.downloads.clear_notice();
+                self.start_url_download(url, String::new());
+            }
+            DownloadsAction::OpenDownloadsDir => {
+                let dir = downloads::effective_downloads_dir(&self.settings.download_dir);
+                if !downloads::open_folder(&dir) {
+                    self.downloads.set_notice(
+                        lang.pick("Не удалось открыть папку загрузок", "Failed to open downloads folder"),
+                        true,
+                    );
+                }
+            }
+            DownloadsAction::ClearFinished => {
+                let n = self.downloads.clear_finished();
+                if n > 0 {
+                    let msg = match lang {
+                        Lang::Ru => format!("Очищено записей: {n}"),
+                        Lang::En => format!("Cleared {n} entries"),
+                    };
+                    self.downloads.set_notice(msg, false);
+                }
+                self.sync_downloads_indicator();
+            }
+            DownloadsAction::RemoveMissing => {
+                let n = self.downloads.remove_missing_files();
+                if n > 0 {
+                    let msg = match lang {
+                        Lang::Ru => format!("Убрано отсутствующих файлов: {n}"),
+                        Lang::En => format!("Removed {n} missing files"),
+                    };
+                    self.downloads.set_notice(msg, false);
+                }
+            }
+            DownloadsAction::PauseAll => {
+                self.downloads.pause_all();
+                self.sync_downloads_indicator();
+            }
+            DownloadsAction::ResumeAll => {
+                let proxy = self.proxy.clone();
+                self.downloads.resume_all(lang, move |ev| {
+                    let _ = proxy.send_event(UserEvent::Download(ev));
+                });
+                self.sync_downloads_indicator();
+            }
+            DownloadsAction::OpenDownloadSettings => {
+                self.open_download_settings();
+            }
+            DownloadsAction::OpenFile(id) => {
+                let path = self.downloads.find(id).map(|e| e.file_path.clone());
+                if let Some(p) = path {
+                    if !downloads::open_file(&p) {
+                        self.downloads.refresh_file_existence();
+                        self.downloads.set_notice(
+                            lang.pick("Файл не найден или не удалось открыть", "File not found or could not be opened"),
+                            true,
+                        );
+                    }
+                }
+            }
+            DownloadsAction::Pause(id) => {
+                self.downloads.pause(id);
+                self.sync_downloads_indicator();
+            }
+            DownloadsAction::Resume(id) => {
+                let proxy = self.proxy.clone();
+                self.downloads.resume(id, lang, move |ev| {
+                    let _ = proxy.send_event(UserEvent::Download(ev));
+                });
+                self.sync_downloads_indicator();
+            }
+            DownloadsAction::Cancel(id) => {
+                self.downloads.cancel(id);
+                self.sync_downloads_indicator();
+            }
+            DownloadsAction::Retry(id) => {
+                if let Some((url, src)) = self
+                    .downloads
+                    .find(id)
+                    .map(|e| (e.url.clone(), e.source_url.clone()))
+                {
+                    if let Some(norm_url) = downloads::normalize_download_url(&url) {
+                        self.start_url_download(norm_url, src);
+                    } else {
+                        self.downloads.set_notice(
+                            lang.pick(
+                                "Эту загрузку нельзя повторить напрямую (ссылка временная)",
+                                "This download cannot be retried directly (temporary link)",
+                            ),
+                            true,
+                        );
+                    }
+                }
+            }
+            DownloadsAction::ShowInFolder(id) => {
+                if let Some(p) = self.downloads.find(id).map(|e| e.file_path.clone())
+                    && !downloads::show_in_folder(&p)
+                {
+                    self.downloads.refresh_file_existence();
+                    self.downloads.set_notice(
+                        lang.pick("Папка или файл больше не существуют", "Folder or file no longer exists"),
+                        true,
+                    );
+                }
+            }
+            DownloadsAction::RemoveEntry(id) => {
+                self.downloads.remove_entry(id);
+                self.sync_downloads_indicator();
+            }
+            DownloadsAction::CopyText { text, notice } => {
+                if let Some(cb) = self.clipboard()
+                    && cb.set_text(text).is_ok()
+                {
+                    self.downloads.set_notice(notice, false);
+                }
+            }
+            DownloadsAction::OpenSourceUrl(url) => {
+                if self.overlay == Some(OverlayKind::Downloads) && self.downloads_ui.is_open() {
+                    self.downloads_ui.close();
+                }
+                self.new_tab(Some(&url));
+            }
+            DownloadsAction::ComputeSha256(id) => {
+                if let Some(path) = self.downloads.find(id).map(|e| e.file_path.clone()) {
+                    if let Some(e) = self.downloads.find_mut(id) {
+                        e.sha256 = Some(downloads::Sha256State::Computing);
+                    }
+                    let proxy = self.proxy.clone();
+                    downloads::spawn_compute_sha256(id, path, lang, move |ev| {
+                        let _ = proxy.send_event(UserEvent::Download(ev));
+                    });
+                }
+            }
+            DownloadsAction::TrashFile(id) => {
+                if let Some(path) = self.downloads.find(id).map(|e| e.file_path.clone()) {
+                    if downloads::move_file_to_trash(&path) {
+                        if let Some(e) = self.downloads.find_mut(id) {
+                            e.file_exists = false;
+                            e.sha256 = None;
+                        }
+                        self.downloads.set_notice(
+                            lang.pick("Файл перемещён в Корзину Windows", "File moved to Windows Recycle Bin"),
+                            false,
+                        );
+                    } else {
+                        self.downloads.refresh_file_existence();
+                        self.downloads.set_notice(
+                            lang.pick("Не удалось переместить файл в Корзину", "Failed to move file to Recycle Bin"),
+                            true,
+                        );
+                    }
+                }
+            }
+            DownloadsAction::SwitchMenu(kind) => self.switch_overlay(kind),
+        }
+    }
+
+    fn downloads_key(&mut self, code: KeyCode, ev: &KeyEvent, ctrl: bool, shift: bool, alt: bool) {
+        let nav = self.downloads_ui.in_section_nav_mode();
+        match code {
+            KeyCode::Escape => self.downloads_ui.handle_escape(),
+            KeyCode::Tab => self.downloads_ui.cycle_focus(shift),
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                let action = self.downloads_ui.handle_enter(&self.downloads, self.settings.lang);
+                self.run_downloads_action(action);
+            }
+            KeyCode::ArrowUp if nav => {
+                self.downloads_ui
+                    .select_section(self.downloads_ui.section().saturating_sub(1));
+            }
+            KeyCode::ArrowDown if nav => {
+                self.downloads_ui.select_section(self.downloads_ui.section() + 1);
+            }
+            KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                let d = if code == KeyCode::ArrowUp { -1.0 } else { 1.0 };
+                self.downloads_ui.scroll_by(d * panel::WHEEL_STEP);
+            }
+            KeyCode::PageUp => self.downloads_ui.scroll_by(-320.0),
+            KeyCode::PageDown => self.downloads_ui.scroll_by(320.0),
+            KeyCode::Backspace => self.downloads_ui.backspace(ctrl),
+            KeyCode::KeyV if ctrl && !alt => {
+                if let Some(text) = self.clipboard().and_then(|cb| cb.get_text().ok()) {
+                    let clean = if self.downloads_ui.focus == downloads_ui::DownloadsInputTarget::AddUrl {
+                        text.replace(['\r', '\n'], "").trim().to_string()
+                    } else {
+                        text.replace(['\r', '\n'], " ")
+                    };
+                    self.downloads_ui.type_text(&clean);
+                }
+            }
+            _ => {
+                if (!ctrl || alt)
+                    && let Some(text) = &ev.text
+                {
+                    self.downloads_ui.type_text(text);
                 }
             }
         }
@@ -5316,6 +5914,7 @@ impl State {
         let scrolled = match self.overlay {
             Some(OverlayKind::Settings) => self.ui.scroll_at(p, -dy),
             Some(OverlayKind::History) => self.history_ui.scroll_at(p, -dy),
+            Some(OverlayKind::Downloads) => self.downloads_ui.scroll_at(p, -dy),
             Some(OverlayKind::Extensions) => self.ext_ui.scroll_at(p, -dy),
             Some(OverlayKind::Passwords) => self.pm_ui.scroll_at(p, -dy),
             Some(OverlayKind::Cookies) => self.cookies_ui.scroll_at(p, -dy),
@@ -5341,6 +5940,10 @@ impl State {
             }
             Action::History => {
                 self.toggle_overlay(OverlayKind::History);
+                return;
+            }
+            Action::Downloads => {
+                self.toggle_overlay(OverlayKind::Downloads);
                 return;
             }
             Action::Extensions => {
@@ -5374,7 +5977,16 @@ impl State {
             Action::Reload => self.reload(),
             Action::Back => self.nav("history.back()"),
             Action::Forward => self.nav("history.forward()"),
-            Action::Settings | Action::History | Action::Extensions | Action::Passwords | Action::Cookies => {}
+            Action::DevTools | Action::InspectElement | Action::DevToolsConsole => {
+                self.open_active_devtools();
+            }
+            Action::ViewSource => self.view_active_page_source(),
+            Action::Settings
+            | Action::History
+            | Action::Downloads
+            | Action::Extensions
+            | Action::Passwords
+            | Action::Cookies => {}
         }
         self.window.request_redraw();
     }
@@ -5408,6 +6020,15 @@ impl State {
         self.browser.field.blur();
         let active_id = self.browser.active;
         self.home_unlocked.remove(&active_id);
+        if let Some(target) = page_source::strip_view_source_prefix(&url) {
+            let target = target.to_string();
+            let matching_origin = self.find_open_tab_by_url(&target, Some(active_id));
+            self.load_source_viewer_in_tab(active_id, matching_origin, &target, None);
+            self.try_reveal_active_tab();
+            self.window.request_redraw();
+            return;
+        }
+        self.source_tabs.remove(&active_id);
         if let Some(t) = self.browser.tab_mut(active_id) {
             t.url = url.clone();
             t.load.begin_request(Instant::now());
@@ -5427,6 +6048,10 @@ impl State {
 
     fn reload(&mut self) {
         let active_id = self.browser.active;
+        if self.source_tabs.contains_key(&active_id) {
+            self.refresh_source_tab(active_id);
+            return;
+        }
         if let Some(t) = self.browser.tab_mut(active_id) {
             if !browser::is_home(&t.url) {
                 t.load.begin_request(Instant::now());
@@ -5478,6 +6103,26 @@ impl State {
     }
 
     fn handle_nav_event(&mut self, id: u64, nav: NavEvent) {
+        if self.source_tabs.contains_key(&id) {
+            let ev_url = match &nav {
+                NavEvent::Starting { url, .. }
+                | NavEvent::ContentLoading { url, .. }
+                | NavEvent::DomContentLoaded { url, .. }
+                | NavEvent::Completed { url, .. } => url.as_str(),
+            };
+            if ev_url.is_empty() || ev_url == "about:blank" || ev_url.starts_with("data:") {
+                if let NavEvent::Completed { nav_id, .. } = nav {
+                    if let Some(t) = self.browser.tab_mut(id) {
+                        t.load.on_navigation_completed(nav_id);
+                        t.reveal.wait_load = false;
+                    }
+                    self.try_reveal_active_tab();
+                    self.sync_site_info_indicator();
+                }
+                return;
+            }
+            self.source_tabs.remove(&id);
+        }
         match nav {
             NavEvent::Starting { nav_id, url } => {
                 let new_host = site_permissions::extract_host(&url);
@@ -5630,6 +6275,7 @@ impl State {
         let lang = self.settings.lang;
         let active_id = self.browser.active;
         self.home_unlocked.remove(&active_id);
+        self.source_tabs.remove(&active_id);
         let html = self.render_home_html(active_id);
         if let Some(t) = self.browser.tab_mut(active_id) {
             t.url.clear();
@@ -5646,6 +6292,442 @@ impl State {
         self.sync_password_indicators();
         self.sync_site_info_indicator();
         self.window.request_redraw();
+    }
+
+    // ─────────── Просмотр кода страницы, атрибутов и Chromium DevTools ───────────
+
+    fn open_active_devtools(&self) {
+        if let Some(t) = self.browser.active_tab()
+            && !t.closing
+        {
+            if self.overlay.is_none() {
+                let _ = t.webview.focus();
+            }
+            page_source::open_devtools(&t.webview);
+        }
+    }
+
+    fn next_source_req_id(&mut self) -> u64 {
+        let id = self.source_req_seq;
+        self.source_req_seq = self.source_req_seq.wrapping_add(1).max(1);
+        id
+    }
+
+    fn find_open_tab_by_url(&self, target_url: &str, exclude: Option<u64>) -> Option<u64> {
+        let want_home = target_url.eq_ignore_ascii_case(page_source::HOME_VIRTUAL_URL) || browser::is_home(target_url);
+        for t in &self.browser.tabs {
+            if t.closing || t.pending.is_some() || Some(t.id) == exclude || self.source_tabs.contains_key(&t.id) {
+                continue;
+            }
+            if want_home {
+                if browser::is_home(&t.url) {
+                    return Some(t.id);
+                }
+            } else if t.url == target_url {
+                return Some(t.id);
+            }
+        }
+        None
+    }
+
+    fn view_active_page_source(&mut self) {
+        let active_id = self.browser.active;
+        if self.source_tabs.contains_key(&active_id) {
+            self.refresh_source_tab(active_id);
+            return;
+        }
+        let Some((raw_url, page_title)) = self
+            .browser
+            .tab(active_id)
+            .filter(|t| !t.closing)
+            .map(|t| (t.url.clone(), t.title.clone()))
+        else {
+            return;
+        };
+
+        let (origin_tab_id, target_url, title_hint) = if let Some(inner) = page_source::strip_view_source_prefix(&raw_url)
+        {
+            let target = inner.to_string();
+            let matching = self.find_open_tab_by_url(&target, Some(active_id));
+            (matching, target, None)
+        } else if browser::is_home(&raw_url) {
+            (Some(active_id), page_source::HOME_VIRTUAL_URL.to_string(), None)
+        } else {
+            (Some(active_id), raw_url, Some(page_title))
+        };
+
+        let display_url = page_source::make_view_source_url(&target_url);
+        let Some(new_id) =
+            self.create_tab_placed(Some(&display_url), Some(""), TabPlacement::After(active_id))
+        else {
+            return;
+        };
+        if let Some(t) = self.browser.tab_mut(new_id) {
+            t.pending = None;
+        }
+        self.load_source_viewer_in_tab(new_id, origin_tab_id, &target_url, title_hint.as_deref());
+        self.activate(new_id);
+    }
+
+    fn load_source_viewer_in_tab(
+        &mut self,
+        viewer_tab_id: u64,
+        origin_tab_id: Option<u64>,
+        target_url: &str,
+        page_title: Option<&str>,
+    ) {
+        let display_url = page_source::make_view_source_url(target_url);
+        let can_devtools = true;
+        let can_native = page_source::supports_native_view_source(target_url);
+        let html = page_source::render_viewer_html(
+            self.settings.lang,
+            &self.source_ipc_token,
+            target_url,
+            &display_url,
+            can_devtools,
+            can_native,
+        );
+        let title = page_source::tab_title_for(target_url, page_title, self.settings.lang);
+        self.home_unlocked.remove(&viewer_tab_id);
+        self.source_tabs.insert(
+            viewer_tab_id,
+            SourceTabState {
+                origin_tab_id,
+                target_url: target_url.to_string(),
+                payload_json: None,
+                pending_req_id: None,
+                pending_deadline: None,
+                viewer_ready: false,
+            },
+        );
+        if let Some(t) = self.browser.tab_mut(viewer_tab_id) {
+            t.url = display_url;
+            t.pending = None;
+            t.load.reset_idle();
+            t.cert_error = None;
+            t.reveal.wait_load = true;
+            let _ = t.webview.load_html(&html);
+        }
+        self.browser.set_title(&mut self.fonts, viewer_tab_id, &title);
+        self.sync_site_info_indicator();
+        self.trigger_source_capture(viewer_tab_id);
+    }
+
+    fn refresh_source_tab(&mut self, viewer_tab_id: u64) {
+        if !self.source_tabs.contains_key(&viewer_tab_id) {
+            return;
+        }
+        self.trigger_source_capture(viewer_tab_id);
+    }
+
+    fn trigger_source_capture(&mut self, viewer_tab_id: u64) {
+        let Some((origin_opt, target_url)) = self
+            .source_tabs
+            .get(&viewer_tab_id)
+            .map(|st| (st.origin_tab_id, st.target_url.clone()))
+        else {
+            return;
+        };
+        let req_id = self.next_source_req_id();
+        let target_is_home =
+            target_url.eq_ignore_ascii_case(page_source::HOME_VIRTUAL_URL) || browser::is_home(&target_url);
+
+        // Проверяем, жива ли исходная вкладка и всё ещё открыта на той же странице
+        let live_origin = origin_opt
+            .filter(|&oid| {
+                !self.source_tabs.contains_key(&oid)
+                    && self.browser.tab(oid).is_some_and(|t| {
+                        !t.closing
+                            && t.pending.is_none()
+                            && if target_is_home {
+                                browser::is_home(&t.url)
+                            } else {
+                                t.url == target_url
+                            }
+                    })
+            })
+            .or_else(|| self.find_open_tab_by_url(&target_url, Some(viewer_tab_id)));
+
+        if let Some(st) = self.source_tabs.get_mut(&viewer_tab_id) {
+            st.origin_tab_id = live_origin;
+            st.pending_req_id = Some(req_id);
+            st.payload_json = None;
+        }
+
+        if let Some(oid) = live_origin {
+            if let Some(st) = self.source_tabs.get_mut(&viewer_tab_id) {
+                st.pending_deadline = Some(Instant::now() + Duration::from_secs(4));
+            }
+            let js = page_source::build_snapshot_script(
+                &self.source_ipc_token,
+                req_id,
+                target_is_home.then_some(page_source::HOME_VIRTUAL_URL),
+            );
+            if let Some(origin_tab) = self.browser.tab(oid)
+                && origin_tab.webview.evaluate_script(&js).is_ok()
+            {
+                return;
+            }
+        }
+
+        // Запасной путь: рендер встроенной «Главной» или фоновая HTTP/file загрузка
+        if target_is_home {
+            let home_html = self.render_home_html(viewer_tab_id);
+            let fetched = page_source::FetchedSource {
+                url: page_source::HOME_VIRTUAL_URL.to_string(),
+                html: home_html,
+                truncated: false,
+                status: None,
+                status_text: String::new(),
+                headers: Vec::new(),
+            };
+            let msg = page_source::build_fetched_message_json(page_source::HOME_VIRTUAL_URL, Ok(&fetched));
+            self.deliver_source_payload(viewer_tab_id, msg);
+        } else if page_source::supports_native_view_source(&target_url) {
+            if let Some(st) = self.source_tabs.get_mut(&viewer_tab_id) {
+                st.pending_deadline = None;
+            }
+            let proxy = self.proxy.clone();
+            let lang = self.settings.lang;
+            page_source::spawn_fetch_url(viewer_tab_id, req_id, target_url, lang, move |res| {
+                let _ = proxy.send_event(UserEvent::SourceFetched(res));
+            });
+        } else {
+            let err = self.settings.lang.pick(
+                "Для этой внутренней страницы невозможно загрузить исходный код",
+                "Cannot load source code for this internal page",
+            );
+            let msg = page_source::build_fetched_message_json(&target_url, Err(err));
+            self.deliver_source_payload(viewer_tab_id, msg);
+        }
+    }
+
+    fn deliver_source_payload(&mut self, viewer_tab_id: u64, payload_json: String) {
+        let send_now = if let Some(st) = self.source_tabs.get_mut(&viewer_tab_id) {
+            st.payload_json = Some(payload_json.clone());
+            st.pending_req_id = None;
+            st.pending_deadline = None;
+            st.viewer_ready
+        } else {
+            return;
+        };
+        if send_now && let Some(t) = self.browser.tab(viewer_tab_id) {
+            page_source::post_message_json(&t.webview, &payload_json);
+        }
+    }
+
+    fn handle_source_snap(&mut self, origin_tab_id: u64, body: &str) {
+        let Some((tok, req_id, payload_json)) = page_source::parse_snapshot_envelope(body) else {
+            return;
+        };
+        if !crypto::ct_eq(tok.as_bytes(), self.source_ipc_token.as_bytes()) {
+            return;
+        }
+        let Some(viewer_tab_id) = self.source_tabs.iter().find_map(|(&vid, st)| {
+            (st.pending_req_id == Some(req_id) && st.origin_tab_id == Some(origin_tab_id)).then_some(vid)
+        }) else {
+            return;
+        };
+        self.deliver_source_payload(viewer_tab_id, payload_json.to_string());
+    }
+
+    fn handle_source_fetched(&mut self, res: SourceFetchResult) {
+        let matches = self
+            .source_tabs
+            .get(&res.tab_id)
+            .is_some_and(|st| st.pending_req_id == Some(res.req_id));
+        if !matches {
+            return;
+        }
+        let msg = page_source::build_fetched_message_json(
+            &res.target_url,
+            res.outcome.as_ref().map_err(|e| e.as_str()),
+        );
+        self.deliver_source_payload(res.tab_id, msg);
+    }
+
+    fn next_source_snap_deadline(&self) -> Option<Instant> {
+        self.source_tabs.values().filter_map(|st| st.pending_deadline).min()
+    }
+
+    fn check_source_snap_timers(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<(u64, u64, String)> = self
+            .source_tabs
+            .iter()
+            .filter_map(|(&vid, st)| {
+                let dl = st.pending_deadline?;
+                let req_id = st.pending_req_id?;
+                (now >= dl).then(|| (vid, req_id, st.target_url.clone()))
+            })
+            .collect();
+        for (vid, req_id, target_url) in expired {
+            if let Some(st) = self.source_tabs.get_mut(&vid) {
+                st.pending_deadline = None;
+            }
+            if page_source::supports_native_view_source(&target_url) {
+                let proxy = self.proxy.clone();
+                let lang = self.settings.lang;
+                page_source::spawn_fetch_url(vid, req_id, target_url, lang, move |res| {
+                    let _ = proxy.send_event(UserEvent::SourceFetched(res));
+                });
+            } else {
+                let err = self.settings.lang.pick(
+                    "Страница не ответила на запрос снимка DOM",
+                    "The page did not respond to the DOM snapshot request",
+                );
+                let msg = page_source::build_fetched_message_json(&target_url, Err(err));
+                self.deliver_source_payload(vid, msg);
+            }
+        }
+    }
+
+    fn handle_source_ui_ipc(&mut self, tab_id: u64, source: &str, body: &str) {
+        if source != "about:blank" && !source.starts_with("data:") {
+            return;
+        }
+        if !self.source_tabs.contains_key(&tab_id) {
+            return;
+        }
+        let Ok(parsed) = speed_dial::JsonVal::parse(body) else {
+            return;
+        };
+        let speed_dial::JsonVal::Obj(obj) = &parsed else {
+            return;
+        };
+        if !obj.get("violet_source_ui").and_then(speed_dial::JsonVal::as_bool).unwrap_or(false) {
+            return;
+        }
+        let token = obj.get("token").and_then(speed_dial::JsonVal::as_str).unwrap_or("");
+        if !crypto::ct_eq(token.as_bytes(), self.source_ipc_token.as_bytes()) {
+            return;
+        }
+        let action = obj.get("action").and_then(speed_dial::JsonVal::as_str).unwrap_or("");
+        match action {
+            "ready" => {
+                let cached = if let Some(st) = self.source_tabs.get_mut(&tab_id) {
+                    st.viewer_ready = true;
+                    st.payload_json.clone()
+                } else {
+                    None
+                };
+                if let Some(json) = cached
+                    && let Some(t) = self.browser.tab(tab_id)
+                {
+                    page_source::post_message_json(&t.webview, &json);
+                }
+            }
+            "refresh" => {
+                self.refresh_source_tab(tab_id);
+            }
+            "copy" => {
+                if let Some(text) = obj.get("text").and_then(speed_dial::JsonVal::as_str)
+                    && let Some(cb) = self.clipboard()
+                {
+                    let _ = cb.set_text(text.to_string());
+                }
+            }
+            "save_html" => {
+                let html = obj.get("html").and_then(speed_dial::JsonVal::as_str).unwrap_or("").to_string();
+                let target_url = self
+                    .source_tabs
+                    .get(&tab_id)
+                    .map(|st| st.target_url.clone())
+                    .unwrap_or_default();
+                let default_name = page_source::suggested_save_filename(&target_url);
+                let lang = self.settings.lang;
+                let proxy = self.proxy.clone();
+                page_source::pick_and_save_html(default_name, html, lang, move |res| {
+                    let _ = proxy.send_event(UserEvent::SourceSaved(tab_id, res));
+                });
+            }
+            "open_url" => {
+                if let Some(url) = obj.get("url").and_then(speed_dial::JsonVal::as_str) {
+                    let low = url.trim().to_ascii_lowercase();
+                    if low.starts_with("https://")
+                        || low.starts_with("http://")
+                        || low.starts_with("file://")
+                        || low.starts_with("mailto:")
+                    {
+                        if let Some(new_id) =
+                            self.create_tab_placed(Some(url.trim()), None, TabPlacement::After(tab_id))
+                        {
+                            self.activate(new_id);
+                        }
+                    }
+                }
+            }
+            "open_devtools" => {
+                let target_tab_id = self
+                    .source_tabs
+                    .get(&tab_id)
+                    .and_then(|st| st.origin_tab_id)
+                    .filter(|&oid| self.browser.tab(oid).is_some_and(|t| !t.closing))
+                    .unwrap_or(tab_id);
+                if let Some(t) = self.browser.tab(target_tab_id) {
+                    page_source::open_devtools(&t.webview);
+                }
+            }
+            "open_native_view_source" => {
+                let Some(target_url) = self.source_tabs.get(&tab_id).map(|st| st.target_url.clone()) else {
+                    return;
+                };
+                if page_source::supports_native_view_source(&target_url) {
+                    self.source_tabs.remove(&tab_id);
+                    let native_url = format!("{}{}", page_source::VIEW_SOURCE_PREFIX, target_url);
+                    if let Some(t) = self.browser.tab_mut(tab_id) {
+                        t.url = native_url.clone();
+                        t.load.begin_request(Instant::now());
+                        let _ = t.webview.load_url(&native_url);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_source_saved(&mut self, tab_id: u64, res: Result<Option<PathBuf>, String>) {
+        if !self.source_tabs.contains_key(&tab_id) {
+            return;
+        }
+        let Some(t) = self.browser.tab(tab_id) else {
+            return;
+        };
+        let lang = self.settings.lang;
+        match res {
+            Ok(Some(path)) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("page.html");
+                let msg = match lang {
+                    Lang::Ru => format!("Сохранено: {name}"),
+                    Lang::En => format!("Saved: {name}"),
+                };
+                page_source::post_message_json(&t.webview, &page_source::build_toast_message_json(&msg, false));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                page_source::post_message_json(&t.webview, &page_source::build_toast_message_json(&err, true));
+            }
+        }
+    }
+
+    fn sync_all_source_tabs_lang(&mut self) {
+        let lang = self.settings.lang;
+        let lang_msg = page_source::build_lang_message_json(lang);
+        let ids: Vec<(u64, String)> = self
+            .source_tabs
+            .iter()
+            .map(|(&id, st)| (id, st.target_url.clone()))
+            .collect();
+        for (id, target_url) in ids {
+            if let Some(t) = self.browser.tab(id) {
+                page_source::post_message_json(&t.webview, &lang_msg);
+            }
+            let title = page_source::tab_title_for(&target_url, None, lang);
+            self.browser.set_title(&mut self.fonts, id, &title);
+        }
     }
 
     // ─────────── Главная страница (Speed Dial: закреплённые вкладки, папки и PIN) ───────────
@@ -6252,6 +7334,22 @@ impl State {
                 }
                 return;
             }
+            Some(OverlayKind::Downloads) => {
+                let hit = self.downloads_ui.hit(self.cursor);
+                if hit != self.downloads_ui.hover() {
+                    self.downloads_ui.set_hover(hit);
+                    let icon = if hit.is_text_input() {
+                        CursorIcon::Text
+                    } else if hit.clickable() {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    };
+                    self.window.set_cursor(icon);
+                    self.window.request_redraw();
+                }
+                return;
+            }
             Some(OverlayKind::Extensions) => {
                 let hit = self.ext_ui.hit(self.cursor);
                 if hit != self.ext_ui.hover() {
@@ -6348,7 +7446,9 @@ impl State {
                 Hit::Resize(NorthWest | SouthEast) => CursorIcon::NwseResize,
                 Hit::Resize(NorthEast | SouthWest) => CursorIcon::NeswResize,
                 Hit::Address => CursorIcon::Text,
-                Hit::SiteInfo | Hit::SavePromptAccept | Hit::SavePromptDismiss => CursorIcon::Pointer,
+                Hit::SiteInfo | Hit::SavePromptAccept | Hit::SavePromptDismiss | Hit::DownloadPill => {
+                    CursorIcon::Pointer
+                }
                 _ => CursorIcon::Default,
             };
             self.window.set_cursor(icon);
@@ -6428,6 +7528,23 @@ impl State {
                     (MouseButton::Middle, ElementState::Released) if self.history_ui.take_pressed() == Some(hit) => {
                         let action = self.history_ui.apply_middle_hit(hit, &self.history);
                         self.run_history_action(action);
+                    }
+                    _ => {}
+                }
+                self.window.request_redraw();
+                return;
+            }
+            Some(OverlayKind::Downloads) => {
+                let hit = self.downloads_ui.hit(self.cursor);
+                match (button, state) {
+                    (MouseButton::Left, ElementState::Pressed) => match hit {
+                        DownloadsHit::Outside => self.downloads_ui.close(),
+                        h if h.clickable() => self.downloads_ui.set_pressed(Some(h)),
+                        _ => {}
+                    },
+                    (MouseButton::Left, ElementState::Released) if self.downloads_ui.take_pressed() == Some(hit) => {
+                        let action = self.downloads_ui.apply_hit(hit, &self.downloads, self.settings.lang);
+                        self.run_downloads_action(action);
                     }
                     _ => {}
                 }
@@ -6631,7 +7748,8 @@ impl State {
                     | Hit::ToolbarButton(_)
                     | Hit::SiteInfo
                     | Hit::SavePromptAccept
-                    | Hit::SavePromptDismiss => {
+                    | Hit::SavePromptDismiss
+                    | Hit::DownloadPill => {
                         self.browser.pressed = Some(hit)
                     }
                     Hit::Nothing => {}
@@ -6668,6 +7786,9 @@ impl State {
                         Hit::SavePromptDismiss => {
                             self.passwords.pending_save = None;
                             self.sync_password_indicators();
+                        }
+                        Hit::DownloadPill => {
+                            self.toggle_overlay(OverlayKind::Downloads);
                         }
                         _ => {}
                     }
@@ -6735,6 +7856,7 @@ impl State {
     fn click_toolbar_button(&mut self, tb: ToolbarButton) {
         match tb {
             ToolbarButton::History => self.toggle_overlay(OverlayKind::History),
+            ToolbarButton::Downloads => self.toggle_overlay(OverlayKind::Downloads),
             ToolbarButton::Passwords => self.toggle_overlay(OverlayKind::Passwords),
             ToolbarButton::Cookies => self.toggle_overlay(OverlayKind::Cookies),
             ToolbarButton::Extensions => self.toggle_overlay(OverlayKind::Extensions),
@@ -6792,6 +7914,10 @@ impl State {
                     }
                     OverlayKind::History if self.history_ui.is_open() => {
                         self.history_key(code, ev, ctrl, shift, alt);
+                        self.window.request_redraw();
+                    }
+                    OverlayKind::Downloads if self.downloads_ui.is_open() => {
+                        self.downloads_key(code, ev, ctrl, shift, alt);
                         self.window.request_redraw();
                     }
                     OverlayKind::Extensions if self.ext_ui.is_open() => {
@@ -6991,10 +8117,24 @@ fn hook_hotkeys(webview: &wry::WebView, proxy: EventLoopProxy<UserEvent>) {
                 hotkeys::release(); // новое нажатие: автоповтор прежней клавиши закончился
             }
             let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
-            if let Some(hk) = hotkeys::by_vk(vk, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU)) {
-                hotkeys::hold(hk);
+            let ctrl = down(VK_CONTROL);
+            let shift = down(VK_SHIFT);
+            let alt = down(VK_MENU);
+            if let Some(hk) = hotkeys::by_vk(vk, ctrl, shift, alt) {
+                if hotkeys::is_native_webview_devtools_combo(hk.action, vk, ctrl, shift, alt) {
+                    // Пропускаем нативный ускоритель в WebView2 (переключение DevTools по F12/Ctrl+Shift+I,
+                    // выбор элемента по Ctrl+Shift+C, переход сразу в Консоль по Ctrl+Shift+J).
+                    if repeat {
+                        args.SetHandled(true)?;
+                    }
+                } else {
+                    hotkeys::hold(hk);
+                    args.SetHandled(true)?;
+                    let _ = proxy.send_event(UserEvent::Hotkey(hk.action, repeat));
+                }
+            } else if hotkeys::is_native_webview_devtools_key(vk, ctrl, shift, alt) {
+                // Пользователь снял или переназначил встроенный хоткей DevTools — блокируем штатный ускоритель WebView2
                 args.SetHandled(true)?;
-                let _ = proxy.send_event(UserEvent::Hotkey(hk.action, repeat));
             } else if repeat && hotkeys::is_held_vk(vk) {
                 // Автоповтор клавиши сочетания после отпущенного модификатора — сайту не отдаём
                 args.SetHandled(true)?;
@@ -7136,6 +8276,10 @@ fn hook_web_ipc(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProxy<UserE
                 return Ok(());
             }
             let body = take_pwstr(msg_pw);
+            if body.starts_with("VIOLET_SRC_SNAP|") {
+                let _ = proxy.send_event(UserEvent::SourceSnap(tab_id, body));
+                return Ok(());
+            }
             if ext_store::is_trusted_store_url(&src) {
                 let _ = proxy.send_event(UserEvent::StoreIpc(tab_id, src.clone(), body.clone()));
             }
@@ -7145,7 +8289,10 @@ fn hook_web_ipc(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProxy<UserE
                 let _ = proxy.send_event(UserEvent::PmCapture(tab_id, src.clone(), body.clone()));
             }
             if (src == "about:blank" || src.starts_with("data:")) && body.contains("\"violet_home\"") {
-                let _ = proxy.send_event(UserEvent::HomeIpc(tab_id, src, body));
+                let _ = proxy.send_event(UserEvent::HomeIpc(tab_id, src.clone(), body.clone()));
+            }
+            if (src == "about:blank" || src.starts_with("data:")) && body.contains("\"violet_source_ui\"") {
+                let _ = proxy.send_event(UserEvent::SourceUiIpc(tab_id, src, body));
             }
         }
         Ok(())
@@ -7524,6 +8671,9 @@ fn search_url(query: &str, search: Search) -> String {
 }
 
 fn to_url(s: &str, search: Search) -> String {
+    if let Some(vs) = page_source::normalize_view_source_input(s) {
+        return vs;
+    }
     let looks_like_url = !s.contains(' ')
         && (s.contains("://")
             || s.starts_with("about:")
@@ -7624,10 +8774,32 @@ mod tests {
         let mut history_ui = HistoryUi::new();
         history_ui.set_max_height(expected_h);
         history_ui.open(Duration::from_secs(60), Some(1.0));
-        history_ui.update(&mut fs, 1.0, 0.016, &history, "", true, false, Lang::Ru, win);
+        history_ui.update(
+            &mut fs,
+            1.0,
+            0.016,
+            &history,
+            "",
+            true,
+            false,
+            HistoryDisplayScope::All,
+            0,
+            Lang::Ru,
+            win,
+        );
         let (mut bg, mut texts) = (Vec::new(), Vec::new());
         history_ui.build(&mut bg, &mut texts);
         assert!((panel_h_from_bg(&bg) - expected_h).abs() <= 1.0, "HistoryUi height mismatch");
+
+        // 3. Загрузки
+        let downloads = DownloadStore::empty();
+        let mut downloads_ui = DownloadsUi::new();
+        downloads_ui.set_max_height(expected_h);
+        downloads_ui.open(Duration::from_secs(60), Some(1.0));
+        downloads_ui.update(&mut fs, 1.0, 0.016, &downloads, HistoryDisplayScope::All, 0, Lang::Ru, win);
+        let (mut bg, mut texts) = (Vec::new(), Vec::new());
+        downloads_ui.build(&mut bg, &mut texts);
+        assert!((panel_h_from_bg(&bg) - expected_h).abs() <= 1.0, "DownloadsUi height mismatch");
 
         // 3. Расширения
         let ext = ExtensionsState::new(Lang::Ru);
@@ -7658,5 +8830,20 @@ mod tests {
         let (mut bg, mut texts) = (Vec::new(), Vec::new());
         cookies_ui.build(&mut bg, &mut texts);
         assert!((panel_h_from_bg(&bg) - expected_h).abs() <= 1.0, "CookiesUi height mismatch");
+    }
+
+    #[test]
+    fn to_url_preserves_and_normalizes_view_source_urls() {
+        assert_eq!(to_url("view-source:example.com", Search::Google), "view-source:https://example.com");
+        assert_eq!(
+            to_url("view-source:https://rust-lang.org/", Search::Google),
+            "view-source:https://rust-lang.org/"
+        );
+        assert_eq!(
+            to_url("view-source:localhost:5173", Search::Google),
+            "view-source:http://localhost:5173"
+        );
+        assert_eq!(to_url("view-source:violet://home", Search::Google), "view-source:violet://home");
+        assert_eq!(to_url("example.com", Search::Google), "https://example.com");
     }
 }

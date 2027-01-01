@@ -18,6 +18,7 @@ use crate::context_menu::{
     CONTEXT_MENU_RADIUS_MAX, CONTEXT_MENU_RADIUS_MIN, ContextMenuDensity, ContextMenuScope,
     ContextMenuStyle, PageMenuItem, PageMenuMode, TabMenuItem,
 };
+use crate::downloads::download_dir_subtitle;
 use crate::gfx::{Quad, Text};
 use crate::hotkeys::{Action, ActionGroup, KeyCombo, MAX_BINDINGS_PER_ACTION};
 use crate::i18n::{self, Lang};
@@ -25,11 +26,12 @@ use crate::panel::{
     ChromeCfg, Font, ICON_CLEAR, Lay, ListGeom, MenuKind, Panel, Place, Q, R, SIDE, TL, anim_id, norm, vcut,
 };
 use crate::settings::{
-    AnimSpeed, CLIPBOARD_CLEAR_MAX, HOME_MAX_COLS_MAX, HOME_MAX_COLS_MIN, HOME_PIN_BLUR_MAX,
-    HOME_TILE_GAP_MAX, HOME_TILE_GAP_MIN, HOME_TILE_RADIUS_MAX, HOME_TILE_RADIUS_MIN, HomeGridAlign,
-    HomeTileLabels, HomeTileSize, HomeTileStyle, REMEMBER_MAX, SETTINGS_HEIGHT_STRETCH_MAX, Search,
-    Settings, SettingsHeight, TAB_TRACE_MAX, TAB_TRACE_MIN, TAB_TRACE_PRESETS, ToolbarButton,
-    TrackingPrevention, VAULT_LOCK_MAX, settings_panel_max_height,
+    AnimSpeed, CLIPBOARD_CLEAR_MAX, DOWNLOAD_DISPLAY_LIMIT_STEPS, HISTORY_DISPLAY_LIMIT_STEPS,
+    HOME_MAX_COLS_MAX, HOME_MAX_COLS_MIN, HOME_PIN_BLUR_MAX, HOME_TILE_GAP_MAX, HOME_TILE_GAP_MIN,
+    HOME_TILE_RADIUS_MAX, HOME_TILE_RADIUS_MIN, HistoryDisplayScope, HomeGridAlign, HomeTileLabels,
+    HomeTileSize, HomeTileStyle, REMEMBER_MAX, SETTINGS_HEIGHT_STRETCH_MAX, Search, Settings,
+    SettingsHeight, TAB_TRACE_MAX, TAB_TRACE_MIN, TAB_TRACE_PRESETS, ToolbarButton,
+    TrackingPrevention, VAULT_LOCK_MAX, format_display_limit, settings_panel_max_height,
 };
 use crate::theme::{self, Rgba, mix, with_alpha};
 use crate::updater::{CURRENT_VERSION, UpdatePhase, UpdateState, format_bytes};
@@ -123,6 +125,11 @@ pub enum Field {
     Autostart,
     Language,
     Remember,
+    DownloadDir,
+    DownloadAskPath,
+    DownloadDisplayScope,
+    DownloadDisplayLimit,
+    ManageDownloads,
     // Внешний вид
     BackdropBlur,
     SettingsHeight,
@@ -150,6 +157,8 @@ pub enum Field {
     SitePermissions,
     SaveHistory,
     ClearHistoryOnExit,
+    HistoryDisplayScope,
+    HistoryDisplayLimit,
     ManageHistory,
     VaultLock,
     ClipboardClear,
@@ -178,12 +187,17 @@ pub enum Field {
 
 impl Field {
     #[cfg(test)]
-    const ALL: [Field; 51] = [
+    const ALL: [Field; 58] = [
         Field::Search,
         Field::RestoreTabs,
         Field::Autostart,
         Field::Language,
         Field::Remember,
+        Field::DownloadDir,
+        Field::DownloadAskPath,
+        Field::DownloadDisplayScope,
+        Field::DownloadDisplayLimit,
+        Field::ManageDownloads,
         Field::BackdropBlur,
         Field::SettingsHeight,
         Field::SettingsHeightStretch,
@@ -208,6 +222,8 @@ impl Field {
         Field::SitePermissions,
         Field::SaveHistory,
         Field::ClearHistoryOnExit,
+        Field::HistoryDisplayScope,
+        Field::HistoryDisplayLimit,
         Field::ManageHistory,
         Field::VaultLock,
         Field::ClipboardClear,
@@ -281,6 +297,8 @@ pub enum UiHit {
     /// Сбросить состав и порядок пунктов к умолчанию
     ContextMenuReset(ContextMenuScope),
     Button(Field),
+    /// Сбросить папку загрузок к системной папке «Загрузки» по умолчанию
+    ResetDownloadDir,
     /// Запустить загрузку и установку доступного обновления
     UpdateInstall,
     /// Отменить активную загрузку обновления
@@ -337,6 +355,8 @@ enum Ctl {
     ContextMenuItems { field: Field, scope: ContextMenuScope },
     /// Кнопка действия (например, открыть менеджер cookie)
     Button(Field, &'static str),
+    /// Выбор папки с опциональной кнопкой сброса на путь по умолчанию
+    FolderButton { field: Field, label: &'static str, has_custom: bool },
     /// Статус версии и кнопки проверки / установки обновлений из GitHub Releases
     UpdateControl(Field),
     /// Редактируемые сочетания клавиш действия
@@ -356,6 +376,7 @@ impl Ctl {
             | Ctl::ToolbarButtons { field: f, .. }
             | Ctl::ContextMenuItems { field: f, .. }
             | Ctl::Button(f, _)
+            | Ctl::FolderButton { field: f, .. }
             | Ctl::UpdateControl(f) => Some(*f),
             Ctl::Keys { .. } => None,
         }
@@ -549,6 +570,87 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                     ),
                 )],
             ),
+            Group::new(
+                lang.pick("Загрузки", "Downloads"),
+                vec![
+                    Row::new(
+                        lang.pick("Папка загрузок", "Download folder"),
+                        Some(download_dir_subtitle(&s.download_dir, lang)),
+                        Ctl::FolderButton {
+                            field: Field::DownloadDir,
+                            label: lang.pick("Выбрать", "Choose"),
+                            has_custom: !s.download_dir.trim().is_empty(),
+                        },
+                    )
+                    .with_keywords("загрузки папка путь сохранение каталог download folder path directory save"),
+                    Row::new(
+                        lang.pick("Спрашивать место сохранения", "Ask where to save"),
+                        Some(
+                            lang.pick(
+                                "Выбирать папку перед каждой загрузкой",
+                                "Choose location before each download",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Toggle(Field::DownloadAskPath, s.download_ask_path),
+                    )
+                    .with_keywords("загрузки спрашивать диалог куда сохранить файл downloads ask save path dialog"),
+                    Row::new(
+                        lang.pick("Показывать загрузки", "Show downloads"),
+                        Some(
+                            lang.pick(
+                                "Все записи или только за сегодня",
+                                "All records or today only",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Choice(
+                            Field::DownloadDisplayScope,
+                            HistoryDisplayScope::ALL.iter().map(|v| v.name(lang)).collect(),
+                            Some(
+                                HistoryDisplayScope::ALL
+                                    .iter()
+                                    .position(|&v| v == s.download_display_scope)
+                                    .unwrap_or(0),
+                            ),
+                        ),
+                    )
+                    .with_keywords(
+                        "загрузки история показывать все только сегодняшние сегодня дата время downloads history show all today only date time",
+                    ),
+                    Row::new(
+                        lang.pick("Загрузок в списке", "Downloads limit"),
+                        Some(
+                            lang.pick(
+                                "Сколько последних загрузок показывать",
+                                "How many recent downloads to display",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Step(
+                            Field::DownloadDisplayLimit,
+                            format_display_limit(s.download_display_limit, lang),
+                            s.download_display_limit > 0,
+                            s.download_display_limit < *DOWNLOAD_DISPLAY_LIMIT_STEPS.last().unwrap(),
+                        ),
+                    )
+                    .with_keywords(
+                        "загрузки история количество лимит последние 10 число отображение downloads history limit count recent 10",
+                    ),
+                    Row::new(
+                        lang.pick("Менеджер загрузок", "Download manager"),
+                        Some(
+                            lang.pick(
+                                "Активные, поиск, пауза и проверка SHA-256",
+                                "Active, search, pause, and SHA-256 check",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Button(Field::ManageDownloads, lang.pick("Открыть", "Open")),
+                    )
+                    .with_keywords("загрузки менеджер файлы скачать пауза sha256 downloads manager files"),
+                ],
+            ),
         ],
         Section::Appearance => vec![
             Group::new(
@@ -682,7 +784,7 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                         },
                     )
                     .with_keywords(
-                        "кнопки панель адресная строка поиск справа история куки cookie пароли расширения разрешения главная параметры toolbar buttons bar right history cookies passwords extensions permissions home settings",
+                        "кнопки панель адресная строка поиск справа история загрузки скачать куки cookie пароли расширения разрешения главная параметры toolbar buttons bar right history downloads cookies passwords extensions permissions home settings",
                     ),
                 ],
             ),
@@ -970,6 +1072,48 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                         Ctl::Toggle(Field::ClearHistoryOnExit, s.clear_history_on_exit),
                     )
                     .with_keywords("история очистка выход сеанс history clear exit session"),
+                    Row::new(
+                        lang.pick("Показывать историю", "Show history"),
+                        Some(
+                            lang.pick(
+                                "Все посещения или только за сегодня",
+                                "All visits or today only",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Choice(
+                            Field::HistoryDisplayScope,
+                            HistoryDisplayScope::ALL.iter().map(|v| v.name(lang)).collect(),
+                            Some(
+                                HistoryDisplayScope::ALL
+                                    .iter()
+                                    .position(|&v| v == s.history_display_scope)
+                                    .unwrap_or(0),
+                            ),
+                        ),
+                    )
+                    .with_keywords(
+                        "история показывать все только сегодняшние сегодня дата время перезапуск history show all today only date time",
+                    ),
+                    Row::new(
+                        lang.pick("Записей в истории", "History limit"),
+                        Some(
+                            lang.pick(
+                                "Сколько последних посещений показывать",
+                                "How many recent visits to display",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Step(
+                            Field::HistoryDisplayLimit,
+                            format_display_limit(s.history_display_limit, lang),
+                            s.history_display_limit > 0,
+                            s.history_display_limit < *HISTORY_DISPLAY_LIMIT_STEPS.last().unwrap(),
+                        ),
+                    )
+                    .with_keywords(
+                        "история количество лимит последние 10 число отображение history limit count recent 10",
+                    ),
                     Row::new(
                         lang.pick("История посещений", "Browsing history"),
                         Some(
@@ -1599,6 +1743,7 @@ fn field_row_range(
                 | Ctl::ToolbarButtons { field: f, .. }
                 | Ctl::ContextMenuItems { field: f, .. }
                 | Ctl::Button(f, _)
+                | Ctl::FolderButton { field: f, .. }
                 | Ctl::UpdateControl(f) => *f == target,
                 Ctl::Keys { .. } => false,
             };
@@ -1799,6 +1944,18 @@ impl SettingsUi {
     pub fn open_toolbar_buttons(&mut self, from_show: Option<f32>) {
         self.open_section(Section::Appearance, from_show);
         self.pending_reveal_field = Some((Field::ToolbarButtons, true));
+    }
+
+    /// Открывает «Общие» и прокручивает к настройкам загрузок (все 5 строк сразу на экране).
+    pub fn open_download_settings(&mut self, from_show: Option<f32>) {
+        self.open_section(Section::General, from_show);
+        self.pending_reveal_field = Some((Field::ManageDownloads, true));
+    }
+
+    /// Открывает «Приватность» и прокручивает к настройкам истории (все 5 строк сразу на экране).
+    pub fn open_history_settings(&mut self, from_show: Option<f32>) {
+        self.open_section(Section::Privacy, from_show);
+        self.pending_reveal_field = Some((Field::ManageHistory, true));
     }
 
     /// Открывает «Контекстное меню», раскрывает нужный редактор (страницы или вкладок) и прокручивает к нему.
@@ -3579,6 +3736,46 @@ impl SettingsUi {
                         l.hit(cut([bx, by, bw, bh]), hit);
                         bx
                     }
+                    Ctl::FolderButton { field, label, has_custom } => {
+                        let fid = field_id(field);
+                        let hit = UiHit::Button(field);
+                        let bl = self.p.label(fs, label, 12.5, false);
+                        let bw = (self.p.text_w(bl) + 26.0).max(84.0);
+                        let bh = 30.0;
+                        let bx = inner_right - bw;
+                        let by = mid - bh * 0.5;
+                        let ba = l.pin(rr, ra, bx, by);
+                        let b_br = l.pin(rr, ba, inner_right, by + bh);
+                        let hv = self.p.hover_anim(anim_id(10, fid, 0), hit, dt);
+                        let bg = mix(with_alpha(theme::ACCENT_DIM, 0.55), with_alpha(theme::ACCENT_DIM, 0.90), hv);
+                        let brd = mix(with_alpha(theme::ACCENT, 0.35), with_alpha(theme::ACCENT, 0.72), hv);
+                        l.quad(fill(Place::new([bx, by, bw, bh], ba).far(b_br, b_br), fa(bg), 8.0).border(1.0, fa(brd)));
+                        l.text(bl, ba, (bx + bw * 0.5, mid), 0.5, lg.clip, fa(mix(theme::TEXT, [1.0; 4], hv * 0.35)));
+                        l.hit(cut([bx, by, bw, bh]), hit);
+
+                        if has_custom {
+                            let rw = 30.0;
+                            let rx = bx - 6.0 - rw;
+                            let r_a = l.pin(rr, ra, rx, by);
+                            let r_br = l.pin(rr, r_a, rx + rw, by + bh);
+                            let rhit = UiHit::ResetDownloadDir;
+                            let rhv = self.p.hover_anim(anim_id(10, fid, 1), rhit, dt);
+                            l.quad(
+                                fill(
+                                    Place::new([rx, by, rw, bh], r_a).far(r_br, r_br),
+                                    fa(mix(theme::FIELD_BG, theme::TAB_HOVER, rhv)),
+                                    8.0,
+                                )
+                                .border(1.0, fa(CARD_BORDER)),
+                            );
+                            let ric = self.p.label_of(fs, ICON_RESET, 12.0, Font::Icon);
+                            l.text(ric, r_a, (rx + rw * 0.5, mid), 0.5, lg.clip, fa(mix(theme::TEXT_DIM, theme::TEXT, rhv)));
+                            l.hit(cut([rx, by, rw, bh]), rhit);
+                            rx
+                        } else {
+                            bx
+                        }
+                    }
                     Ctl::UpdateControl(field) => {
                         let fid = field_id(field);
                         let ust = self.update_state.clone();
@@ -5164,7 +5361,13 @@ mod tests {
             }
             assert_eq!(
                 switched,
-                vec![MenuKind::History, MenuKind::Extensions, MenuKind::Passwords, MenuKind::Cookies],
+                vec![
+                    MenuKind::History,
+                    MenuKind::Downloads,
+                    MenuKind::Extensions,
+                    MenuKind::Passwords,
+                    MenuKind::Cookies
+                ],
                 "sidebar menu switcher mismatch in Settings ({:?})",
                 lang
             );
@@ -6164,6 +6367,108 @@ mod tests {
                 }
             }
             assert!(found_retry, "Update button must remain after error ({lang:?})");
+        }
+    }
+
+    #[test]
+    fn download_and_history_display_settings_are_searchable_clickable_and_unclipped() {
+        let mut fs = gfx::make_font_system();
+        let mut ui = SettingsUi::new();
+        let win = (1280.0, 800.0);
+
+        for lang in Lang::ALL {
+            let mut s = Settings {
+                lang,
+                download_dir: r"D:\Files\VioletDownloads".into(),
+                download_display_scope: HistoryDisplayScope::TodayOnly,
+                download_display_limit: 10,
+                history_display_scope: HistoryDisplayScope::TodayOnly,
+                history_display_limit: 10,
+                ..Settings::default()
+            };
+
+            for (q, expected) in [
+                (lang.pick("папка загрузок", "download folder"), Field::DownloadDir),
+                (lang.pick("спрашивать", "ask where"), Field::DownloadAskPath),
+                (lang.pick("только сегодняшние", "today only"), Field::DownloadDisplayScope),
+                (lang.pick("последние 10", "recent 10"), Field::DownloadDisplayLimit),
+                (lang.pick("менеджер загрузок", "download manager"), Field::ManageDownloads),
+                (lang.pick("только сегодняшние", "today only"), Field::HistoryDisplayScope),
+                (lang.pick("записей в истории", "history limit"), Field::HistoryDisplayLimit),
+            ] {
+                let found = search_groups(q, &s);
+                let fields: Vec<Field> = found.iter().flat_map(|g| &g.rows).filter_map(|r| r.ctl.field()).collect();
+                assert!(fields.contains(&expected), "query {q:?} did not find {expected:?} ({lang:?})");
+            }
+
+            // Открываем настройки загрузок в «Общие» — видны выбор папки, сброс, переключатель, выбор периода, лимит и кнопка «Открыть»
+            ui.snap_closed();
+            ui.open_download_settings(Some(1.0));
+            ui.update(&mut fs, 1.0, 0.016, &s, win);
+            let mut bg = Vec::new();
+            let mut texts = Vec::new();
+            ui.build(&mut bg, &mut texts);
+            for t in &texts {
+                assert!(
+                    t.x + t.label.width() <= t.clip[2] + 1.5,
+                    "text clipped in download settings ({lang:?}): {:?}",
+                    t.label.text()
+                );
+            }
+            let mut hits = Vec::new();
+            for y in (160..660).step_by(6) {
+                for x in (480..1040).step_by(8) {
+                    let h = ui.hit((x as f32, y as f32));
+                    if h.clickable() && !hits.contains(&h) {
+                        hits.push(h);
+                    }
+                }
+            }
+            assert!(hits.contains(&UiHit::Button(Field::DownloadDir)), "DownloadDir missing ({lang:?})");
+            assert!(hits.contains(&UiHit::ResetDownloadDir), "ResetDownloadDir missing ({lang:?})");
+            assert!(hits.contains(&UiHit::Toggle(Field::DownloadAskPath)), "DownloadAskPath missing ({lang:?})");
+            assert!(
+                hits.contains(&UiHit::Choice(Field::DownloadDisplayScope, 0)),
+                "DownloadDisplayScope missing ({lang:?})"
+            );
+            assert!(
+                hits.contains(&UiHit::Step(Field::DownloadDisplayLimit, -1)),
+                "DownloadDisplayLimit missing ({lang:?})"
+            );
+            assert!(hits.contains(&UiHit::Button(Field::ManageDownloads)), "ManageDownloads missing ({lang:?})");
+
+            // Открываем настройки истории в «Приватность» — видны выбор периода и лимита истории
+            s.download_dir.clear();
+            ui.snap_closed();
+            ui.open_history_settings(Some(1.0));
+            ui.update(&mut fs, 1.0, 0.016, &s, win);
+            let mut bg_h = Vec::new();
+            let mut texts_h = Vec::new();
+            ui.build(&mut bg_h, &mut texts_h);
+            for t in &texts_h {
+                assert!(
+                    t.x + t.label.width() <= t.clip[2] + 1.5,
+                    "text clipped in history settings ({lang:?}): {:?}",
+                    t.label.text()
+                );
+            }
+            let mut h_hits = Vec::new();
+            for y in (160..660).step_by(6) {
+                for x in (480..1040).step_by(8) {
+                    let h = ui.hit((x as f32, y as f32));
+                    if h.clickable() && !h_hits.contains(&h) {
+                        h_hits.push(h);
+                    }
+                }
+            }
+            assert!(
+                h_hits.contains(&UiHit::Choice(Field::HistoryDisplayScope, 1)),
+                "HistoryDisplayScope missing ({lang:?})"
+            );
+            assert!(
+                h_hits.contains(&UiHit::Step(Field::HistoryDisplayLimit, 1)),
+                "HistoryDisplayLimit missing ({lang:?})"
+            );
         }
     }
 }

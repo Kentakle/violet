@@ -20,6 +20,7 @@ use crate::panel::{
     ChromeCfg, ChromeGeom, Font, ICON_CLEAR, Lay, ListGeom, MenuKind, Panel, Place, Q, R, SIDE, TL,
     anim_id, vcut,
 };
+use crate::settings::HistoryDisplayScope;
 use crate::theme::{self, Rgba, mix, with_alpha};
 
 const SECTION_COUNT: usize = 5;
@@ -68,6 +69,7 @@ pub enum HistoryHit {
     ClearSearch,
     CloseNotice,
     EnableRecording,
+    ToggleShowAll,
     // Кнопки шапки
     HeaderGoCleanup,
     HeaderClearClosed,
@@ -149,6 +151,8 @@ pub struct HistoryUi {
     pub exclude_purge_existing: bool,
     /// Подтверждение разрушительного действия в 2 клика.
     pub confirm: Option<ConfirmOp>,
+    /// Временное снятие фильтра «Только сегодняшние / последние N» до закрытия окна.
+    pub show_all_override: bool,
     /// Кэш доменов последнего кадра для маппинга `HistoryHit::*(usize)`.
     domain_cache: Vec<String>,
     /// Кэш исключений последнего кадра для маппинга `HistoryHit::*(usize)`.
@@ -164,6 +168,7 @@ impl HistoryUi {
             exclude_input: String::new(),
             exclude_purge_existing: false,
             confirm: None,
+            show_all_override: false,
             domain_cache: Vec::new(),
             exclusion_cache: Vec::new(),
         }
@@ -220,12 +225,14 @@ impl HistoryUi {
     pub fn snap_closed(&mut self) {
         self.selected_domain = None;
         self.confirm = None;
+        self.show_all_override = false;
         self.p.snap_closed();
     }
 
     pub fn open(&mut self, remember: Duration, from_show: Option<f32>) {
         self.selected_domain = None;
         self.confirm = None;
+        self.show_all_override = false;
         self.p.open(remember, from_show, HistoryHit::None);
         self.focus = if self.p.section == SEC_EXCLUSIONS {
             HistoryInputTarget::ExcludeDomain
@@ -552,6 +559,11 @@ impl HistoryUi {
                 }
             }
             HistoryHit::OpenPrivacySettings => HistoryAction::OpenPrivacySettings,
+            HistoryHit::ToggleShowAll => {
+                self.show_all_override = !self.show_all_override;
+                self.p.scroll.snap(0.0);
+                HistoryAction::None
+            }
             _ => HistoryAction::None,
         }
     }
@@ -568,6 +580,8 @@ impl HistoryUi {
         active_url: &str,
         save_history: bool,
         clear_on_exit: bool,
+        display_scope: HistoryDisplayScope,
+        display_limit: u32,
         lang: Lang,
         win: (f32, f32),
     ) -> bool {
@@ -582,9 +596,20 @@ impl HistoryUi {
             self.selected_domain = None;
         }
 
+        let now = now_unix_secs();
+        let filter_configured = display_scope == HistoryDisplayScope::TodayOnly || display_limit > 0;
+        let effective_scope = if self.show_all_override {
+            HistoryDisplayScope::All
+        } else {
+            display_scope
+        };
+        let effective_limit = if self.show_all_override { 0 } else { display_limit };
+        let visible_all = store.visible_indices(effective_scope, effective_limit, now);
+        let hidden_by_filter = store.entries.len().saturating_sub(visible_all.len());
+
         let groups = store.site_groups();
         let badges = [
-            store.entries.len(),
+            visible_all.len(),
             store.closed_tabs.len(),
             groups.len(),
             store.exclusions.len(),
@@ -784,16 +809,90 @@ impl HistoryUi {
             list_top = g.my + 100.0;
         }
 
+        // ── Полоса активного фильтра отображения («Только сегодняшние» / «Последние N») ──
+        if !searching && self.p.section == SEC_ALL && filter_configured {
+            let bh = 32.0;
+            let by = list_top + g.dy;
+            let br: R = [g.cx, by, g.cw, bh];
+            let ba = l.pin(g.ca, TL, br[0], br[1]);
+            let bbr = l.pin(g.rg, ba, g.right, br[1] + bh);
+            let bplace = Place::new(br, ba).far(bbr, bbr);
+            l.quad(Q::new(bplace, fa(CARD_BG), 8.0).border(1.0, fa(CARD_BORDER)));
+            let mid = by + bh * 0.5;
+            let mut rx = g.right - 5.0;
+
+            let cfg_txt = lang.pick("Настроить", "Settings");
+            let cfg_lab = self.p.label(fs, cfg_txt, 11.5, false);
+            let cfg_w = self.p.text_w(cfg_lab) + 16.0;
+            let cr: R = [rx - cfg_w, by + 4.0, cfg_w, 24.0];
+            let ca = l.pin(g.rg, ba, cr[0], cr[1]);
+            let chv = self.p.hover_anim(anim_id(51, 2, 0), HistoryHit::OpenPrivacySettings, dt);
+            l.quad(
+                Q::new(Place::new(cr, ca), fa(mix(theme::FIELD_BG, theme::TAB_HOVER, chv)), 6.0)
+                    .border(1.0, fa(CARD_BORDER)),
+            );
+            l.text(cfg_lab, ca, (cr[0] + cfg_w * 0.5, mid), 0.5, Place::new(cr, ca), fa(theme::TEXT_DIM));
+            l.hit(cr, HistoryHit::OpenPrivacySettings);
+            rx -= cfg_w + 5.0;
+
+            if hidden_by_filter > 0 || self.show_all_override {
+                let tog_txt = if self.show_all_override {
+                    lang.pick("Вернуть фильтр", "Apply filter")
+                } else {
+                    lang.pick("Показать все", "Show all")
+                };
+                let tog_lab = self.p.label(fs, tog_txt, 11.5, false);
+                let tog_w = self.p.text_w(tog_lab) + 16.0;
+                let tr: R = [rx - tog_w, by + 4.0, tog_w, 24.0];
+                let ta = l.pin(g.rg, ba, tr[0], tr[1]);
+                let thv = self.p.hover_anim(anim_id(51, 3, 0), HistoryHit::ToggleShowAll, dt);
+                l.quad(
+                    Q::new(
+                        Place::new(tr, ta),
+                        fa(mix(with_alpha(theme::ACCENT_DIM, 0.35), with_alpha(theme::ACCENT_DIM, 0.65), thv)),
+                        6.0,
+                    )
+                    .border(1.0, fa(with_alpha(theme::ACCENT, 0.40))),
+                );
+                l.text(tog_lab, ta, (tr[0] + tog_w * 0.5, mid), 0.5, Place::new(tr, ta), fa(theme::TEXT));
+                l.hit(tr, HistoryHit::ToggleShowAll);
+                rx -= tog_w + 6.0;
+            }
+
+            let desc = format_history_filter_summary(
+                display_scope,
+                display_limit,
+                self.show_all_override,
+                hidden_by_filter,
+                store.entries.len(),
+                lang,
+            );
+            let dl = self.p.label(fs, &desc, 11.5, false);
+            let tw = (rx - 8.0 - (g.cx + 12.0)).max(40.0);
+            l.text(dl, ba, (g.cx + 12.0, mid), 0.0, Place::new([g.cx + 12.0, by, tw, bh], ba), fa(theme::TEXT_DIM));
+            list_top += bh + 8.0;
+        }
+
         // ── Основное содержимое ──
-        let now = now_unix_secs();
         if searching {
             let indices = store.search_indices(self.p.query());
-            self.draw_entries_grouped(fs, &mut l, &g, list_top, store, &indices, None, now, lang, dt);
+            self.draw_entries_grouped(fs, &mut l, &g, list_top, store, &indices, None, 0, now, lang, dt);
         } else {
             match self.p.section {
                 SEC_ALL => {
-                    let indices: Vec<usize> = (0..store.entries.len()).collect();
-                    self.draw_entries_grouped(fs, &mut l, &g, list_top, store, &indices, None, now, lang, dt);
+                    self.draw_entries_grouped(
+                        fs,
+                        &mut l,
+                        &g,
+                        list_top,
+                        store,
+                        &visible_all,
+                        None,
+                        hidden_by_filter,
+                        now,
+                        lang,
+                        dt,
+                    );
                 }
                 SEC_CLOSED => self.draw_closed_tabs(fs, &mut l, &g, list_top, store, now, lang, dt),
                 SEC_SITES => {
@@ -807,6 +906,7 @@ impl HistoryUi {
                             store,
                             &indices,
                             Some(&dom),
+                            0,
                             now,
                             lang,
                             dt,
@@ -838,6 +938,7 @@ impl HistoryUi {
         store: &HistoryStore,
         indices: &[usize],
         domain_header: Option<&str>,
+        hidden_by_filter: usize,
         now: i64,
         lang: Lang,
         dt: f32,
@@ -980,6 +1081,20 @@ impl HistoryUi {
         if day_groups.is_empty() {
             let (head, sub): (String, Option<String>) = if self.p.searching() {
                 (i18n::no_results(lang, self.p.query().trim()), None)
+            } else if hidden_by_filter > 0 {
+                (
+                    lang.pick("За сегодня посещений пока нет", "No visits today yet").into(),
+                    Some(match lang {
+                        Lang::Ru => format!(
+                            "В истории сохранено ещё {} — нажмите «Показать все» выше",
+                            format_visits_count(hidden_by_filter, lang)
+                        ),
+                        Lang::En => format!(
+                            "{} saved earlier — click \"Show all\" above",
+                            format_visits_count(hidden_by_filter, lang)
+                        ),
+                    }),
+                )
             } else {
                 (
                     lang.pick("История посещений пока пуста", "Your browsing history is empty").into(),
@@ -2182,6 +2297,41 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn format_history_filter_summary(
+    scope: HistoryDisplayScope,
+    limit: u32,
+    overridden: bool,
+    hidden: usize,
+    total: usize,
+    lang: Lang,
+) -> String {
+    if overridden {
+        return match lang {
+            Lang::Ru => format!("Показана вся история ({total})"),
+            Lang::En => format!("Showing all history ({total})"),
+        };
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if scope == HistoryDisplayScope::TodayOnly {
+        parts.push(lang.pick("Только сегодняшние", "Today only").into());
+    }
+    if limit > 0 {
+        parts.push(match lang {
+            Lang::Ru => format!("последние {limit}"),
+            Lang::En => format!("last {limit}"),
+        });
+    }
+    let base = parts.join(" · ");
+    if hidden > 0 {
+        match lang {
+            Lang::Ru => format!("{base} (скрыто {hidden})"),
+            Lang::En => format!("{base} ({hidden} hidden)"),
+        }
+    } else {
+        base
+    }
+}
+
 fn push_capped(dst: &mut String, text: &str, max_chars: usize) {
     let cur = dst.chars().count();
     if cur >= max_chars {
@@ -2239,7 +2389,19 @@ mod tests {
 
             for sec in 0..SECTION_COUNT {
                 ui.select_section(sec);
-                ui.update(&mut fs, 1.0, 0.016, &store, active_url, true, false, lang, (1280.0, 800.0));
+                ui.update(
+                    &mut fs,
+                    1.0,
+                    0.016,
+                    &store,
+                    active_url,
+                    true,
+                    false,
+                    HistoryDisplayScope::All,
+                    0,
+                    lang,
+                    (1280.0, 800.0),
+                );
                 let mut bg = Vec::new();
                 let mut texts = Vec::new();
                 let bounds = ui.build(&mut bg, &mut texts);
@@ -2257,9 +2419,47 @@ mod tests {
                 }
             }
 
+            // Фильтр «Только сегодняшние · последние 10» рендерится без обрезки и кнопка «Показать все» кликабельна
+            ui.select_section(SEC_ALL);
+            ui.update(
+                &mut fs,
+                1.0,
+                0.016,
+                &store,
+                active_url,
+                true,
+                false,
+                HistoryDisplayScope::TodayOnly,
+                10,
+                lang,
+                (1280.0, 800.0),
+            );
+            let mut bg_f = Vec::new();
+            let mut texts_f = Vec::new();
+            ui.build(&mut bg_f, &mut texts_f);
+            for t in &texts_f {
+                assert!(
+                    t.x + t.label.width() <= t.clip[2] + 1.0,
+                    "text clipped in filtered history ({lang:?}): {:?}",
+                    t.label.text()
+                );
+            }
+
             // Баннер при выключенной записи истории не обрезается и кнопка «Включить» кликабельна
             ui.select_section(SEC_ALL);
-            ui.update(&mut fs, 1.0, 0.016, &store, active_url, false, false, lang, (1280.0, 800.0));
+            ui.update(
+                &mut fs,
+                1.0,
+                0.016,
+                &store,
+                active_url,
+                false,
+                false,
+                HistoryDisplayScope::All,
+                0,
+                lang,
+                (1280.0, 800.0),
+            );
             let mut found_enable = false;
             for y in (180..240).step_by(4) {
                 for x in (850..1040).step_by(10) {
@@ -2276,7 +2476,19 @@ mod tests {
 
             // Поиск, Enter и переходы в другие окна
             ui.set_query("wgpu");
-            ui.update(&mut fs, 1.0, 0.016, &store, active_url, true, false, lang, (1280.0, 800.0));
+            ui.update(
+                &mut fs,
+                1.0,
+                0.016,
+                &store,
+                active_url,
+                true,
+                false,
+                HistoryDisplayScope::All,
+                0,
+                lang,
+                (1280.0, 800.0),
+            );
             assert_eq!(
                 ui.handle_enter(&store, lang),
                 HistoryAction::OpenUrl { url: "https://docs.rs/wgpu/latest/wgpu/".into(), background: false }
@@ -2285,7 +2497,19 @@ mod tests {
 
             // В боковой колонке доступны переходы во все остальные окна меню
             ui.select_section(SEC_ALL);
-            ui.update(&mut fs, 1.0, 0.016, &store, active_url, true, false, lang, (1280.0, 800.0));
+            ui.update(
+                &mut fs,
+                1.0,
+                0.016,
+                &store,
+                active_url,
+                true,
+                false,
+                HistoryDisplayScope::All,
+                0,
+                lang,
+                (1280.0, 800.0),
+            );
             let mut switched = Vec::new();
             for y in (450..660).step_by(4) {
                 if let HistoryHit::SwitchMenu(k) = ui.hit((300.0, y as f32))
@@ -2332,7 +2556,19 @@ mod tests {
         // Просмотр домена из «По сайтам», быстрое переключение исключения и возврат по Esc
         let mut fs = gfx::make_font_system();
         ui.select_section(SEC_SITES);
-        ui.update(&mut fs, 1.0, 0.016, &store, active_url, true, false, Lang::Ru, (1280.0, 800.0));
+        ui.update(
+            &mut fs,
+            1.0,
+            0.016,
+            &store,
+            active_url,
+            true,
+            false,
+            HistoryDisplayScope::All,
+            0,
+            Lang::Ru,
+            (1280.0, 800.0),
+        );
         assert_eq!(ui.apply_hit(HistoryHit::OpenDomain(0), &store, active_url, Lang::Ru), HistoryAction::None);
         assert_eq!(ui.selected_domain.as_deref(), Some("github.com"));
         // github.com уже в списке исключений -> клик снимает исключение
@@ -2347,7 +2583,19 @@ mod tests {
         // Раздел «Исключения»: заполнение текущим сайтом, флажок удаления прежних и отправка по Enter
         ui.select_section(SEC_EXCLUSIONS);
         assert_eq!(ui.focus, HistoryInputTarget::ExcludeDomain);
-        ui.update(&mut fs, 1.0, 0.016, &store, active_url, true, false, Lang::Ru, (1280.0, 800.0));
+        ui.update(
+            &mut fs,
+            1.0,
+            0.016,
+            &store,
+            active_url,
+            true,
+            false,
+            HistoryDisplayScope::All,
+            0,
+            Lang::Ru,
+            (1280.0, 800.0),
+        );
         assert_eq!(ui.apply_hit(HistoryHit::ExcludeFillCurrent, &store, active_url, Lang::Ru), HistoryAction::None);
         assert_eq!(ui.exclude_input, "secret.example.org");
         ui.apply_hit(HistoryHit::ExcludeTogglePurge, &store, active_url, Lang::Ru);
@@ -2394,11 +2642,35 @@ mod tests {
         ui.open(Duration::from_secs(60), Some(1.0));
         ui.select_section(SEC_EXCLUSIONS);
         ui.exclude_input = "example.org".into();
-        ui.update(&mut fs, scale, 0.016, &store, "https://example.org", true, false, Lang::Ru, win);
+        ui.update(
+            &mut fs,
+            scale,
+            0.016,
+            &store,
+            "https://example.org",
+            true,
+            false,
+            HistoryDisplayScope::All,
+            0,
+            Lang::Ru,
+            win,
+        );
         assert!(ui.p.scroll_max > 80.0);
         for scroll in [0.0f32, 50.0, 90.0, 140.0, ui.p.scroll_max] {
             ui.p.scroll.snap(scroll);
-            ui.update(&mut fs, scale, 0.016, &store, "https://example.org", true, false, Lang::Ru, win);
+            ui.update(
+                &mut fs,
+                scale,
+                0.016,
+                &store,
+                "https://example.org",
+                true,
+                false,
+                HistoryDisplayScope::All,
+                0,
+                Lang::Ru,
+                win,
+            );
             let mut bg = Vec::new();
             let mut texts = Vec::new();
             ui.build(&mut bg, &mut texts);

@@ -8,6 +8,7 @@ use winit::window::ResizeDirection;
 use wry::WebView;
 
 use crate::anim::{Anim, FAST, NORMAL, Spring};
+use crate::downloads::DownloadSummary;
 use crate::gfx::{Label, Quad, Text};
 use crate::settings::ToolbarButton;
 use crate::site_permissions::{CertErrorInfo, ConnectionSecurity};
@@ -104,6 +105,7 @@ pub enum Hit {
     Address,
     SavePromptAccept,
     SavePromptDismiss,
+    DownloadPill,
 }
 
 /// Действие средней кнопки мыши (срабатывает при отпускании на том же элементе)
@@ -698,6 +700,16 @@ pub struct Browser {
     save_prompt_label: Label,
     save_prompt_hover: Anim,
     save_dismiss_hover: Anim,
+    /// Состояние активных загрузок для индикатора на кнопке тулбара и временной пилюли
+    pub downloads_active: usize,
+    pub downloads_in_progress: usize,
+    pub downloads_progress: Option<f32>,
+    pub downloads_unseen: bool,
+    download_pill_text: Option<String>,
+    download_pill_label: Label,
+    download_pill_icon: Label,
+    download_pill_hover: Anim,
+    download_indeterminate: f32,
     scale: f32,
     pub maximized: bool,
     /// Логический размер окна
@@ -792,6 +804,15 @@ impl Browser {
             save_prompt_label: Label::new(fs, 12.0),
             save_prompt_hover: Anim::new(0.0, FAST),
             save_dismiss_hover: Anim::new(0.0, FAST),
+            downloads_active: 0,
+            downloads_in_progress: 0,
+            downloads_progress: None,
+            downloads_unseen: false,
+            download_pill_text: None,
+            download_pill_label: Label::new(fs, 12.0),
+            download_pill_icon: Label::icon(fs, 12.5, "\u{E896}", s),
+            download_pill_hover: Anim::new(0.0, FAST),
+            download_indeterminate: 0.0,
             scale,
             maximized: false,
             size: (1280.0, 800.0),
@@ -1179,6 +1200,44 @@ impl Browser {
         if let Some(txt) = &self.save_prompt_text {
             self.save_prompt_label.set(fs, txt, scale);
         }
+        self.download_pill_icon.set(fs, "\u{E896}", scale);
+        if let Some(txt) = &self.download_pill_text {
+            self.download_pill_label.set(fs, txt, scale);
+        }
+    }
+
+    /// Обновляет индикатор загрузок на кнопке тулбара и (если кнопка не закреплена) временную пилюлю.
+    pub fn set_downloads_indicator(&mut self, fs: &mut FontSystem, sum: &DownloadSummary, lang: crate::i18n::Lang) {
+        self.downloads_active = sum.active_count;
+        self.downloads_in_progress = sum.in_progress_count;
+        self.downloads_progress = sum.progress;
+        self.downloads_unseen = sum.has_unseen_completed;
+
+        let next_pill = if sum.active_count > 0 {
+            if sum.in_progress_count == 0 {
+                Some(lang.pick("Пауза", "Paused").to_string())
+            } else if let Some(p) = sum.progress {
+                let pct = (p * 100.0).round() as u32;
+                if sum.active_count > 1 {
+                    Some(format!("{pct}% ({})", sum.active_count))
+                } else {
+                    Some(format!("{pct}%"))
+                }
+            } else {
+                Some(lang.pick("Загрузка…", "Downloading…").to_string())
+            }
+        } else if sum.recent_completed_name.is_some() {
+            Some(lang.pick("Скачано", "Downloaded").to_string())
+        } else {
+            None
+        };
+
+        if self.download_pill_text != next_pill {
+            if let Some(t) = &next_pill {
+                self.download_pill_label.set(fs, t, self.scale);
+            }
+            self.download_pill_text = next_pill;
+        }
     }
 
     pub fn set_save_prompt(&mut self, fs: &mut FontSystem, text: Option<String>) {
@@ -1270,11 +1329,31 @@ impl Browser {
         ))
     }
 
+    fn download_pill_rect(&self) -> Option<R> {
+        if self.toolbar_buttons.contains(&ToolbarButton::Downloads) || self.save_prompt_text.is_some() {
+            return None;
+        }
+        self.download_pill_text.as_ref()?;
+        let limit = self.right_area_limit();
+        let h = 28.0;
+        let y = STRIP_H + (TOOLBAR_H - h) * 0.5;
+        let label_w = (self.download_pill_label.width() / self.scale).clamp(32.0, 120.0);
+        let w = 26.0 + label_w + 10.0;
+        let max_avail = (limit - FIELD_X - 140.0).max(0.0);
+        if w > max_avail {
+            return None;
+        }
+        Some(R { x: limit - w, y, w, h })
+    }
+
     fn field_rect(&self) -> R {
         let h = 32.0;
         let right = match self.save_prompt_rects() {
             Some((acc, _)) => acc.x - 6.0,
-            None => self.right_area_limit(),
+            None => match self.download_pill_rect() {
+                Some(dp) => dp.x - 6.0,
+                None => self.right_area_limit(),
+            },
         };
         R { x: FIELD_X, y: STRIP_H + (TOOLBAR_H - h) * 0.5, w: (right - FIELD_X).max(80.0), h }
     }
@@ -1389,6 +1468,11 @@ impl Browser {
             if dis.contains(p) {
                 return Hit::SavePromptDismiss;
             }
+        }
+        if let Some(dp) = self.download_pill_rect()
+            && dp.contains(p)
+        {
+            return Hit::DownloadPill;
         }
         if self.site_info_rect().contains(p) {
             return Hit::SiteInfo;
@@ -1560,12 +1644,19 @@ impl Browser {
         self.site_info_press.set(if pressed == Some(Hit::SiteInfo) && hover == Hit::SiteInfo { 1.0 } else { 0.0 });
         self.save_prompt_hover.set(if hover == Hit::SavePromptAccept { 1.0 } else { 0.0 });
         self.save_dismiss_hover.set(if hover == Hit::SavePromptDismiss { 1.0 } else { 0.0 });
+        self.download_pill_hover.set(if hover == Hit::DownloadPill { 1.0 } else { 0.0 });
         busy |= self.field.focus.step(dt);
         busy |= self.field.hover.step(dt);
         busy |= self.site_info_hover.step(dt);
         busy |= self.site_info_press.step(dt);
         busy |= self.save_prompt_hover.step(dt);
         busy |= self.save_dismiss_hover.step(dt);
+        busy |= self.download_pill_hover.step(dt);
+
+        if self.downloads_in_progress > 0 && self.downloads_progress.is_none() {
+            self.download_indeterminate = (self.download_indeterminate + dt * 0.9).fract();
+            busy = true;
+        }
 
         // «Главная» — встроенная страница, открывается мгновенно: полоса загрузки ей ни к чему
         let loading = self.active_loading();
@@ -1798,6 +1889,17 @@ impl Browser {
                 bg.push(Quad::new(r.px(s), c, 8.0 * s));
             }
             let (ic, dot) = match tb {
+                ToolbarButton::Downloads if self.downloads_active > 0 => {
+                    let c = if self.downloads_in_progress == 0 {
+                        [0.95, 0.74, 0.34, 1.0]
+                    } else {
+                        mix(theme::ACCENT, [1.0; 4], hv * 0.35)
+                    };
+                    (c, false)
+                }
+                ToolbarButton::Downloads if self.downloads_unseen => {
+                    (mix(theme::ACCENT, [1.0; 4], hv * 0.35), true)
+                }
                 ToolbarButton::Passwords if self.passwords_matched || self.save_prompt_text.is_some() => {
                     (mix(theme::ACCENT, [1.0; 4], hv * 0.35), true)
                 }
@@ -1813,6 +1915,26 @@ impl Browser {
                 _ => (mix(theme::TEXT_DIM, theme::TEXT, hv), false),
             };
             self.icon(&self.tb_icons[i], r, ic, texts);
+            if tb == ToolbarButton::Downloads && self.downloads_active > 0 {
+                let bw = r.w - 8.0;
+                let bx = r.x + 4.0;
+                let by = r.y + r.h - 4.0;
+                let bh = 2.5;
+                fg.push(Quad::new(R { x: bx, y: by, w: bw, h: bh }.px(s), [1.0, 1.0, 1.0, 0.14], 1.25 * s));
+                let col = if self.downloads_in_progress == 0 {
+                    [0.95, 0.74, 0.34, 1.0]
+                } else {
+                    theme::ACCENT
+                };
+                if let Some(p) = self.downloads_progress {
+                    let fw = (bw * p.clamp(0.0, 1.0)).max(3.0);
+                    fg.push(Quad::new(R { x: bx, y: by, w: fw, h: bh }.px(s), col, 1.25 * s));
+                } else {
+                    let sw = bw * 0.42;
+                    let sx = bx + (bw - sw) * (0.5 - 0.5 * (self.download_indeterminate * std::f32::consts::TAU).cos());
+                    fg.push(Quad::new(R { x: sx, y: by, w: sw, h: bh }.px(s), col, 1.25 * s));
+                }
+            }
             if dot {
                 let d = 5.0;
                 fg.push(Quad::new(
@@ -1820,6 +1942,52 @@ impl Browser {
                     theme::ACCENT,
                     d * 0.5 * s,
                 ));
+            }
+        }
+
+        // Компактная пилюля прогресса загрузки (когда кнопка «Загрузки» не закреплена на панели)
+        if let Some(dp) = self.download_pill_rect() {
+            let hv = self.download_pill_hover.value;
+            let active = self.downloads_active > 0;
+            let paused = active && self.downloads_in_progress == 0;
+            let accent_col = if paused {
+                [0.95, 0.74, 0.34, 1.0]
+            } else if active {
+                theme::ACCENT
+            } else {
+                [0.40, 0.84, 0.58, 1.0]
+            };
+            let bg_c = mix(with_alpha(accent_col, 0.16), with_alpha(accent_col, 0.28), hv);
+            let brd_c = mix(with_alpha(accent_col, 0.38), with_alpha(accent_col, 0.72), hv);
+            bg.push(Quad::new(dp.px(s), bg_c, 8.0 * s).with_border(1.0 * s, brd_c));
+
+            let icon_r = R { x: dp.x + 4.0, y: dp.y, w: 20.0, h: dp.h };
+            self.icon(&self.download_pill_icon, icon_r, accent_col, texts);
+
+            let lx = (dp.x + 25.0) * s;
+            let ly = (dp.y + dp.h * 0.5) * s - self.download_pill_label.line_h() * 0.5;
+            texts.push(Text {
+                label: &self.download_pill_label,
+                x: lx,
+                y: ly,
+                clip: dp.px(s).into_clip(),
+                color: mix(theme::TEXT, [1.0; 4], hv * 0.25),
+            });
+
+            if active {
+                let bx = dp.x + 6.0;
+                let bw = (dp.w - 12.0).max(12.0);
+                let by = dp.y + dp.h - 3.5;
+                let bh = 2.0;
+                fg.push(Quad::new(R { x: bx, y: by, w: bw, h: bh }.px(s), [1.0, 1.0, 1.0, 0.12], 1.0 * s));
+                if let Some(p) = self.downloads_progress {
+                    let fw = (bw * p.clamp(0.0, 1.0)).max(4.0);
+                    fg.push(Quad::new(R { x: bx, y: by, w: fw, h: bh }.px(s), accent_col, 1.0 * s));
+                } else {
+                    let sw = bw * 0.35;
+                    let sx = bx + (bw - sw) * (0.5 - 0.5 * (self.download_indeterminate * std::f32::consts::TAU).cos());
+                    fg.push(Quad::new(R { x: sx, y: by, w: sw, h: bh }.px(s), accent_col, 1.0 * s));
+                }
             }
         }
 
@@ -2391,6 +2559,24 @@ mod tests {
             let ic = &b.tb_icons[tb.index()];
             assert!(ic.width() > 0.0 && ic.line_h() > 0.0, "empty icon for {tb:?}");
         }
+
+        // Пилюля загрузки видна, когда кнопка «Загрузки» не закреплена, и скрывается, когда закреплена
+        b.set_save_prompt(&mut fs, None);
+        b.set_toolbar_buttons(&[]);
+        let dl_sum = DownloadSummary {
+            active_count: 1,
+            in_progress_count: 1,
+            progress: Some(0.45),
+            ..DownloadSummary::default()
+        };
+        b.set_downloads_indicator(&mut fs, &dl_sum, crate::i18n::Lang::Ru);
+        let dp = b.download_pill_rect().expect("download pill should show when button not pinned");
+        assert_eq!(b.hit((dp.x + dp.w * 0.5, dp.y + dp.h * 0.5)), Hit::DownloadPill);
+
+        b.set_toolbar_buttons(&[ToolbarButton::Downloads]);
+        assert!(b.download_pill_rect().is_none(), "pill should hide when Downloads toolbar button is pinned");
+        let dr = b.toolbar_btn_rect(0);
+        assert_eq!(b.hit((dr.x + dr.w * 0.5, dr.y + dr.h * 0.5)), Hit::ToolbarButton(ToolbarButton::Downloads));
     }
 
     #[test]

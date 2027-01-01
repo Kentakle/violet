@@ -19,6 +19,7 @@ use wry::{WebView, WebViewExtWindows};
 use crate::browser;
 use crate::i18n::{self, Lang};
 use crate::panel::norm;
+use crate::settings::HistoryDisplayScope;
 
 /// Максимум записей, сохраняемых в истории (хватает на месяцы, файл остаётся быстрым и компактным).
 pub const MAX_HISTORY_ENTRIES: usize = 5_000;
@@ -730,6 +731,52 @@ impl HistoryStore {
         list
     }
 
+    /// Индексы записей для ленты «Вся история» с учётом настроек отображения:
+    /// «Все / Только сегодняшние» (проверяет реальную локальную дату каждой записи по `visited_at`,
+    /// чтобы после закрытия и повторного открытия браузера сегодняшняя история не слетала)
+    /// и лимита количества последних записей (`0` = без ограничения).
+    pub fn visible_indices(&self, scope: HistoryDisplayScope, limit: u32, now: i64) -> Vec<usize> {
+        let today = unix_to_local_datetime(now).date_key();
+        self.filter_indices_by_date(scope, limit, |ts| unix_to_local_datetime(ts).date_key() == today)
+    }
+
+    /// Детерминированный вариант `visible_indices` с явным смещением часового пояса (для тестов).
+    #[cfg(test)]
+    pub fn visible_indices_with_offset(
+        &self,
+        scope: HistoryDisplayScope,
+        limit: u32,
+        now: i64,
+        offset_secs: i64,
+    ) -> Vec<usize> {
+        let today = unix_to_datetime_with_offset(now, offset_secs).date_key();
+        self.filter_indices_by_date(scope, limit, |ts| {
+            unix_to_datetime_with_offset(ts, offset_secs).date_key() == today
+        })
+    }
+
+    fn filter_indices_by_date(
+        &self,
+        scope: HistoryDisplayScope,
+        limit: u32,
+        is_today: impl Fn(i64) -> bool,
+    ) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| match scope {
+                HistoryDisplayScope::All => true,
+                HistoryDisplayScope::TodayOnly => is_today(e.visited_at),
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if limit > 0 {
+            out.truncate(limit as usize);
+        }
+        out
+    }
+
     /// Индексы записей для конкретного сайта (`SiteGroup::domain`).
     pub fn entries_for_domain(&self, domain: &str) -> Vec<usize> {
         self.entries
@@ -1375,5 +1422,53 @@ mod tests {
         // После удаления исключения запись снова работает
         assert!(store.remove_exclusion("example.com"));
         assert!(store.record_visit_at(7, "https://example.com/again", Some("Again"), 2_100));
+    }
+
+    #[test]
+    fn today_only_and_limit_persist_across_restart_and_roll_over_at_midnight() {
+        let mut store = HistoryStore::empty();
+        // 2026-12-31 12:00 UTC = 17:00 UTC+5
+        let offset = 5 * 3_600;
+        let now = days_from_civil(2026, 12, 31) * 86_400 + 12 * 3_600;
+        // 12 визитов сегодня и 3 визита вчера
+        for i in 0..3 {
+            store.record_visit_at(1, &format!("https://old{i}.example/"), Some("Old"), now - 86_400 - i * 60);
+        }
+        for i in 0..12 {
+            store.record_visit_at(2, &format!("https://today{i}.example/"), Some("Today"), now - (12 - i) * 60);
+        }
+
+        // Закрытие и повторное открытие браузера в тот же день (20:00 UTC+5)
+        let tsv = store.to_tsv();
+        let reopened = HistoryStore::from_tsv(&tsv);
+        assert_eq!(reopened.entries.len(), 15);
+        let later_same_day = now + 3 * 3_600;
+
+        // Режим «Только сегодняшние» без лимита сохраняет все 12 сегодняшних визитов после перезапуска
+        let today_all =
+            reopened.visible_indices_with_offset(HistoryDisplayScope::TodayOnly, 0, later_same_day, offset);
+        assert_eq!(today_all.len(), 12);
+
+        // Режим «Только сегодняшние» + последние 10
+        let today_10 =
+            reopened.visible_indices_with_offset(HistoryDisplayScope::TodayOnly, 10, later_same_day, offset);
+        assert_eq!(today_10.len(), 10);
+        assert_eq!(reopened.entries[today_10[0]].url, "https://today11.example/");
+        assert_eq!(reopened.entries[today_10[9]].url, "https://today2.example/");
+
+        // Режим «Все» + последние 10
+        let all_10 = reopened.visible_indices_with_offset(HistoryDisplayScope::All, 10, later_same_day, offset);
+        assert_eq!(all_10.len(), 10);
+
+        // На следующий день (после локальной полуночи, 2027-01-01 00:30 UTC+5)
+        let next_day = days_from_civil(2027, 1, 1) * 86_400 - offset + 1_800;
+        let next_day_today =
+            reopened.visible_indices_with_offset(HistoryDisplayScope::TodayOnly, 10, next_day, offset);
+        assert!(next_day_today.is_empty());
+        // При возврате на «Все» вся история на диске сохранена
+        assert_eq!(
+            reopened.visible_indices_with_offset(HistoryDisplayScope::All, 0, next_day, offset).len(),
+            15
+        );
     }
 }

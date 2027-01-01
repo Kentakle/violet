@@ -2990,7 +2990,13 @@ mod tests {
         }
         assert_eq!(
             switched,
-            vec![MenuKind::Settings, MenuKind::History, MenuKind::Extensions, MenuKind::Cookies]
+            vec![
+                MenuKind::Settings,
+                MenuKind::History,
+                MenuKind::Downloads,
+                MenuKind::Extensions,
+                MenuKind::Cookies
+            ]
         );
         assert!(matches!(
             ui.apply_hit(PmHit::SwitchMenu(MenuKind::Settings), &store, "", Lang::Ru),

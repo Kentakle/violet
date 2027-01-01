@@ -53,6 +53,7 @@ pub const ICON_SEARCH: &str = "\u{E721}";
 pub const ICON_CLEAR: &str = "\u{E711}";
 pub const ICON_SETTINGS: &str = "\u{E713}";
 pub const ICON_HISTORY: &str = "\u{E81C}";
+pub const ICON_DOWNLOADS: &str = "\u{E896}";
 pub const ICON_EXTENSIONS: &str = "\u{EA86}";
 pub const ICON_PASSWORDS: &str = "\u{E8D7}";
 pub const ICON_COOKIES: &str = "\u{EA18}";
@@ -62,15 +63,17 @@ pub const ICON_COOKIES: &str = "\u{EA18}";
 pub enum MenuKind {
     Settings,
     History,
+    Downloads,
     Extensions,
     Passwords,
     Cookies,
 }
 
 impl MenuKind {
-    pub const ALL: [MenuKind; 5] = [
+    pub const ALL: [MenuKind; 6] = [
         MenuKind::Settings,
         MenuKind::History,
+        MenuKind::Downloads,
         MenuKind::Extensions,
         MenuKind::Passwords,
         MenuKind::Cookies,
@@ -80,6 +83,7 @@ impl MenuKind {
         match self {
             MenuKind::Settings => lang.pick("Параметры", "Settings"),
             MenuKind::History => lang.pick("История", "History"),
+            MenuKind::Downloads => lang.pick("Загрузки", "Downloads"),
             MenuKind::Extensions => lang.pick("Расширения", "Extensions"),
             MenuKind::Passwords => lang.pick("Пароли", "Passwords"),
             MenuKind::Cookies => lang.pick("Cookie", "Cookies"),
@@ -90,6 +94,7 @@ impl MenuKind {
         match self {
             MenuKind::Settings => ICON_SETTINGS,
             MenuKind::History => ICON_HISTORY,
+            MenuKind::Downloads => ICON_DOWNLOADS,
             MenuKind::Extensions => ICON_EXTENSIONS,
             MenuKind::Passwords => ICON_PASSWORDS,
             MenuKind::Cookies => ICON_COOKIES,
@@ -100,6 +105,7 @@ impl MenuKind {
         match self {
             MenuKind::Settings => Action::Settings,
             MenuKind::History => Action::History,
+            MenuKind::Downloads => Action::Downloads,
             MenuKind::Extensions => Action::Extensions,
             MenuKind::Passwords => Action::Passwords,
             MenuKind::Cookies => Action::Cookies,
@@ -827,7 +833,13 @@ impl<H: Copy + PartialEq> Panel<H> {
         }
 
         // ── Прокручиваемая область боковой колонки (разделы + переходы в другие окна) ──
-        let item_h = if cfg.sections.len() >= 7 { 34.0 } else { 36.0 };
+        let item_h = if cfg.sections.len() >= 7 {
+            32.0
+        } else if cfg.sections.len() == 6 {
+            34.0
+        } else {
+            36.0
+        };
         let step = item_h + 2.0;
         let side_top = my + 92.0;
         let side_first_y = my + 98.0;
@@ -840,15 +852,16 @@ impl<H: Copy + PartialEq> Panel<H> {
 
         let sections_h = if cfg.sections.is_empty() { 0.0 } else { cfg.sections.len() as f32 * step - 2.0 };
         let sections_bottom = side_first_y + sections_h;
-        let nav_h = 30.0;
+        let nav_h = 27.0;
         let nav_step = nav_h + 2.0;
         let nav_count = MenuKind::ALL.len().saturating_sub(1);
         let nav_block_h = if nav_count == 0 { 0.0 } else { nav_count as f32 * nav_step - 2.0 };
         let nav_bottom_pinned = my + mh - 42.0;
         let nav_top_pinned = nav_bottom_pinned - nav_block_h;
-        let nav_top_flow = if cfg.sections.is_empty() { side_first_y + 10.0 } else { sections_bottom + 20.0 };
+        let nav_gap = if cfg.sections.len() >= 7 { 14.0 } else { 18.0 };
+        let nav_top_flow = if cfg.sections.is_empty() { side_first_y + 10.0 } else { sections_bottom + nav_gap };
         let nav_top_base = nav_top_pinned.max(nav_top_flow);
-        let div_y_base = nav_top_base - 10.0;
+        let div_y_base = nav_top_base - (nav_gap * 0.5).min(9.0);
         let content_bottom =
             if nav_count > 0 { nav_top_base + nav_block_h + 4.0 } else { sections_bottom + 4.0 };
 
@@ -1376,7 +1389,7 @@ mod tests {
         }
         assert_eq!(
             switched,
-            vec![MenuKind::History, MenuKind::Extensions, MenuKind::Passwords, MenuKind::Cookies]
+            vec![MenuKind::History, MenuKind::Downloads, MenuKind::Extensions, MenuKind::Passwords, MenuKind::Cookies]
         );
         assert_eq!(panel.hit((left_pos.0, g.my + 70.0), TestHit::None), TestHit::Search);
         assert_eq!(panel.hit((left_pos.0, g.my + g.mh - 20.0), TestHit::None), TestHit::Panel);

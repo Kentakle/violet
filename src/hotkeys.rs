@@ -23,17 +23,24 @@ pub enum ActionGroup {
     Tabs,
     Navigation,
     Windows,
+    Developer,
 }
 
 impl ActionGroup {
     /// Порядок подразделов: от основных ежедневных действий к вспомогательным
-    pub const ALL: [ActionGroup; 3] = [ActionGroup::Tabs, ActionGroup::Navigation, ActionGroup::Windows];
+    pub const ALL: [ActionGroup; 4] = [
+        ActionGroup::Tabs,
+        ActionGroup::Navigation,
+        ActionGroup::Windows,
+        ActionGroup::Developer,
+    ];
 
     pub fn title(self, lang: Lang) -> &'static str {
         match self {
             ActionGroup::Tabs => lang.pick("Вкладки", "Tabs"),
             ActionGroup::Navigation => lang.pick("Навигация", "Navigation"),
             ActionGroup::Windows => lang.pick("Окна и меню", "Windows & menus"),
+            ActionGroup::Developer => lang.pick("Разработчик", "Developer"),
         }
     }
 }
@@ -51,13 +58,18 @@ pub enum Action {
     Forward,
     Settings,
     History,
+    Downloads,
     Extensions,
     Passwords,
     Cookies,
+    DevTools,
+    InspectElement,
+    DevToolsConsole,
+    ViewSource,
 }
 
 impl Action {
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 19;
 
     /// Порядок и подписи для списка в параметрах (внутри своей группы `Action::group`)
     pub const ALL: [Action; Self::COUNT] = [
@@ -72,9 +84,14 @@ impl Action {
         Action::Forward,
         Action::Settings,
         Action::History,
+        Action::Downloads,
         Action::Extensions,
         Action::Passwords,
         Action::Cookies,
+        Action::DevTools,
+        Action::InspectElement,
+        Action::DevToolsConsole,
+        Action::ViewSource,
     ];
 
     pub const fn index(self) -> usize {
@@ -90,9 +107,14 @@ impl Action {
             Action::Forward => 8,
             Action::Settings => 9,
             Action::History => 10,
-            Action::Extensions => 11,
-            Action::Passwords => 12,
-            Action::Cookies => 13,
+            Action::Downloads => 11,
+            Action::Extensions => 12,
+            Action::Passwords => 13,
+            Action::Cookies => 14,
+            Action::DevTools => 15,
+            Action::InspectElement => 16,
+            Action::DevToolsConsole => 17,
+            Action::ViewSource => 18,
         }
     }
 
@@ -109,9 +131,14 @@ impl Action {
             Action::Forward => "forward",
             Action::Settings => "settings",
             Action::History => "history",
+            Action::Downloads => "downloads",
             Action::Extensions => "extensions",
             Action::Passwords => "passwords",
             Action::Cookies => "cookies",
+            Action::DevTools => "devtools",
+            Action::InspectElement => "inspect_element",
+            Action::DevToolsConsole => "devtools_console",
+            Action::ViewSource => "view_source",
         }
     }
 
@@ -125,8 +152,14 @@ impl Action {
                 ActionGroup::Tabs
             }
             Action::FocusAddress | Action::Reload | Action::Back | Action::Forward => ActionGroup::Navigation,
-            Action::Settings | Action::History | Action::Extensions | Action::Passwords | Action::Cookies => {
-                ActionGroup::Windows
+            Action::Settings
+            | Action::History
+            | Action::Downloads
+            | Action::Extensions
+            | Action::Passwords
+            | Action::Cookies => ActionGroup::Windows,
+            Action::DevTools | Action::InspectElement | Action::DevToolsConsole | Action::ViewSource => {
+                ActionGroup::Developer
             }
         }
     }
@@ -144,9 +177,14 @@ impl Action {
             Action::Forward => lang.pick("Вперёд", "Forward"),
             Action::Settings => lang.pick("Параметры", "Settings"),
             Action::History => lang.pick("История", "History"),
+            Action::Downloads => lang.pick("Загрузки", "Downloads"),
             Action::Extensions => lang.pick("Расширения", "Extensions"),
             Action::Passwords => lang.pick("Менеджер паролей", "Password manager"),
             Action::Cookies => lang.pick("Менеджер cookie", "Cookie manager"),
+            Action::DevTools => lang.pick("Инструменты разработчика", "Developer tools"),
+            Action::InspectElement => lang.pick("Инспектор элементов", "Inspect element"),
+            Action::DevToolsConsole => lang.pick("Консоль разработчика", "Developer console"),
+            Action::ViewSource => lang.pick("Код страницы", "View page source"),
         }
     }
 
@@ -156,11 +194,16 @@ impl Action {
             self,
             Action::Settings
                 | Action::History
+                | Action::Downloads
                 | Action::Extensions
                 | Action::Passwords
                 | Action::Cookies
                 | Action::NewTab
                 | Action::ReopenTab
+                | Action::DevTools
+                | Action::InspectElement
+                | Action::DevToolsConsole
+                | Action::ViewSource
         )
     }
 
@@ -183,9 +226,19 @@ impl Action {
             Action::Forward => const { &[KeyCombo::new(false, false, true, KeyCode::ArrowRight)] },
             Action::Settings => const { &[KeyCombo::new(true, false, false, KeyCode::Comma)] },
             Action::History => const { &[KeyCombo::new(true, false, false, KeyCode::KeyH)] },
+            Action::Downloads => const { &[KeyCombo::new(true, false, false, KeyCode::KeyJ)] },
             Action::Extensions => const { &[KeyCombo::new(true, false, false, KeyCode::Period)] },
             Action::Passwords => const { &[KeyCombo::new(true, false, false, KeyCode::Slash)] },
             Action::Cookies => const { &[KeyCombo::new(true, false, false, KeyCode::Semicolon)] },
+            Action::DevTools => const {
+                &[
+                    KeyCombo::new(false, false, false, KeyCode::F12),
+                    KeyCombo::new(true, true, false, KeyCode::KeyI),
+                ]
+            },
+            Action::InspectElement => const { &[KeyCombo::new(true, true, false, KeyCode::KeyC)] },
+            Action::DevToolsConsole => const { &[KeyCombo::new(true, true, false, KeyCode::KeyJ)] },
+            Action::ViewSource => const { &[KeyCombo::new(true, false, false, KeyCode::KeyU)] },
         }
     }
 }
@@ -816,6 +869,38 @@ pub fn primary_key_compact(action: Action) -> Option<String> {
     with_active(|b| b.primary(action).map(KeyCombo::format_compact))
 }
 
+/// Проверяет, совпадает ли нажатие в WebView2 с нативным системным ускорителем DevTools
+/// именно для данного действия (тогда его лучше пропустить в WebView2 напрямую:
+/// `F12` / `Ctrl+Shift+I` переключает окно DevTools, `Ctrl+Shift+C` включает выбор элемента,
+/// `Ctrl+Shift+J` открывает сразу вкладку «Консоль»).
+pub const fn is_native_webview_devtools_combo(
+    action: Action,
+    vk: u32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+) -> bool {
+    if alt {
+        return false;
+    }
+    match action {
+        Action::DevTools => (!ctrl && !shift && vk == 0x7B) || (ctrl && shift && vk == b'I' as u32),
+        Action::InspectElement => ctrl && shift && vk == b'C' as u32,
+        Action::DevToolsConsole => ctrl && shift && vk == b'J' as u32,
+        _ => false,
+    }
+}
+
+/// Является ли нажатие одним из встроенных в WebView2 ускорителей DevTools
+/// (`F12`, `Ctrl+Shift+I`, `Ctrl+Shift+C`, `Ctrl+Shift+J`).
+pub const fn is_native_webview_devtools_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
+    if alt {
+        return false;
+    }
+    (!ctrl && !shift && vk == 0x7B)
+        || (ctrl && shift && matches!(vk, x if x == b'I' as u32 || x == b'C' as u32 || x == b'J' as u32))
+}
+
 /// Клавиша последнего сработавшего (или только что записанного) сочетания, пока её держат
 /// (virtual-key, 0 — нет). Её автоповтор ничего не печатает, даже когда модификатор уже
 /// отпущен: отпустили Ctrl раньше «,» — и дальше в поиск параметров (или в страницу)
@@ -890,6 +975,7 @@ mod tests {
         let b = HotkeyBindings::defaults();
         assert_eq!(b.primary(Action::Settings).unwrap().format(), "Ctrl + ,");
         assert_eq!(b.primary(Action::History).unwrap().format(), "Ctrl + H");
+        assert_eq!(b.primary(Action::Downloads).unwrap().format(), "Ctrl + J");
         assert_eq!(b.primary(Action::Extensions).unwrap().format(), "Ctrl + .");
         assert_eq!(b.primary(Action::Passwords).unwrap().format(), "Ctrl + /");
         assert_eq!(b.primary(Action::Cookies).unwrap().format(), "Ctrl + ;");
@@ -901,11 +987,28 @@ mod tests {
         assert_eq!(b.combos(Action::Reload).len(), 2);
         assert_eq!(b.combos(Action::Reload)[0].format(), "Ctrl + R");
         assert_eq!(b.combos(Action::Reload)[1].format(), "F5");
+        assert_eq!(b.combos(Action::DevTools).len(), 2);
+        assert_eq!(b.combos(Action::DevTools)[0].format(), "F12");
+        assert_eq!(b.combos(Action::DevTools)[1].format(), "Ctrl + Shift + I");
+        assert_eq!(b.primary(Action::InspectElement).unwrap().format(), "Ctrl + Shift + C");
+        assert_eq!(b.primary(Action::DevToolsConsole).unwrap().format(), "Ctrl + Shift + J");
+        assert_eq!(b.primary(Action::ViewSource).unwrap().format(), "Ctrl + U");
+
+        // Нативные ускорители DevTools WebView2 распознаются точно
+        assert!(is_native_webview_devtools_combo(Action::DevTools, 0x7B, false, false, false));
+        assert!(is_native_webview_devtools_combo(Action::DevTools, b'I' as u32, true, true, false));
+        assert!(is_native_webview_devtools_combo(Action::InspectElement, b'C' as u32, true, true, false));
+        assert!(is_native_webview_devtools_combo(Action::DevToolsConsole, b'J' as u32, true, true, false));
+        assert!(!is_native_webview_devtools_combo(Action::ViewSource, b'U' as u32, true, false, false));
+        assert!(is_native_webview_devtools_key(0x7B, false, false, false));
+        assert!(!is_native_webview_devtools_key(b'U' as u32, true, false, false));
 
         // Поиск работает одинаково по KeyCode и по Windows VK
         assert_eq!(b.by_code(KeyCode::KeyT, true, false, false).map(|m| m.action), Some(Action::NewTab));
         assert_eq!(b.by_vk(b'T' as u32, true, false, false).map(|m| m.action), Some(Action::NewTab));
         assert_eq!(b.by_vk(0x74, false, false, false).map(|m| m.action), Some(Action::Reload));
+        assert_eq!(b.by_vk(0x7B, false, false, false).map(|m| m.action), Some(Action::DevTools));
+        assert_eq!(b.by_vk(b'U' as u32, true, false, false).map(|m| m.action), Some(Action::ViewSource));
         assert_eq!(b.by_vk(0x25, false, false, true).map(|m| m.action), Some(Action::Back));
     }
 

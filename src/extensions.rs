@@ -15,12 +15,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
-    COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, ICoreWebView2_2, ICoreWebView2_4, ICoreWebView2_13,
-    ICoreWebView2BrowserExtension, ICoreWebView2Profile7,
+    COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, ICoreWebView2_2, ICoreWebView2_13,
+    ICoreWebView2BrowserExtension, ICoreWebView2DownloadOperation,
+    ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Profile7,
 };
 use webview2_com::{
     BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
-    DownloadStartingEventHandler, ProfileAddBrowserExtensionCompletedHandler,
+    ProfileAddBrowserExtensionCompletedHandler,
     ProfileGetBrowserExtensionsCompletedHandler, StateChangedEventHandler, take_pwstr,
 };
 use windows::Win32::System::Com::{
@@ -423,87 +424,73 @@ pub fn install_from_crx_file(
     });
 }
 
-/// Перехватывает загрузки `.crx` (`application/x-chrome-extension` или расширение `.crx`),
-/// чтобы сайты с прямыми ссылками на CRX сразу устанавливали расширение в Violet.
-pub fn hook_crx_downloads(webview: &WebView, emit: impl Fn(ExtEvent) + Clone + Send + 'static) {
-    let Ok(wv4) = webview.webview().cast::<ICoreWebView2_4>() else { return };
-    let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
-        let Some(args) = args else { return Ok(()) };
-        unsafe {
-            let Ok(op) = args.DownloadOperation() else { return Ok(()) };
-            let mut mime_pw = PWSTR::null();
-            let mime = if op.MimeType(&mut mime_pw).is_ok() { take_pwstr(mime_pw) } else { String::new() };
-            let mut uri_pw = PWSTR::null();
-            let uri = if op.Uri(&mut uri_pw).is_ok() { take_pwstr(uri_pw) } else { String::new() };
-            let mut path_pw = PWSTR::null();
-            let result_path =
-                if args.ResultFilePath(&mut path_pw).is_ok() { take_pwstr(path_pw) } else { String::new() };
+/// Определяет, является ли перехваченная загрузка файлом расширения `.crx`.
+pub fn is_crx_download(mime: &str, uri: &str, result_path: &str) -> bool {
+    let uri_path = uri.split(['?', '#']).next().unwrap_or("");
+    mime.eq_ignore_ascii_case("application/x-chrome-extension")
+        || result_path.to_ascii_lowercase().ends_with(".crx")
+        || uri_path.to_ascii_lowercase().ends_with(".crx")
+}
 
-            let uri_path = uri.split(['?', '#']).next().unwrap_or("");
-            let is_crx = mime.eq_ignore_ascii_case("application/x-chrome-extension")
-                || result_path.to_ascii_lowercase().ends_with(".crx")
-                || uri_path.to_ascii_lowercase().ends_with(".crx");
-            if !is_crx {
-                return Ok(());
-            }
-
-            let Some(dl_dir) = ext_store::downloads_dir() else { return Ok(()) };
-            if std::fs::create_dir_all(&dl_dir).is_err() {
-                return Ok(());
-            }
-            let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-            let tmp_path = dl_dir.join(format!("dl-{ts}-{seq}.crx"));
-            let wide: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            if args.SetResultFilePath(PCWSTR(wide.as_ptr())).is_err() {
-                return Ok(());
-            }
-            let _ = args.SetHandled(true);
-
-            let emit_state = emit.clone();
-            let path_for_cb = tmp_path.clone();
-            let mut fired = false;
-            let state_handler = StateChangedEventHandler::create(Box::new(move |op_opt, _| {
-                if fired {
-                    return Ok(());
-                }
-                let Some(op) = op_opt else { return Ok(()) };
-                let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
-                if op.State(&mut state).is_err() {
-                    return Ok(());
-                }
-                if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                    fired = true;
-                    install_from_crx_file(
-                        path_for_cb.clone(),
-                        InstallSource::CrxDownload,
-                        i18n::current(),
-                        emit_state.clone(),
-                    );
-                } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                    fired = true;
-                    let _ = std::fs::remove_file(&path_for_cb);
-                    let lang = i18n::current();
-                    emit_state(ExtEvent::Unpacked {
-                        source: InstallSource::CrxDownload,
-                        result: Err(lang
-                            .pick(
-                                "Загрузка файла расширения .crx была прервана",
-                                "Extension .crx download was interrupted",
-                            )
-                            .into()),
-                    });
-                }
-                Ok(())
-            }));
-            let mut st_token = 0i64;
-            let _ = op.add_StateChanged(&state_handler, &mut st_token);
-        }
-        Ok(())
-    }));
-    let mut token = 0i64;
+/// Обрабатывает перехваченную загрузку `.crx` внутри общего обработчика `DownloadStarting`:
+/// сохраняет во временный файл и автоматически устанавливает расширение в Violet.
+pub unsafe fn handle_crx_download(
+    args: &ICoreWebView2DownloadStartingEventArgs,
+    op: &ICoreWebView2DownloadOperation,
+    emit: &(impl Fn(ExtEvent) + Clone + Send + 'static),
+) {
     unsafe {
-        let _ = wv4.add_DownloadStarting(&handler, &mut token);
+        let Some(dl_dir) = ext_store::downloads_dir() else { return };
+        if std::fs::create_dir_all(&dl_dir).is_err() {
+            return;
+        }
+        let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let tmp_path = dl_dir.join(format!("dl-{ts}-{seq}.crx"));
+        let wide: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        if args.SetResultFilePath(PCWSTR(wide.as_ptr())).is_err() {
+            return;
+        }
+        let _ = args.SetHandled(true);
+
+        let emit_state = emit.clone();
+        let path_for_cb = tmp_path.clone();
+        let mut fired = false;
+        let state_handler = StateChangedEventHandler::create(Box::new(move |op_opt, _| {
+            if fired {
+                return Ok(());
+            }
+            let Some(op) = op_opt else { return Ok(()) };
+            let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+            if op.State(&mut state).is_err() {
+                return Ok(());
+            }
+            if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                fired = true;
+                install_from_crx_file(
+                    path_for_cb.clone(),
+                    InstallSource::CrxDownload,
+                    i18n::current(),
+                    emit_state.clone(),
+                );
+            } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                fired = true;
+                let _ = std::fs::remove_file(&path_for_cb);
+                let lang = i18n::current();
+                emit_state(ExtEvent::Unpacked {
+                    source: InstallSource::CrxDownload,
+                    result: Err(lang
+                        .pick(
+                            "Загрузка файла расширения .crx была прервана",
+                            "Extension .crx download was interrupted",
+                        )
+                        .into()),
+                });
+            }
+            Ok(())
+        }));
+        let mut st_token = 0i64;
+        let _ = op.add_StateChanged(&state_handler, &mut st_token);
     }
 }
 

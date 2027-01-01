@@ -301,10 +301,79 @@ impl HomeTileLabels {
     }
 }
 
+/// Режим отображения записей в окнах «История» и «Загрузки».
+/// Записи на диске не удаляются: при выборе «Только сегодняшние» проверяется локальная дата каждой записи,
+/// поэтому после закрытия и повторного открытия браузера сегодняшние записи сохраняются.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HistoryDisplayScope {
+    All,
+    TodayOnly,
+}
+
+impl HistoryDisplayScope {
+    pub const ALL: [HistoryDisplayScope; 2] = [
+        HistoryDisplayScope::All,
+        HistoryDisplayScope::TodayOnly,
+    ];
+
+    pub const fn name(self, lang: Lang) -> &'static str {
+        match self {
+            HistoryDisplayScope::All => lang.pick("Все", "All"),
+            HistoryDisplayScope::TodayOnly => lang.pick("Только сегодняшние", "Today only"),
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            HistoryDisplayScope::All => "all",
+            HistoryDisplayScope::TodayOnly => "today",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        let s = s.trim();
+        Self::ALL.into_iter().find(|v| v.key().eq_ignore_ascii_case(s))
+    }
+}
+
+/// Ступеньки лимита отображения для истории посещений (`0` = без ограничения, все).
+pub const HISTORY_DISPLAY_LIMIT_STEPS: &[u32] = &[0, 5, 10, 15, 20, 25, 30, 50, 100, 200, 500];
+pub const HISTORY_DISPLAY_LIMIT_MAX: u32 = 500;
+/// Ступеньки лимита отображения для списка загрузок (`0` = без ограничения, все).
+pub const DOWNLOAD_DISPLAY_LIMIT_STEPS: &[u32] = &[0, 5, 10, 15, 20, 25, 30, 50, 100];
+pub const DOWNLOAD_DISPLAY_LIMIT_MAX: u32 = 500;
+
+/// Шаг по таблице ступенек лимита отображения (`delta < 0` — назад, `delta > 0` — вперёд).
+pub fn step_display_limit(current: u32, delta: i32, steps: &[u32]) -> u32 {
+    if steps.is_empty() {
+        return current;
+    }
+    if delta > 0 {
+        steps.iter().copied().find(|&v| v > current).unwrap_or(*steps.last().unwrap())
+    } else if delta < 0 {
+        steps.iter().rev().copied().find(|&v| v < current).unwrap_or(steps[0])
+    } else {
+        current
+    }
+}
+
+/// Подпись для `Ctl::Step` лимита отображения истории / загрузок.
+pub fn format_display_limit(limit: u32, lang: Lang) -> String {
+    if limit == 0 {
+        lang.pick("Все", "All").into()
+    } else {
+        match lang {
+            Lang::Ru => format!("Посл. {limit}"),
+            Lang::En => format!("Last {limit}"),
+        }
+    }
+}
+
 /// Кнопка на панели инструментов справа от адресной строки.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ToolbarButton {
     History,
+    Downloads,
     Passwords,
     Cookies,
     Extensions,
@@ -314,10 +383,11 @@ pub enum ToolbarButton {
 }
 
 impl ToolbarButton {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 
     pub const ALL: [ToolbarButton; Self::COUNT] = [
         ToolbarButton::History,
+        ToolbarButton::Downloads,
         ToolbarButton::Passwords,
         ToolbarButton::Cookies,
         ToolbarButton::Extensions,
@@ -329,18 +399,20 @@ impl ToolbarButton {
     pub const fn index(self) -> usize {
         match self {
             ToolbarButton::History => 0,
-            ToolbarButton::Passwords => 1,
-            ToolbarButton::Cookies => 2,
-            ToolbarButton::Extensions => 3,
-            ToolbarButton::SitePermissions => 4,
-            ToolbarButton::Home => 5,
-            ToolbarButton::Settings => 6,
+            ToolbarButton::Downloads => 1,
+            ToolbarButton::Passwords => 2,
+            ToolbarButton::Cookies => 3,
+            ToolbarButton::Extensions => 4,
+            ToolbarButton::SitePermissions => 5,
+            ToolbarButton::Home => 6,
+            ToolbarButton::Settings => 7,
         }
     }
 
     pub const fn key(self) -> &'static str {
         match self {
             ToolbarButton::History => "history",
+            ToolbarButton::Downloads => "downloads",
             ToolbarButton::Passwords => "passwords",
             ToolbarButton::Cookies => "cookies",
             ToolbarButton::Extensions => "extensions",
@@ -358,6 +430,7 @@ impl ToolbarButton {
     pub const fn title(self, lang: Lang) -> &'static str {
         match self {
             ToolbarButton::History => lang.pick("История", "History"),
+            ToolbarButton::Downloads => lang.pick("Загрузки", "Downloads"),
             ToolbarButton::Passwords => lang.pick("Пароли", "Passwords"),
             ToolbarButton::Cookies => lang.pick("Cookie", "Cookies"),
             ToolbarButton::Extensions => lang.pick("Расширения", "Extensions"),
@@ -371,6 +444,7 @@ impl ToolbarButton {
     pub const fn icon(self) -> &'static str {
         match self {
             ToolbarButton::History => "\u{E81C}",
+            ToolbarButton::Downloads => "\u{E896}",
             ToolbarButton::Passwords => "\u{E8D7}",
             ToolbarButton::Cookies => "\u{EA18}",
             ToolbarButton::Extensions => "\u{EA86}",
@@ -423,6 +497,14 @@ pub struct Settings {
     pub lang: Lang,
     /// Сколько минут после закрытия меню открывать тот же раздел (0 — всегда первый)
     pub remember_minutes: u32,
+    /// Пользовательская папка загрузок (пусто — стандартная папка «Загрузки» Windows)
+    pub download_dir: String,
+    /// Всегда спрашивать, куда сохранить файл перед загрузкой
+    pub download_ask_path: bool,
+    /// Какие записи показывать в окне «Загрузки» (все или только сегодняшние по локальной дате)
+    pub download_display_scope: HistoryDisplayScope,
+    /// Максимум отображаемых записей в окне «Загрузки» (0 — все)
+    pub download_display_limit: u32,
 
     // ── Внешний вид ──
     /// Размытие браузера за окнами параметров и расширений, 0–100 %
@@ -470,6 +552,10 @@ pub struct Settings {
     pub save_history: bool,
     /// Удалять историю посещений при закрытии браузера
     pub clear_history_on_exit: bool,
+    /// Какие записи показывать в окне «История» (все или только сегодняшние по локальной дате)
+    pub history_display_scope: HistoryDisplayScope,
+    /// Максимум отображаемых записей в окне «История» (0 — все)
+    pub history_display_limit: u32,
     /// Автоблокировка хранилища паролей через N минут простоя (0 — не блокировать)
     pub vault_lock_minutes: u32,
     /// Автоочистка скопированного пароля из буфера обмена через N секунд (0 — не очищать)
@@ -512,6 +598,10 @@ impl Default for Settings {
             autostart: false,
             lang: Lang::Ru,
             remember_minutes: 5,
+            download_dir: String::new(),
+            download_ask_path: false,
+            download_display_scope: HistoryDisplayScope::All,
+            download_display_limit: 0,
             backdrop_blur: 100,
             settings_height_stretch: 0,
             anim_speed: AnimSpeed::Normal,
@@ -533,6 +623,8 @@ impl Default for Settings {
             clear_cookies_on_exit: false,
             save_history: true,
             clear_history_on_exit: false,
+            history_display_scope: HistoryDisplayScope::All,
+            history_display_limit: 0,
             vault_lock_minutes: 15,
             clipboard_clear_secs: 30,
             offer_save_passwords: true,
@@ -625,6 +717,18 @@ impl Settings {
                         s.remember_minutes = n.min(REMEMBER_MAX);
                     }
                 }
+                "download_dir" => s.download_dir = v.trim().to_string(),
+                "download_ask_path" => s.download_ask_path = v == "true",
+                "download_display_scope" => {
+                    if let Some(sc) = HistoryDisplayScope::from_key(v) {
+                        s.download_display_scope = sc;
+                    }
+                }
+                "download_display_limit" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        s.download_display_limit = n.min(DOWNLOAD_DISPLAY_LIMIT_MAX);
+                    }
+                }
                 "save_memory" => s.save_memory = v != "false",
                 "restore_tabs" => s.restore_tabs = v != "false",
                 "anim_speed" => {
@@ -714,6 +818,16 @@ impl Settings {
                 "clear_cookies_on_exit" => s.clear_cookies_on_exit = v == "true",
                 "save_history" => s.save_history = v != "false",
                 "clear_history_on_exit" => s.clear_history_on_exit = v == "true",
+                "history_display_scope" => {
+                    if let Some(sc) = HistoryDisplayScope::from_key(v) {
+                        s.history_display_scope = sc;
+                    }
+                }
+                "history_display_limit" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        s.history_display_limit = n.min(HISTORY_DISPLAY_LIMIT_MAX);
+                    }
+                }
                 "page_menu_mode" => {
                     if let Some(m) = PageMenuMode::from_key(v) {
                         s.page_menu_mode = m;
@@ -768,6 +882,9 @@ impl Settings {
              search = {}\n\
              language = {}\n\
              remember_minutes = {}\n\
+             download_ask_path = {}\n\
+             download_display_scope = {}\n\
+             download_display_limit = {}\n\
              save_memory = {}\n\
              anim_speed = {}\n\
              backdrop_blur = {}\n\
@@ -793,6 +910,8 @@ impl Settings {
              clear_cookies_on_exit = {}\n\
              save_history = {}\n\
              clear_history_on_exit = {}\n\
+             history_display_scope = {}\n\
+             history_display_limit = {}\n\
              page_menu_mode = {}\n\
              page_menu_items = {}\n\
              page_menu_density = {}\n\
@@ -812,6 +931,9 @@ impl Settings {
             self.search.key(),
             self.lang.key(),
             self.remember_minutes,
+            self.download_ask_path,
+            self.download_display_scope.key(),
+            self.download_display_limit,
             self.save_memory,
             self.anim_speed.key(),
             self.backdrop_blur,
@@ -837,6 +959,8 @@ impl Settings {
             self.clear_cookies_on_exit,
             self.save_history,
             self.clear_history_on_exit,
+            self.history_display_scope.key(),
+            self.history_display_limit,
             self.page_menu_mode.key(),
             format_page_menu_items(&self.page_menu_items),
             self.page_menu_style.density.key(),
@@ -854,6 +978,11 @@ impl Settings {
             self.check_updates_on_startup,
             self.update_popup,
         );
+        if !self.download_dir.trim().is_empty() {
+            out.push_str("download_dir = ");
+            out.push_str(self.download_dir.trim());
+            out.push('\n');
+        }
         if !self.skipped_update_version.trim().is_empty() {
             out.push_str("skipped_update_version = ");
             out.push_str(self.skipped_update_version.trim());
@@ -1306,5 +1435,55 @@ mod tests {
         assert!(legacy.check_updates_on_startup);
         assert!(legacy.update_popup);
         assert!(legacy.skipped_update_version.is_empty());
+    }
+
+    #[test]
+    fn downloads_and_history_display_settings_roundtrip_and_step() {
+        let mut s = Settings::default();
+        assert!(s.download_dir.is_empty());
+        assert!(!s.download_ask_path);
+        assert_eq!(s.download_display_scope, HistoryDisplayScope::All);
+        assert_eq!(s.download_display_limit, 0);
+        assert_eq!(s.history_display_scope, HistoryDisplayScope::All);
+        assert_eq!(s.history_display_limit, 0);
+        assert!(!s.serialize().contains("download_dir"));
+
+        s.download_dir = r"D:\MyDownloads".into();
+        s.download_ask_path = true;
+        s.download_display_scope = HistoryDisplayScope::TodayOnly;
+        s.download_display_limit = 10;
+        s.history_display_scope = HistoryDisplayScope::TodayOnly;
+        s.history_display_limit = 25;
+        s.toggle_toolbar_button(ToolbarButton::Downloads);
+
+        let ini = s.serialize();
+        let loaded = Settings::parse(&ini);
+        assert_eq!(loaded.download_dir, r"D:\MyDownloads");
+        assert!(loaded.download_ask_path);
+        assert_eq!(loaded.download_display_scope, HistoryDisplayScope::TodayOnly);
+        assert_eq!(loaded.download_display_limit, 10);
+        assert_eq!(loaded.history_display_scope, HistoryDisplayScope::TodayOnly);
+        assert_eq!(loaded.history_display_limit, 25);
+        assert_eq!(loaded.toolbar_buttons, vec![ToolbarButton::Downloads]);
+
+        // Валидация крайних значений и legacy INI
+        let clamped = Settings::parse(
+            "download_display_scope = invalid\n\
+             download_display_limit = 9999\n\
+             history_display_scope = bogus\n\
+             history_display_limit = 9999\n",
+        );
+        assert_eq!(clamped.download_display_scope, HistoryDisplayScope::All);
+        assert_eq!(clamped.download_display_limit, DOWNLOAD_DISPLAY_LIMIT_MAX);
+        assert_eq!(clamped.history_display_scope, HistoryDisplayScope::All);
+        assert_eq!(clamped.history_display_limit, HISTORY_DISPLAY_LIMIT_MAX);
+
+        assert_eq!(step_display_limit(0, 1, HISTORY_DISPLAY_LIMIT_STEPS), 5);
+        assert_eq!(step_display_limit(5, 1, HISTORY_DISPLAY_LIMIT_STEPS), 10);
+        assert_eq!(step_display_limit(10, -1, HISTORY_DISPLAY_LIMIT_STEPS), 5);
+        assert_eq!(step_display_limit(5, -1, HISTORY_DISPLAY_LIMIT_STEPS), 0);
+        assert_eq!(step_display_limit(0, -1, HISTORY_DISPLAY_LIMIT_STEPS), 0);
+        assert_eq!(step_display_limit(12, 1, DOWNLOAD_DISPLAY_LIMIT_STEPS), 15);
+        assert_eq!(step_display_limit(12, -1, DOWNLOAD_DISPLAY_LIMIT_STEPS), 10);
     }
 }

@@ -1,0 +1,3054 @@
+<!DOCTYPE html>
+<html lang="{{LANG}}">
+<head>
+<meta charset="utf-8">
+<title>{{TITLE}}</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #1A181F;
+    --bg-deep: #131118;
+    --surface: #221F29;
+    --surface-2: #2A2634;
+    --surface-3: #322D3F;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --border-accent: rgba(159, 143, 224, 0.45);
+    --accent: #9F8FE0;
+    --accent-bright: #C1B5F5;
+    --accent-soft: rgba(159, 143, 224, 0.16);
+    --accent-dim: #4E4475;
+    --ok: #59D997;
+    --ok-soft: rgba(89, 217, 151, 0.14);
+    --warn: #F2BE63;
+    --warn-soft: rgba(242, 190, 99, 0.14);
+    --danger: #EB6479;
+    --danger-soft: rgba(235, 100, 121, 0.16);
+    --info: #78B7F2;
+    --info-soft: rgba(120, 183, 242, 0.14);
+    --text: #E7E3F0;
+    --text-dim: #9791A6;
+    --text-faint: #645E73;
+
+    /* Подсветка синтаксиса в тёмной палитре Violet */
+    --syn-tag: #BCA0F5;
+    --syn-punc: #736D85;
+    --syn-attr: #79D4B0;
+    --syn-val: #F3C385;
+    --syn-comment: #6F6A80;
+    --syn-doctype: #EC8FA8;
+    --syn-entity: #7EC3F7;
+    --syn-kw: #C792EA;
+    --syn-num: #F2A2C6;
+
+    --mono: "Cascadia Code", "JetBrains Mono", "Fira Code", Consolas, "Courier New", monospace;
+    --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; }
+  body {
+    background:
+      radial-gradient(ellipse 65% 36% at 50% -12%, rgba(159, 143, 224, 0.12), transparent 72%),
+      var(--bg);
+    color: var(--text);
+    font: 13px/1.45 var(--sans);
+    display: flex;
+    flex-direction: column;
+  }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.13); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(159, 143, 224, 0.38); }
+  ::-webkit-scrollbar-corner { background: transparent; }
+
+  .hidden { display: none !important; }
+
+  /* ── Шапка ── */
+  .topbar {
+    flex: 0 0 auto;
+    background: rgba(26, 24, 31, 0.92);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 16px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .page-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .brand-badge {
+    flex: 0 0 auto;
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, rgba(159, 143, 224, 0.24), rgba(120, 102, 198, 0.14));
+    border: 1px solid rgba(159, 143, 224, 0.32);
+    display: grid;
+    place-items: center;
+    color: var(--accent-bright);
+    font: 600 13px/1 var(--mono);
+  }
+
+  .title-wrap {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .title-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .page-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .url-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .url-text {
+    font: 12px/1.3 var(--mono);
+    color: var(--text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 560px;
+    cursor: pointer;
+    transition: color 120ms ease;
+  }
+  .url-text:hover { color: var(--accent-bright); text-decoration: underline; }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font: 500 11px/1.3 var(--mono);
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+    white-space: nowrap;
+  }
+  .pill.ok { background: var(--ok-soft); border-color: rgba(89, 217, 151, 0.28); color: var(--ok); }
+  .pill.warn { background: var(--warn-soft); border-color: rgba(242, 190, 99, 0.28); color: var(--warn); }
+  .pill.err { background: var(--danger-soft); border-color: rgba(235, 100, 121, 0.30); color: var(--danger); }
+  .pill.accent { background: var(--accent-soft); border-color: rgba(159, 143, 224, 0.32); color: var(--accent-bright); }
+  .pill.info { background: var(--info-soft); border-color: rgba(120, 183, 242, 0.28); color: var(--info); }
+
+  .actions {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font: 500 12px/1 var(--sans);
+    padding: 7px 11px;
+    border-radius: 8px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+    white-space: nowrap;
+  }
+  .btn:hover { background: var(--surface-2); border-color: var(--border-strong); }
+  .btn:active { background: var(--surface-3); }
+  .btn.primary {
+    background: rgba(159, 143, 224, 0.18);
+    border-color: rgba(159, 143, 224, 0.42);
+    color: var(--accent-bright);
+  }
+  .btn.primary:hover { background: rgba(159, 143, 224, 0.28); border-color: rgba(159, 143, 224, 0.6); }
+  .btn.sm { padding: 5px 8px; font-size: 11.5px; border-radius: 6px; }
+  .btn.active {
+    background: var(--accent-soft);
+    border-color: var(--border-accent);
+    color: var(--accent-bright);
+  }
+  .btn:disabled { opacity: 0.45; cursor: default; pointer-events: none; }
+
+  /* ── Вкладки навигации ── */
+  .tabs-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+  }
+
+  .tab-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+    font: 500 12.5px/1 var(--sans);
+    padding: 9px 12px 10px;
+    cursor: pointer;
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    white-space: nowrap;
+    border-radius: 8px 8px 0 0;
+    transition: color 120ms ease, background 120ms ease;
+  }
+  .tab-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.03); }
+  .tab-btn.active { color: var(--text); }
+  .tab-btn.active::after {
+    content: "";
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: 0;
+    height: 2px;
+    border-radius: 2px 2px 0 0;
+    background: var(--accent);
+  }
+
+  .tab-count {
+    font: 500 10.5px/1 var(--mono);
+    padding: 2px 6px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-dim);
+  }
+  .tab-btn.active .tab-count {
+    background: var(--accent-soft);
+    color: var(--accent-bright);
+  }
+
+  .quick-stats {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-bottom: 6px;
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
+
+  /* ── Основная рабочая область ── */
+  .main {
+    flex: 1 1 auto;
+    min-height: 0;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .panel {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ── Состояния загрузки и ошибки ── */
+  .center-state {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 32px;
+    text-align: center;
+  }
+
+  .spinner {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    border: 2.5px solid rgba(159, 143, 224, 0.18);
+    border-top-color: var(--accent);
+    animation: spin 0.75s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .error-card {
+    max-width: 520px;
+    background: var(--surface);
+    border: 1px solid rgba(235, 100, 121, 0.28);
+    border-radius: 14px;
+    padding: 22px 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+  .error-title { font-size: 15px; font-weight: 600; color: var(--text); }
+  .error-msg { font-size: 12.5px; color: var(--text-dim); word-break: break-word; }
+
+  /* ── Подпанель инструментов внутри вкладок ── */
+  .subbar {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .sub-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .seg {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--bg-deep);
+    border: 1px solid var(--border);
+  }
+  .seg button {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+    font: 500 12px/1 var(--sans);
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .seg button:hover { color: var(--text); }
+  .seg button.active {
+    background: rgba(159, 143, 224, 0.22);
+    color: var(--accent-bright);
+  }
+
+  .input-box {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg-deep);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 4px 8px;
+    transition: border-color 120ms ease;
+  }
+  .input-box:focus-within { border-color: var(--border-accent); }
+  .input-box input {
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text);
+    font: 12px/1.3 var(--mono);
+    width: 210px;
+  }
+  .input-box input::placeholder { color: var(--text-faint); font-family: var(--sans); }
+
+  .search-counter {
+    font: 11px/1 var(--mono);
+    color: var(--text-dim);
+    min-width: 48px;
+    text-align: center;
+  }
+
+  .mini-toggle {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-dim);
+    font: 600 11px/1 var(--mono);
+    padding: 3px 5px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .mini-toggle:hover { color: var(--text); background: rgba(255,255,255,0.06); }
+  .mini-toggle.active { color: var(--accent-bright); background: var(--accent-soft); border-color: rgba(159,143,224,0.35); }
+
+  /* ── Вкладка 1: Редактор / Просмотр кода HTML ── */
+  .code-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+    background: var(--bg-deep);
+    font: 12.5px/1.62 var(--mono);
+    tab-size: 2;
+  }
+
+  .code-table {
+    display: table;
+    width: 100%;
+    border-collapse: collapse;
+    padding: 8px 0 28px;
+  }
+
+  .code-line {
+    display: table-row;
+  }
+  .code-line:hover { background: rgba(255, 255, 255, 0.025); }
+  .code-line.hl-line { background: rgba(159, 143, 224, 0.14); }
+  .code-line.hl-match-line { background: rgba(242, 190, 99, 0.08); }
+
+  .ln {
+    display: table-cell;
+    width: 1%;
+    min-width: 52px;
+    padding: 0 12px 0 14px;
+    text-align: right;
+    color: var(--text-faint);
+    user-select: none;
+    vertical-align: top;
+    border-right: 1px solid rgba(255, 255, 255, 0.05);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .ln:hover { color: var(--accent-bright); }
+
+  .lc {
+    display: table-cell;
+    padding: 0 18px 0 14px;
+    white-space: pre;
+    vertical-align: top;
+    color: var(--text);
+  }
+  .code-scroll.wrap .lc {
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+
+  .syn-tag { color: var(--syn-tag); }
+  .syn-punc { color: var(--syn-punc); }
+  .syn-attr { color: var(--syn-attr); }
+  .syn-val { color: var(--syn-val); }
+  .syn-comment { color: var(--syn-comment); font-style: italic; }
+  .syn-doctype { color: var(--syn-doctype); }
+  .syn-entity { color: var(--syn-entity); }
+  .syn-kw { color: var(--syn-kw); }
+  .syn-num { color: var(--syn-num); }
+  .syn-link {
+    color: var(--syn-val);
+    text-decoration: underline;
+    text-decoration-color: rgba(243, 195, 133, 0.4);
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+  .syn-link:hover { color: var(--accent-bright); text-decoration-color: var(--accent-bright); }
+
+  mark.q-hit {
+    background: rgba(242, 190, 99, 0.30);
+    color: inherit;
+    border-radius: 3px;
+    box-shadow: inset 0 0 0 1px rgba(242, 190, 99, 0.55);
+  }
+  mark.q-hit.cur {
+    background: rgba(159, 143, 224, 0.52);
+    color: #fff;
+    box-shadow: 0 0 0 1px var(--accent-bright);
+  }
+
+  .load-more-bar {
+    padding: 12px 18px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+    color: var(--text-dim);
+    font: 12px/1.4 var(--sans);
+  }
+
+  .notice-banner {
+    padding: 7px 16px;
+    background: rgba(159, 143, 224, 0.10);
+    border-bottom: 1px solid rgba(159, 143, 224, 0.22);
+    color: var(--accent-bright);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  /* ── Вкладка 2: DOM-дерево и Инспектор атрибутов ── */
+  .split {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+  }
+
+  .dom-pane {
+    flex: 1 1 56%;
+    min-width: 280px;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--border);
+    background: var(--bg-deep);
+  }
+
+  .dom-tree {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+    padding: 8px 6px 24px;
+    font: 12.5px/1.55 var(--mono);
+    outline: none;
+  }
+
+  .tree-row {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 90ms ease;
+  }
+  .tree-row:hover { background: rgba(255, 255, 255, 0.04); }
+  .tree-row.selected {
+    background: rgba(159, 143, 224, 0.22);
+    box-shadow: inset 0 0 0 1px rgba(159, 143, 224, 0.38);
+  }
+  .tree-row.is-hidden { opacity: 0.56; }
+
+  .twisty {
+    display: inline-flex;
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-dim);
+    font-size: 10px;
+    user-select: none;
+    border-radius: 4px;
+  }
+  .twisty:hover { background: rgba(255, 255, 255, 0.08); color: var(--text); }
+  .twisty.leaf { visibility: hidden; }
+
+  .tree-more-attrs {
+    font-size: 10.5px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: rgba(159, 143, 224, 0.14);
+    color: var(--accent-bright);
+    margin-left: 3px;
+  }
+
+  .tree-text {
+    color: var(--text-dim);
+    font-family: var(--sans);
+    font-size: 12px;
+    margin-left: 6px;
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .inspector-pane {
+    flex: 0 0 44%;
+    min-width: 320px;
+    max-width: 640px;
+    min-height: 0;
+    overflow: auto;
+    background: var(--bg);
+    padding: 14px 16px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+
+  .card-head {
+    padding: 10px 13px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: rgba(255, 255, 255, 0.015);
+  }
+
+  .card-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .card-body {
+    padding: 11px 13px;
+  }
+
+  .selector-box {
+    font: 12px/1.45 var(--mono);
+    color: var(--accent-bright);
+    background: var(--bg-deep);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    word-break: break-all;
+    user-select: text;
+  }
+
+  .copy-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 9px;
+  }
+
+  .kv-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  .kv-table th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--text-dim);
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.02);
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+  .kv-table td {
+    padding: 7px 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    vertical-align: top;
+    word-break: break-word;
+  }
+  .kv-table tr:last-child td { border-bottom: none; }
+  .kv-table tr:hover td { background: rgba(255, 255, 255, 0.022); }
+
+  .attr-name-cell {
+    font: 500 12px/1.4 var(--mono);
+    color: var(--syn-attr);
+    white-space: nowrap;
+  }
+  .attr-val-cell {
+    font: 12px/1.45 var(--mono);
+    color: var(--text);
+    user-select: text;
+  }
+
+  .kind-tag {
+    display: inline-block;
+    font: 600 9.5px/1 var(--mono);
+    text-transform: uppercase;
+    padding: 2px 5px;
+    border-radius: 4px;
+    margin-left: 5px;
+    vertical-align: middle;
+  }
+  .kind-core { background: rgba(159, 143, 224, 0.18); color: var(--accent-bright); }
+  .kind-data { background: rgba(89, 217, 151, 0.16); color: var(--ok); }
+  .kind-aria { background: rgba(120, 183, 242, 0.16); color: var(--info); }
+  .kind-link { background: rgba(242, 190, 99, 0.16); color: var(--warn); }
+  .kind-event { background: rgba(235, 100, 121, 0.18); color: var(--danger); }
+  .kind-other { background: rgba(255, 255, 255, 0.07); color: var(--text-dim); }
+
+  .chip-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    font: 11.5px/1.2 var(--mono);
+    background: var(--bg-deep);
+    border: 1px solid var(--border);
+    color: var(--text);
+    cursor: pointer;
+    transition: border-color 110ms ease, background 110ms ease;
+  }
+  .chip:hover { border-color: var(--border-accent); background: var(--accent-soft); color: var(--accent-bright); }
+  .chip.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-bright); }
+
+  .swatch {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    border-radius: 3px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    vertical-align: -1px;
+    margin-right: 6px;
+  }
+
+  .snippet-pre {
+    margin: 0;
+    padding: 10px 12px;
+    background: var(--bg-deep);
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    font: 11.5px/1.55 var(--mono);
+    overflow: auto;
+    max-height: 220px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+  }
+
+  /* ── Вкладка 3: Все атрибуты ── */
+  .attr-sidebar {
+    flex: 0 0 240px;
+    min-height: 0;
+    overflow: auto;
+    border-right: 1px solid var(--border);
+    background: rgba(20, 18, 24, 0.55);
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .attr-side-item {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text);
+    padding: 6px 9px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font: 12px/1.2 var(--mono);
+    text-align: left;
+  }
+  .attr-side-item:hover { background: rgba(255, 255, 255, 0.04); }
+  .attr-side-item.active {
+    background: var(--accent-soft);
+    border-color: var(--border-accent);
+    color: var(--accent-bright);
+  }
+  .attr-side-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .table-pane {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+  }
+
+  /* ── Вкладки 4 и 5: Документ/Мета и Ресурсы ── */
+  .scroll-page {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+    padding: 16px 18px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+    gap: 10px;
+  }
+
+  .stat-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .stat-label { font-size: 11.5px; color: var(--text-dim); }
+  .stat-val { font: 600 18px/1.15 var(--mono); color: var(--text); }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    gap: 14px;
+  }
+
+  .res-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .res-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+  }
+  .res-title {
+    font: 500 12.5px/1.35 var(--mono);
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .res-link {
+    color: var(--accent-bright);
+    cursor: pointer;
+    text-decoration: none;
+  }
+  .res-link:hover { text-decoration: underline; }
+
+  .mini-attrs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .mini-attr {
+    font: 11px/1.3 var(--mono);
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--bg-deep);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .empty-box {
+    padding: 28px 16px;
+    text-align: center;
+    color: var(--text-dim);
+    font-size: 13px;
+  }
+
+  /* ── Тост ── */
+  .toast {
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    z-index: 99;
+    padding: 9px 14px;
+    border-radius: 10px;
+    background: #272333;
+    border: 1px solid rgba(159, 143, 224, 0.45);
+    color: var(--text);
+    font-size: 12.5px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition: opacity 160ms ease, transform 160ms ease;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.err { border-color: rgba(235, 100, 121, 0.55); color: #ffd4db; }
+
+  /* ── Диалог «Перейти к строке» ── */
+  .goto-pop {
+    position: fixed;
+    top: 112px;
+    right: 20px;
+    z-index: 80;
+    background: var(--surface);
+    border: 1px solid var(--border-accent);
+    border-radius: 11px;
+    padding: 10px 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="top-row">
+      <div class="page-meta">
+        <div class="brand-badge">&lt;/&gt;</div>
+        <div class="title-wrap">
+          <div class="title-line">
+            <span class="page-title" id="pageTitle"></span>
+            <span class="pill hidden" id="httpBadge"></span>
+            <span class="pill accent hidden" id="modeBadge"></span>
+          </div>
+          <div class="url-line">
+            <span class="url-text" id="pageUrl" title=""></span>
+          </div>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn" id="btnRefresh"></button>
+        <button class="btn" id="btnCopy"></button>
+        <button class="btn" id="btnSave"></button>
+        <button class="btn primary" id="btnDevTools"></button>
+        <button class="btn hidden" id="btnNative"></button>
+      </div>
+    </div>
+
+    <div class="tabs-bar">
+      <nav class="tabs" id="tabsNav">
+        <button class="tab-btn active" data-tab="source"><span id="tSource"></span><span class="tab-count" id="cSource">0</span></button>
+        <button class="tab-btn" data-tab="dom"><span id="tDom"></span><span class="tab-count" id="cDom">0</span></button>
+        <button class="tab-btn" data-tab="attrs"><span id="tAttrs"></span><span class="tab-count" id="cAttrs">0</span></button>
+        <button class="tab-btn" data-tab="meta"><span id="tMeta"></span><span class="tab-count" id="cMeta">0</span></button>
+        <button class="tab-btn" data-tab="resources"><span id="tRes"></span><span class="tab-count" id="cRes">0</span></button>
+      </nav>
+      <div class="quick-stats" id="quickStats"></div>
+    </div>
+  </header>
+
+  <main class="main" id="mainArea">
+    <!-- Загрузка -->
+    <section class="center-state" id="loadingView">
+      <div class="spinner"></div>
+      <div id="loadingText" style="color:var(--text-dim);font-size:13px;"></div>
+    </section>
+
+    <!-- Ошибка -->
+    <section class="center-state hidden" id="errorView">
+      <div class="error-card">
+        <div class="error-title" id="errTitle"></div>
+        <div class="error-msg" id="errMsg"></div>
+        <div class="sub-group">
+          <button class="btn primary" id="errRetry"></button>
+          <button class="btn hidden" id="errNative"></button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Вкладка 1: Код HTML -->
+    <section class="panel hidden" id="panel-source">
+      <div class="subbar">
+        <div class="sub-group">
+          <div class="seg" id="srcModeSeg">
+            <button data-mode="raw" id="btnModeRaw"></button>
+            <button data-mode="dom" id="btnModeDom"></button>
+          </div>
+          <button class="btn sm" id="btnPretty"></button>
+          <button class="btn sm" id="btnWrap"></button>
+          <button class="btn sm" id="btnGoto"></button>
+        </div>
+        <div class="sub-group">
+          <div class="input-box">
+            <input type="text" id="srcSearch" autocomplete="off" spellcheck="false">
+            <button class="mini-toggle" id="btnCase" title="Aa">Aa</button>
+            <button class="mini-toggle" id="btnRegex" title="RegExp">.*</button>
+            <span class="search-counter" id="srcMatchCount"></span>
+            <button class="mini-toggle" id="btnPrevMatch">↑</button>
+            <button class="mini-toggle" id="btnNextMatch">↓</button>
+          </div>
+        </div>
+      </div>
+      <div class="notice-banner hidden" id="srcNotice"></div>
+      <div class="code-scroll" id="codeScroll">
+        <div class="code-table" id="codeTable"></div>
+        <div class="load-more-bar hidden" id="loadMoreBar">
+          <span id="loadMoreText"></span>
+          <button class="btn sm" id="btnLoadMore"></button>
+          <button class="btn sm" id="btnLoadAll"></button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Вкладка 2: DOM и атрибуты -->
+    <section class="panel hidden" id="panel-dom">
+      <div class="subbar">
+        <div class="sub-group">
+          <div class="input-box">
+            <input type="text" id="domFilter" autocomplete="off" spellcheck="false" style="width:280px">
+          </div>
+          <button class="btn sm" id="btnDomExpand"></button>
+          <button class="btn sm" id="btnDomCollapse"></button>
+          <span class="pill hidden" id="domTruncPill"></span>
+        </div>
+        <div class="sub-group">
+          <span class="pill" id="domMatchPill"></span>
+        </div>
+      </div>
+      <div class="split">
+        <div class="dom-pane">
+          <div class="dom-tree" id="domTree" tabindex="0"></div>
+        </div>
+        <aside class="inspector-pane" id="domInspector"></aside>
+      </div>
+    </section>
+
+    <!-- Вкладка 3: Все атрибуты -->
+    <section class="panel hidden" id="panel-attrs">
+      <div class="subbar">
+        <div class="sub-group" id="attrKindChips"></div>
+        <div class="sub-group">
+          <div class="input-box">
+            <input type="text" id="attrSearch" autocomplete="off" spellcheck="false" style="width:260px">
+          </div>
+          <span class="pill" id="attrShownPill"></span>
+        </div>
+      </div>
+      <div class="split">
+        <aside class="attr-sidebar" id="attrSidebar"></aside>
+        <div class="table-pane" id="attrTableWrap"></div>
+      </div>
+    </section>
+
+    <!-- Вкладка 4: Документ и Мета -->
+    <section class="panel hidden" id="panel-meta">
+      <div class="scroll-page" id="metaScroll"></div>
+    </section>
+
+    <!-- Вкладка 5: Ресурсы -->
+    <section class="panel hidden" id="panel-resources">
+      <div class="subbar">
+        <div class="sub-group">
+          <div class="seg" id="resSubSeg">
+            <button data-sub="styles" class="active" id="resTabStyles"></button>
+            <button data-sub="scripts" id="resTabScripts"></button>
+            <button data-sub="links" id="resTabLinks"></button>
+            <button data-sub="media" id="resTabMedia"></button>
+            <button data-sub="forms" id="resTabForms"></button>
+          </div>
+        </div>
+        <div class="sub-group">
+          <div class="input-box">
+            <input type="text" id="resSearch" autocomplete="off" spellcheck="false" style="width:240px">
+          </div>
+        </div>
+      </div>
+      <div class="scroll-page" id="resScroll"></div>
+    </section>
+  </main>
+
+  <div class="goto-pop hidden" id="gotoPop">
+    <span id="gotoLabel" style="font-size:12px;color:var(--text-dim);"></span>
+    <div class="input-box">
+      <input type="number" min="1" id="gotoInput" style="width:96px">
+    </div>
+    <button class="btn sm primary" id="gotoGo"></button>
+    <button class="btn sm" id="gotoClose">✕</button>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const BOOT = {{BOOT_CONFIG}};
+
+  const I18N = {
+    ru: {
+      loading: 'Сбор исходного кода и всех атрибутов страницы…',
+      refresh: 'Обновить',
+      copy: 'Копировать',
+      save: 'Сохранить .html',
+      devtools: 'DevTools (F12)',
+      native: 'Системный',
+      tabSource: 'Код HTML',
+      tabDom: 'DOM и атрибуты',
+      tabAttrs: 'Все атрибуты',
+      tabMeta: 'Документ и мета',
+      tabRes: 'Ресурсы',
+      rawHtml: 'Исходный HTML',
+      liveDom: 'Живой DOM',
+      pretty: 'Форматировать',
+      wrap: 'Перенос строк',
+      gotoLine: 'К строке',
+      gotoPrompt: 'Строка:',
+      go: 'Перейти',
+      searchCode: 'Поиск по коду (Ctrl+F)…',
+      searchDom: 'Фильтр: тег, #id, .класс, [атрибут] или текст…',
+      searchAttrs: 'Поиск по имени, значению или тегу…',
+      searchRes: 'Фильтр ресурсов…',
+      expandAll: 'Развернуть',
+      collapseAll: 'Свернуть',
+      lines: 'строк',
+      elements: 'элементов',
+      attrs: 'атрибутов',
+      uniqueAttrs: 'уник. атрибутов',
+      copied: 'Скопировано в буфер обмена',
+      rawUnavailable: 'Исходный ответ сервера недоступен (локальная или защищённая страница) — показан живой DOM.',
+      truncated: 'Код страницы очень большой и был безопасно обрезан для быстрого отображения.',
+      domTruncated: 'Показаны первые 3 000 узлов DOM',
+      loadMore: 'Показать ещё 1 000 строк',
+      loadAll: 'Показать все',
+      shownLines: (a, b) => `Показано ${a.toLocaleString('ru-RU')} из ${b.toLocaleString('ru-RU')} строк`,
+      selectNode: 'Выберите элемент в дереве DOM слева, чтобы увидеть все его HTML-атрибуты, классы, геометрию и стили.',
+      allAttrsTitle: 'Все HTML-атрибуты',
+      noAttrs: 'У этого элемента нет HTML-атрибутов',
+      classesTitle: 'Классы (classList)',
+      boxTitle: 'Геометрия и отображение',
+      stylesTitle: 'Вычисленные стили (Computed)',
+      textTitle: 'Текст узла',
+      snippetTitle: 'HTML-тег и атрибуты',
+      copySelector: 'CSS-селектор',
+      copyXPath: 'XPath',
+      copyTag: 'Тег + атрибуты',
+      copyOuter: 'Копировать HTML',
+      colAttr: 'Атрибут',
+      colValue: 'Значение',
+      colElement: 'Элемент',
+      colAction: 'Действие',
+      jumpDom: 'В DOM',
+      openLink: 'Открыть',
+      allKinds: 'Все',
+      kindCore: 'Основные',
+      kindData: 'data-*',
+      kindAria: 'aria-*',
+      kindLink: 'Ссылки',
+      kindEvent: 'События',
+      kindOther: 'Прочие',
+      allAttrNames: 'Все атрибуты',
+      shownOf: (a, b) => `${a} из ${b}`,
+      docOverview: 'Сводка страницы',
+      docProps: 'Свойства документа',
+      htmlAttrs: 'Атрибуты <html>',
+      bodyAttrs: 'Атрибуты <body>',
+      queryParams: 'Параметры URL (Query)',
+      httpHeaders: 'HTTP-заголовки ответа',
+      metaSeo: 'Мета-теги (SEO и базовые)',
+      metaOg: 'OpenGraph (og:* / article:*)',
+      metaTwitter: 'Twitter Cards',
+      metaHttp: 'HTTP-Equiv',
+      metaOther: 'Прочие <meta>',
+      headLinks: 'Теги <link> документа',
+      jsonLd: 'Структурированные данные (JSON-LD)',
+      noItems: 'Ничего не найдено',
+      resStyles: 'Стили',
+      resScripts: 'Скрипты',
+      resLinks: 'Ссылки',
+      resMedia: 'Медиа',
+      resForms: 'Формы',
+      inline: 'Встроенный',
+      external: 'Внешний',
+      internal: 'Внутренняя',
+      rules: 'правил',
+      fields: 'полей',
+      visible: 'Видимый',
+      hiddenEl: 'Скрытый',
+      liveMode: 'Живой снимок',
+      fetchedMode: 'HTTP-загрузка',
+      errTitle: 'Не удалось получить код страницы',
+      retry: 'Повторить',
+      openNative: 'Открыть системный view-source:',
+      sourceLabel: 'Код',
+      homeTitle: 'Главная',
+      bytes: (n) => n < 1024 ? `${n} Б` : n < 1048576 ? `${(n / 1024).toFixed(1)} КБ` : `${(n / 1048576).toFixed(2)} МБ`,
+    },
+    en: {
+      loading: 'Collecting page source and all attributes…',
+      refresh: 'Refresh',
+      copy: 'Copy',
+      save: 'Save .html',
+      devtools: 'DevTools (F12)',
+      native: 'System',
+      tabSource: 'HTML Source',
+      tabDom: 'DOM & Attributes',
+      tabAttrs: 'All Attributes',
+      tabMeta: 'Document & Meta',
+      tabRes: 'Resources',
+      rawHtml: 'Raw HTML',
+      liveDom: 'Live DOM',
+      pretty: 'Format',
+      wrap: 'Word wrap',
+      gotoLine: 'Go to line',
+      gotoPrompt: 'Line:',
+      go: 'Go',
+      searchCode: 'Search source (Ctrl+F)…',
+      searchDom: 'Filter: tag, #id, .class, [attr] or text…',
+      searchAttrs: 'Search by attribute name, value, or tag…',
+      searchRes: 'Filter resources…',
+      expandAll: 'Expand',
+      collapseAll: 'Collapse',
+      lines: 'lines',
+      elements: 'elements',
+      attrs: 'attributes',
+      uniqueAttrs: 'unique attrs',
+      copied: 'Copied to clipboard',
+      rawUnavailable: 'Raw server response unavailable (local or restricted page) — showing live DOM.',
+      truncated: 'Page source is very large and was safely truncated for responsive viewing.',
+      domTruncated: 'Showing first 3,000 DOM nodes',
+      loadMore: 'Load 1,000 more lines',
+      loadAll: 'Show all',
+      shownLines: (a, b) => `Showing ${a.toLocaleString('en-US')} of ${b.toLocaleString('en-US')} lines`,
+      selectNode: 'Select an element in the DOM tree on the left to inspect all of its HTML attributes, classes, geometry, and computed styles.',
+      allAttrsTitle: 'All HTML Attributes',
+      noAttrs: 'This element has no HTML attributes',
+      classesTitle: 'Classes (classList)',
+      boxTitle: 'Geometry & Visibility',
+      stylesTitle: 'Computed Styles',
+      textTitle: 'Direct Text',
+      snippetTitle: 'HTML Tag & Attributes',
+      copySelector: 'CSS Selector',
+      copyXPath: 'XPath',
+      copyTag: 'Tag + attrs',
+      copyOuter: 'Copy HTML',
+      colAttr: 'Attribute',
+      colValue: 'Value',
+      colElement: 'Element',
+      colAction: 'Action',
+      jumpDom: 'In DOM',
+      openLink: 'Open',
+      allKinds: 'All',
+      kindCore: 'Core',
+      kindData: 'data-*',
+      kindAria: 'aria-*',
+      kindLink: 'Links',
+      kindEvent: 'Events',
+      kindOther: 'Other',
+      allAttrNames: 'All attributes',
+      shownOf: (a, b) => `${a} of ${b}`,
+      docOverview: 'Page Overview',
+      docProps: 'Document Properties',
+      htmlAttrs: '<html> Attributes',
+      bodyAttrs: '<body> Attributes',
+      queryParams: 'URL Query Parameters',
+      httpHeaders: 'HTTP Response Headers',
+      metaSeo: 'Meta Tags (SEO & Basic)',
+      metaOg: 'OpenGraph (og:* / article:*)',
+      metaTwitter: 'Twitter Cards',
+      metaHttp: 'HTTP-Equiv',
+      metaOther: 'Other <meta>',
+      headLinks: 'Document <link> Tags',
+      jsonLd: 'Structured Data (JSON-LD)',
+      noItems: 'Nothing found',
+      resStyles: 'Styles',
+      resScripts: 'Scripts',
+      resLinks: 'Links',
+      resMedia: 'Media',
+      resForms: 'Forms',
+      inline: 'Inline',
+      external: 'External',
+      internal: 'Internal',
+      rules: 'rules',
+      fields: 'fields',
+      visible: 'Visible',
+      hiddenEl: 'Hidden',
+      liveMode: 'Live snapshot',
+      fetchedMode: 'HTTP fetch',
+      errTitle: 'Failed to load page source',
+      retry: 'Retry',
+      openNative: 'Open system view-source:',
+      sourceLabel: 'Source',
+      homeTitle: 'Home',
+      bytes: (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(2)} MB`,
+    }
+  };
+
+  let lang = BOOT.lang === 'en' ? 'en' : 'ru';
+  const T = () => I18N[lang] || I18N.ru;
+
+  const state = {
+    data: null,
+    activeTab: 'source',
+    sourceMode: 'raw',
+    pretty: false,
+    wrap: false,
+    searchQuery: '',
+    searchCase: false,
+    searchRegex: false,
+    matches: [],
+    matchIdx: -1,
+    renderedLines: 0,
+    currentLines: [],
+    currentHighlighted: null,
+    selectedLine: -1,
+    // DOM
+    nodeMap: new Map(),
+    parentMap: new Map(),
+    expanded: new Set(),
+    selectedNid: 0,
+    domFilter: '',
+    visibleNids: [],
+    // All attributes
+    attrKind: 'all',
+    attrNameFilter: '',
+    attrSearch: '',
+    // Resources
+    resSub: 'styles',
+    resSearch: '',
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function postHost(action, extra) {
+    if (!window.chrome || !window.chrome.webview) return;
+    window.chrome.webview.postMessage(JSON.stringify(Object.assign({
+      violet_source_ui: true,
+      token: BOOT.token,
+      action
+    }, extra || {})));
+  }
+
+  let toastTimer = null;
+  function showToast(msg, isErr) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.className = 'toast show' + (isErr ? ' err' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  function copyText(text) {
+    if (typeof text !== 'string') return;
+    postHost('copy', { text });
+    showToast(T().copied, false);
+  }
+
+  function isSafeUrl(u) {
+    if (!u || typeof u !== 'string') return false;
+    const s = u.trim().toLowerCase();
+    return s.startsWith('https://') || s.startsWith('http://') || s.startsWith('file://') || s.startsWith('mailto:');
+  }
+
+  function resolveRelativeUrl(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    const s = raw.trim();
+    if (!s || s.startsWith('#') || s.toLowerCase().startsWith('javascript:') || s.toLowerCase().startsWith('data:')) return '';
+    try {
+      const base = (state.data && state.data.url && state.data.url.startsWith('http')) ? state.data.url : BOOT.targetUrl;
+      const u = new URL(s, base);
+      return isSafeUrl(u.href) ? u.href : '';
+    } catch (_) {
+      return isSafeUrl(s) ? s : '';
+    }
+  }
+
+  function escHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function applyStaticStrings() {
+    const t = T();
+    document.documentElement.lang = lang;
+    $('loadingText').textContent = t.loading;
+    $('btnRefresh').textContent = t.refresh;
+    $('btnCopy').textContent = t.copy;
+    $('btnSave').textContent = t.save;
+    $('btnDevTools').textContent = t.devtools;
+    $('btnNative').textContent = t.native;
+    $('btnDevTools').classList.toggle('hidden', !BOOT.canDevTools);
+    $('btnNative').classList.toggle('hidden', !BOOT.canNativeViewSource);
+
+    $('tSource').textContent = t.tabSource;
+    $('tDom').textContent = t.tabDom;
+    $('tAttrs').textContent = t.tabAttrs;
+    $('tMeta').textContent = t.tabMeta;
+    $('tRes').textContent = t.tabRes;
+
+    $('btnModeRaw').textContent = t.rawHtml;
+    $('btnModeDom').textContent = t.liveDom;
+    $('btnPretty').textContent = t.pretty;
+    $('btnWrap').textContent = t.wrap;
+    $('btnGoto').textContent = t.gotoLine;
+    $('gotoLabel').textContent = t.gotoPrompt;
+    $('gotoGo').textContent = t.go;
+    $('srcSearch').placeholder = t.searchCode;
+    $('domFilter').placeholder = t.searchDom;
+    $('attrSearch').placeholder = t.searchAttrs;
+    $('resSearch').placeholder = t.searchRes;
+    $('btnDomExpand').textContent = t.expandAll;
+    $('btnDomCollapse').textContent = t.collapseAll;
+    $('btnLoadMore').textContent = t.loadMore;
+    $('btnLoadAll').textContent = t.loadAll;
+
+    $('errTitle').textContent = t.errTitle;
+    $('errRetry').textContent = t.retry;
+    $('errNative').textContent = t.openNative;
+    $('errNative').classList.toggle('hidden', !BOOT.canNativeViewSource);
+
+    $('resTabStyles').textContent = t.resStyles;
+    $('resTabScripts').textContent = t.resScripts;
+    $('resTabLinks').textContent = t.resLinks;
+    $('resTabMedia').textContent = t.resMedia;
+    $('resTabForms').textContent = t.resForms;
+
+    if (!state.data) {
+      $('pageTitle').textContent = BOOT.targetUrl === 'violet://home' ? t.homeTitle : (BOOT.targetUrl || t.tabSource);
+      $('pageUrl').textContent = BOOT.displayUrl || BOOT.targetUrl || '';
+    }
+  }
+
+  // ── Разбор скачанного raw HTML через DOMParser (для прямого view-source:<url>) ──
+  function attrKind(name) {
+    const n = name.toLowerCase();
+    if (n === 'id' || n === 'class' || n === 'name' || n === 'role' || n === 'slot' || n === 'part' || n === 'style') return 'core';
+    if (n.startsWith('data-')) return 'data';
+    if (n.startsWith('aria-')) return 'aria';
+    if (n.startsWith('on')) return 'event';
+    if (n === 'href' || n === 'src' || n === 'srcset' || n === 'action' || n === 'poster' || n === 'cite' || n === 'formaction' || n === 'xlink:href') return 'link';
+    return 'other';
+  }
+
+  function buildSnapshotFromFetched(msg) {
+    const rawHtml = msg.rawHtml || '';
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(rawHtml, 'text/html');
+    const url = msg.url || BOOT.targetUrl || '';
+    let parsedUrl = null;
+    try { parsedUrl = new URL(url); } catch (_) {}
+
+    const dt = doc.doctype;
+    let doctype = '';
+    if (dt) {
+      doctype = '<!DOCTYPE ' + dt.name;
+      if (dt.publicId) doctype += ' PUBLIC "' + dt.publicId + '"';
+      if (dt.systemId) doctype += (dt.publicId ? ' "' : ' SYSTEM "') + dt.systemId + '"';
+      doctype += '>';
+    }
+
+    const readAttrs = (el) => {
+      const out = [];
+      if (!el || !el.attributes) return out;
+      const isPass = el.tagName && el.tagName.toLowerCase() === 'input' && String(el.getAttribute('type') || '').toLowerCase() === 'password';
+      for (let i = 0; i < el.attributes.length; i++) {
+        const a = el.attributes[i];
+        out.push([a.name, (isPass && a.name.toLowerCase() === 'value') ? '••••••••' : a.value.slice(0, 2000)]);
+      }
+      return out;
+    };
+
+    const buildSel = (el) => {
+      const parts = [];
+      let cur = el, g = 0;
+      while (cur && cur.nodeType === 1 && g++ < 12) {
+        const tag = cur.tagName.toLowerCase();
+        if (cur.id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(cur.id)) { parts.unshift(tag + '#' + cur.id); break; }
+        let seg = tag;
+        if (cur.classList && cur.classList.length) {
+          const cls = Array.from(cur.classList).slice(0, 2).filter(c => /^[A-Za-z_-][A-Za-z0-9_-]*$/.test(c));
+          if (cls.length) seg += '.' + cls.join('.');
+        }
+        parts.unshift(seg);
+        cur = cur.parentElement;
+      }
+      return parts.join(' > ');
+    };
+
+    const buildXP = (el) => {
+      const parts = [];
+      let cur = el, g = 0;
+      while (cur && cur.nodeType === 1 && g++ < 20) {
+        const tag = cur.tagName.toLowerCase();
+        const p = cur.parentElement;
+        let idx = 1, same = 0;
+        if (p) for (let i = 0; i < p.children.length; i++) if (p.children[i].tagName === cur.tagName) { same++; if (p.children[i] === cur) idx = same; }
+        parts.unshift(same > 1 ? `${tag}[${idx}]` : tag);
+        cur = p;
+      }
+      return '/' + parts.join('/');
+    };
+
+    let nidSeq = 0, treeTruncated = false, maxDepth = 0;
+    const elToNid = new WeakMap();
+    const walk = (el, depth) => {
+      if (depth > maxDepth) maxDepth = depth;
+      if (nidSeq >= 3000) { treeTruncated = true; return null; }
+      const nid = ++nidSeq;
+      elToNid.set(el, nid);
+      let txt = '';
+      for (let i = 0; i < el.childNodes.length; i++) {
+        if (el.childNodes[i].nodeType === 3) {
+          const s = (el.childNodes[i].nodeValue || '').trim();
+          if (s) { txt += (txt ? ' ' : '') + s; if (txt.length > 160) break; }
+        }
+      }
+      const children = [];
+      for (let i = 0; i < el.children.length; i++) {
+        if (nidSeq >= 3000) { treeTruncated = true; break; }
+        const ch = walk(el.children[i], depth + 1);
+        if (ch) children.push(ch);
+      }
+      return {
+        nid,
+        tag: el.tagName.toLowerCase(),
+        attrs: readAttrs(el),
+        text: txt.replace(/\s+/g, ' ').trim().slice(0, 160),
+        selector: buildSel(el),
+        xpath: buildXP(el),
+        box: null,
+        hidden: false,
+        style: null,
+        childCount: el.children.length,
+        children
+      };
+    };
+
+    const domTree = doc.documentElement ? walk(doc.documentElement, 0) : null;
+    const allEls = doc.querySelectorAll('*');
+    const attrMap = new Map();
+    const attrEntries = [];
+    let totalAttrs = 0, dataAttrs = 0, ariaAttrs = 0, eventAttrs = 0;
+    for (let i = 0; i < Math.min(allEls.length, 15000); i++) {
+      const el = allEls[i];
+      const tag = el.tagName.toLowerCase();
+      const badge = '<' + tag + (el.id ? '#' + el.id.slice(0, 28) : (el.classList.length ? '.' + el.classList[0].slice(0, 28) : '')) + '>';
+      const nid = elToNid.get(el) || 0;
+      for (let j = 0; j < el.attributes.length; j++) {
+        const a = el.attributes[j];
+        const kind = attrKind(a.name);
+        totalAttrs++;
+        if (kind === 'data') dataAttrs++;
+        else if (kind === 'aria') ariaAttrs++;
+        else if (kind === 'event') eventAttrs++;
+        const k = a.name.toLowerCase();
+        const prev = attrMap.get(k);
+        if (prev) prev.count++; else attrMap.set(k, { name: k, count: 1, kind });
+        if (attrEntries.length < 5000) attrEntries.push([nid, tag, badge, a.name, a.value.slice(0, 600), kind]);
+      }
+    }
+    const attrSummary = Array.from(attrMap.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+    const resolveAbs = (raw) => { try { return raw ? new URL(raw, url).href : ''; } catch (_) { return raw || ''; } };
+    const metas = [];
+    doc.querySelectorAll('meta').forEach((m) => {
+      const key = m.getAttribute('property') || m.getAttribute('name') || m.getAttribute('http-equiv') || (m.getAttribute('charset') ? 'charset' : '(meta)');
+      const content = m.getAttribute('charset') || m.getAttribute('content') || '';
+      const kl = key.toLowerCase();
+      let category = 'other';
+      if (kl.startsWith('og:') || kl.startsWith('article:') || kl.startsWith('fb:')) category = 'og';
+      else if (kl.startsWith('twitter:')) category = 'twitter';
+      else if (m.getAttribute('http-equiv')) category = 'http';
+      else if (m.getAttribute('charset') || ['description','keywords','viewport','robots','author','theme-color','color-scheme','generator'].includes(kl)) category = 'basic';
+      metas.push({ category, key, content: content.slice(0, 1000), attrs: readAttrs(m) });
+    });
+
+    const headLinks = [];
+    doc.querySelectorAll('link').forEach((l) => {
+      const rawHref = l.getAttribute('href') || '';
+      headLinks.push({ rel: l.getAttribute('rel') || '', href: resolveAbs(rawHref), rawHref, type: l.getAttribute('type') || '', sizes: l.getAttribute('sizes') || '', media: l.getAttribute('media') || '', attrs: readAttrs(l) });
+    });
+
+    const jsonLd = [];
+    doc.querySelectorAll('script[type="application/ld+json"]').forEach((s) => {
+      const txt = (s.textContent || '').trim();
+      if (txt && jsonLd.length < 16) jsonLd.push(txt.slice(0, 40000));
+    });
+
+    const styles = [];
+    doc.querySelectorAll('link[rel~="stylesheet"], style').forEach((el) => {
+      if (styles.length >= 300) return;
+      if (el.tagName.toLowerCase() === 'link') {
+        const rawHref = el.getAttribute('href') || '';
+        styles.push({ kind: 'link', href: resolveAbs(rawHref), rawHref, media: el.getAttribute('media') || '', disabled: false, rulesCount: null, size: null, preview: '', attrs: readAttrs(el) });
+      } else {
+        const txt = el.textContent || '';
+        styles.push({ kind: 'inline', href: '', rawHref: '', media: el.getAttribute('media') || '', disabled: false, rulesCount: null, size: txt.length, preview: txt.trim().slice(0, 240), attrs: readAttrs(el) });
+      }
+    });
+
+    const scripts = [];
+    doc.querySelectorAll('script').forEach((el) => {
+      if (scripts.length >= 400) return;
+      const rawSrc = el.getAttribute('src') || '';
+      const txt = rawSrc ? '' : (el.textContent || '');
+      scripts.push({
+        kind: rawSrc ? 'external' : 'inline',
+        src: rawSrc ? resolveAbs(rawSrc) : '',
+        rawSrc,
+        type: el.getAttribute('type') || 'text/javascript',
+        async: el.hasAttribute('async'),
+        defer: el.hasAttribute('defer'),
+        nomodule: el.hasAttribute('nomodule'),
+        integrity: el.getAttribute('integrity') || '',
+        crossorigin: el.getAttribute('crossorigin') || '',
+        size: rawSrc ? null : txt.length,
+        preview: rawSrc ? '' : txt.trim().slice(0, 220),
+        attrs: readAttrs(el)
+      });
+    });
+
+    const pageHost = parsedUrl ? parsedUrl.host : '';
+    const links = [];
+    doc.querySelectorAll('a[href]').forEach((a) => {
+      if (links.length >= 1000) return;
+      const rawHref = a.getAttribute('href') || '';
+      const href = resolveAbs(rawHref);
+      let external = false;
+      try { const u = new URL(href); external = !!pageHost && u.host !== pageHost; } catch (_) {}
+      links.push({ text: (a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140), href, rawHref, target: a.getAttribute('target') || '', rel: a.getAttribute('rel') || '', download: a.hasAttribute('download'), external, attrs: readAttrs(a) });
+    });
+
+    const media = [];
+    doc.querySelectorAll('img, video, audio, iframe, svg, canvas').forEach((el) => {
+      if (media.length >= 500) return;
+      const rawSrc = el.getAttribute('src') || el.getAttribute('data-src') || '';
+      media.push({ tag: el.tagName.toLowerCase(), src: resolveAbs(rawSrc), rawSrc, alt: el.getAttribute('alt') || el.getAttribute('title') || '', naturalW: 0, naturalH: 0, w: 0, h: 0, loading: el.getAttribute('loading') || '', attrs: readAttrs(el) });
+    });
+
+    const forms = [];
+    doc.querySelectorAll('form').forEach((f) => {
+      if (forms.length >= 100) return;
+      const fields = [];
+      f.querySelectorAll('input, select, textarea, button').forEach((inp) => {
+        if (fields.length >= 60) return;
+        const tag = inp.tagName.toLowerCase();
+        fields.push({ tag, type: tag === 'input' ? (inp.getAttribute('type') || 'text') : tag, name: inp.getAttribute('name') || '', id: inp.id || '', placeholder: inp.getAttribute('placeholder') || '', required: inp.hasAttribute('required'), disabled: inp.hasAttribute('disabled'), autocomplete: inp.getAttribute('autocomplete') || '', attrs: readAttrs(inp) });
+      });
+      forms.push({ id: f.id || '', name: f.getAttribute('name') || '', action: resolveAbs(f.getAttribute('action') || ''), method: (f.getAttribute('method') || 'GET').toUpperCase(), enctype: f.getAttribute('enctype') || '', target: f.getAttribute('target') || '', attrs: readAttrs(f), fields });
+    });
+
+    const queryParams = [];
+    if (parsedUrl) parsedUrl.searchParams.forEach((v, k) => queryParams.push([k, v]));
+
+    return {
+      kind: 'snapshot',
+      mode: 'fetched',
+      url,
+      title: doc.title || '',
+      doctype,
+      rawHtml,
+      rawTruncated: !!msg.rawTruncated,
+      domHtml: (doctype ? doctype + '\n' : '') + (doc.documentElement ? doc.documentElement.outerHTML : rawHtml),
+      domTruncated: !!msg.rawTruncated,
+      http: msg.http || null,
+      doc: {
+        url,
+        origin: parsedUrl ? parsedUrl.origin : '',
+        protocol: parsedUrl ? parsedUrl.protocol : '',
+        host: pageHost,
+        pathname: parsedUrl ? parsedUrl.pathname : '',
+        search: parsedUrl ? parsedUrl.search : '',
+        hash: parsedUrl ? parsedUrl.hash : '',
+        queryParams,
+        title: doc.title || '',
+        doctype,
+        characterSet: doc.characterSet || 'UTF-8',
+        contentType: doc.contentType || 'text/html',
+        compatMode: doc.compatMode || '',
+        readyState: 'fetched',
+        dir: (doc.documentElement && doc.documentElement.getAttribute('dir')) || '',
+        lang: (doc.documentElement && doc.documentElement.getAttribute('lang')) || '',
+        referrer: '',
+        lastModified: '',
+        viewport: null,
+        htmlAttrs: readAttrs(doc.documentElement),
+        bodyAttrs: readAttrs(doc.body),
+        timing: null,
+        counts: {
+          elements: allEls.length,
+          totalAttrs,
+          uniqueAttrNames: attrSummary.length,
+          dataAttrs,
+          ariaAttrs,
+          eventAttrs,
+          comments: 0,
+          maxDepth,
+          metas: metas.length,
+          headLinks: headLinks.length,
+          stylesheets: styles.filter(s => s.kind === 'link').length,
+          inlineStyles: styles.filter(s => s.kind === 'inline').length,
+          scripts: scripts.length,
+          links: links.length,
+          images: doc.querySelectorAll('img').length,
+          media: media.length,
+          forms: forms.length,
+          inputs: doc.querySelectorAll('input, select, textarea').length,
+          iframes: doc.querySelectorAll('iframe').length
+        }
+      },
+      domTree,
+      domTreeTruncated: treeTruncated,
+      attrSummary,
+      attrEntries,
+      metas,
+      headLinks,
+      jsonLd,
+      styles,
+      scripts,
+      links,
+      media,
+      forms
+    };
+  }
+
+  // ── Форматирование (Pretty-Print) HTML ──
+  const VOID_TAGS = new Set(['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr']);
+  const RAW_TAGS = new Set(['script','style','pre','textarea']);
+
+  function prettyPrintHtml(html) {
+    if (!html || html.length > 1500000) return html;
+    const tokens = [];
+    let i = 0, n = html.length;
+    while (i < n) {
+      if (html[i] === '<') {
+        if (html.startsWith('<!--', i)) {
+          const end = html.indexOf('-->', i + 4);
+          const stop = end === -1 ? n : end + 3;
+          tokens.push({ t: 'comment', v: html.slice(i, stop) });
+          i = stop;
+          continue;
+        }
+        if (html.startsWith('<!', i) || html.startsWith('<?', i)) {
+          const end = html.indexOf('>', i + 2);
+          const stop = end === -1 ? n : end + 1;
+          tokens.push({ t: 'decl', v: html.slice(i, stop) });
+          i = stop;
+          continue;
+        }
+        // Находим конец тега с учётом кавычек
+        let j = i + 1, q = '';
+        while (j < n) {
+          const c = html[j];
+          if (q) { if (c === q) q = ''; }
+          else if (c === '"' || c === "'") q = c;
+          else if (c === '>') { j++; break; }
+          j++;
+        }
+        const raw = html.slice(i, j);
+        const m = /^<\s*(\/)?\s*([A-Za-z0-9:_-]+)/.exec(raw);
+        if (m) {
+          const closing = !!m[1];
+          const tag = m[2].toLowerCase();
+          const selfClose = raw.endsWith('/>') || VOID_TAGS.has(tag);
+          tokens.push({ t: closing ? 'close' : (selfClose ? 'void' : 'open'), tag, v: raw });
+          i = j;
+          if (!closing && !selfClose && RAW_TAGS.has(tag)) {
+            const closeRe = new RegExp('<\\s*\\/\\s*' + tag + '\\s*>', 'i');
+            const rest = html.slice(i);
+            const cm = closeRe.exec(rest);
+            if (cm) {
+              if (cm.index > 0) tokens.push({ t: 'raw', v: rest.slice(0, cm.index) });
+              tokens.push({ t: 'close', tag, v: cm[0] });
+              i += cm.index + cm[0].length;
+            }
+          }
+          continue;
+        }
+      }
+      const next = html.indexOf('<', i + 1);
+      const stop = next === -1 ? n : next;
+      const chunk = html.slice(i, stop);
+      if (chunk.trim()) tokens.push({ t: 'text', v: chunk.replace(/\s+/g, ' ').trim() });
+      i = stop;
+    }
+
+    const lines = [];
+    let depth = 0;
+    const pad = (d) => '  '.repeat(Math.max(0, Math.min(d, 32)));
+    for (let k = 0; k < tokens.length; k++) {
+      const tk = tokens[k];
+      if (tk.t === 'open') {
+        // Короткая пара <tag>текст</tag> на одной строке
+        if (k + 2 < tokens.length && tokens[k + 1].t === 'text' && tokens[k + 2].t === 'close' && tokens[k + 2].tag === tk.tag && tokens[k + 1].v.length <= 80) {
+          lines.push(pad(depth) + tk.v + tokens[k + 1].v + tokens[k + 2].v);
+          k += 2;
+        } else if (k + 1 < tokens.length && tokens[k + 1].t === 'close' && tokens[k + 1].tag === tk.tag) {
+          lines.push(pad(depth) + tk.v + tokens[k + 1].v);
+          k += 1;
+        } else {
+          lines.push(pad(depth) + tk.v);
+          depth++;
+        }
+      } else if (tk.t === 'close') {
+        depth = Math.max(0, depth - 1);
+        lines.push(pad(depth) + tk.v);
+      } else if (tk.t === 'raw') {
+        const rawLines = tk.v.replace(/^\r?\n/, '').replace(/\r?\n[ \t]*$/, '').split(/\r?\n/);
+        for (const rl of rawLines) lines.push(rl);
+      } else {
+        lines.push(pad(depth) + tk.v);
+      }
+    }
+    return lines.join('\n');
+  }
+
+  // ── Быстрая подсветка синтаксиса HTML ──
+  const URL_ATTRS = new Set(['href','src','action','poster','cite','formaction','xlink:href']);
+
+  function highlightTagInner(inner) {
+    let out = '';
+    let i = 0, n = inner.length;
+    const m = /^(\s*\/?\s*)([A-Za-z0-9:_-]+)/.exec(inner);
+    if (m) {
+      out += '<span class="syn-punc">' + escHtml(m[1]) + '</span><span class="syn-tag">' + escHtml(m[2]) + '</span>';
+      i = m[0].length;
+    }
+    while (i < n) {
+      const ws = /^\s+/.exec(inner.slice(i));
+      if (ws) { out += ws[0]; i += ws[0].length; continue; }
+      if (inner[i] === '/' && i === n - 1) { out += '<span class="syn-punc">/</span>'; i++; continue; }
+      const am = /^([^\s=/>"'<]+)/.exec(inner.slice(i));
+      if (!am) { out += escHtml(inner[i]); i++; continue; }
+      const attrName = am[1];
+      out += '<span class="syn-attr">' + escHtml(attrName) + '</span>';
+      i += attrName.length;
+      const eq = /^(\s*)(=)(\s*)/.exec(inner.slice(i));
+      if (eq) {
+        out += eq[1] + '<span class="syn-punc">=</span>' + eq[3];
+        i += eq[0].length;
+        if (i < n) {
+          let valRaw = '', valText = '', quote = '';
+          if (inner[i] === '"' || inner[i] === "'") {
+            quote = inner[i];
+            const end = inner.indexOf(quote, i + 1);
+            const stop = end === -1 ? n : end + 1;
+            valRaw = inner.slice(i, stop);
+            valText = end === -1 ? inner.slice(i + 1) : inner.slice(i + 1, end);
+            i = stop;
+          } else {
+            const u = /^[^\s/>]+/.exec(inner.slice(i));
+            valRaw = u ? u[0] : '';
+            valText = valRaw;
+            i += valRaw.length;
+          }
+          const isLink = URL_ATTRS.has(attrName.toLowerCase()) && resolveRelativeUrl(valText);
+          if (isLink) {
+            if (quote) {
+              out += '<span class="syn-punc">' + escHtml(quote) + '</span><a class="syn-link" data-open-url="' + escHtml(isLink) + '">' + escHtml(valText) + '</a><span class="syn-punc">' + escHtml(quote) + '</span>';
+            } else {
+              out += '<a class="syn-link" data-open-url="' + escHtml(isLink) + '">' + escHtml(valRaw) + '</a>';
+            }
+          } else {
+            out += '<span class="syn-val">' + escHtml(valRaw) + '</span>';
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  function highlightHtmlLine(line, ctx) {
+    let out = '';
+    let i = 0, n = line.length;
+    while (i < n) {
+      if (ctx.inComment) {
+        const end = line.indexOf('-->', i);
+        if (end === -1) {
+          out += '<span class="syn-comment">' + escHtml(line.slice(i)) + '</span>';
+          return out;
+        }
+        out += '<span class="syn-comment">' + escHtml(line.slice(i, end + 3)) + '</span>';
+        ctx.inComment = false;
+        i = end + 3;
+        continue;
+      }
+      const lt = line.indexOf('<', i);
+      if (lt === -1) {
+        out += highlightTextChunk(line.slice(i));
+        break;
+      }
+      if (lt > i) {
+        out += highlightTextChunk(line.slice(i, lt));
+        i = lt;
+      }
+      if (line.startsWith('<!--', i)) {
+        const end = line.indexOf('-->', i + 4);
+        if (end === -1) {
+          out += '<span class="syn-comment">' + escHtml(line.slice(i)) + '</span>';
+          ctx.inComment = true;
+          return out;
+        }
+        out += '<span class="syn-comment">' + escHtml(line.slice(i, end + 3)) + '</span>';
+        i = end + 3;
+        continue;
+      }
+      if (line.startsWith('<!', i) || line.startsWith('<?', i)) {
+        const gt = line.indexOf('>', i + 2);
+        const stop = gt === -1 ? n : gt + 1;
+        out += '<span class="syn-doctype">' + escHtml(line.slice(i, stop)) + '</span>';
+        i = stop;
+        continue;
+      }
+      // Обычный тег
+      let j = i + 1, q = '';
+      while (j < n) {
+        const c = line[j];
+        if (q) { if (c === q) q = ''; }
+        else if (c === '"' || c === "'") q = c;
+        else if (c === '>') break;
+        j++;
+      }
+      if (j < n && line[j] === '>') {
+        const inner = line.slice(i + 1, j);
+        out += '<span class="syn-punc">&lt;</span>' + highlightTagInner(inner) + '<span class="syn-punc">&gt;</span>';
+        i = j + 1;
+      } else {
+        out += '<span class="syn-punc">&lt;</span>' + highlightTagInner(line.slice(i + 1));
+        break;
+      }
+    }
+    return out;
+  }
+
+  function highlightTextChunk(text) {
+    return escHtml(text).replace(/&amp;(#x?[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);/g, '<span class="syn-entity">&amp;$1;</span>');
+  }
+
+  function activeSourceText() {
+    if (!state.data) return '';
+    const base = (state.sourceMode === 'raw' && state.data.rawHtml != null)
+      ? state.data.rawHtml
+      : (state.data.domHtml || state.data.rawHtml || '');
+    return state.pretty ? prettyPrintHtml(base) : base;
+  }
+
+  function rebuildSourceLines() {
+    const text = activeSourceText();
+    state.currentLines = text.split(/\r?\n/);
+    state.currentHighlighted = null;
+    state.renderedLines = 0;
+    $('cSource').textContent = state.currentLines.length.toLocaleString(lang === 'ru' ? 'ru-RU' : 'en-US');
+
+    const notices = [];
+    if (state.sourceMode === 'raw' && state.data && state.data.rawHtml == null) notices.push(T().rawUnavailable);
+    if (state.data && ((state.sourceMode === 'raw' && state.data.rawTruncated) || (state.sourceMode === 'dom' && state.data.domTruncated))) {
+      notices.push(T().truncated);
+    }
+    const nb = $('srcNotice');
+    if (notices.length) { nb.textContent = notices.join(' '); nb.classList.remove('hidden'); }
+    else nb.classList.add('hidden');
+
+    recomputeMatches();
+    renderSourceLines(800);
+  }
+
+  function recomputeMatches() {
+    state.matches = [];
+    state.matchIdx = -1;
+    const q = state.searchQuery;
+    if (!q) {
+      $('srcMatchCount').textContent = '';
+      return;
+    }
+    let re = null;
+    try {
+      const pattern = state.searchRegex ? q : q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      re = new RegExp(pattern, state.searchCase ? 'g' : 'gi');
+    } catch (_) {
+      $('srcMatchCount').textContent = 'ERR';
+      return;
+    }
+    for (let li = 0; li < state.currentLines.length; li++) {
+      const line = state.currentLines[li];
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(line)) !== null) {
+        if (m[0].length === 0) { re.lastIndex++; continue; }
+        state.matches.push({ line: li, start: m.index, len: m[0].length });
+        if (state.matches.length >= 20000) break;
+      }
+      if (state.matches.length >= 20000) break;
+    }
+    if (state.matches.length > 0) state.matchIdx = 0;
+    updateMatchCounter();
+  }
+
+  function updateMatchCounter() {
+    if (!state.searchQuery) { $('srcMatchCount').textContent = ''; return; }
+    if (!state.matches.length) { $('srcMatchCount').textContent = '0 / 0'; return; }
+    $('srcMatchCount').textContent = `${state.matchIdx + 1} / ${state.matches.length}`;
+  }
+
+  function renderLineWithSearch(lineIdx, ctx) {
+    const rawLine = state.currentLines[lineIdx] || '';
+    if (!state.searchQuery || !state.matches.length) {
+      return highlightHtmlLine(rawLine, ctx);
+    }
+    // Проверяем, есть ли совпадения на этой строке
+    const lineMatches = [];
+    for (let i = 0; i < state.matches.length; i++) {
+      if (state.matches[i].line === lineIdx) lineMatches.push({ m: state.matches[i], idx: i });
+      else if (state.matches[i].line > lineIdx) break;
+    }
+    if (!lineMatches.length) return highlightHtmlLine(rawLine, ctx);
+    // Обновляем состояние многострочных комментариев даже на подсвеченных строках поиска
+    highlightHtmlLine(rawLine, ctx);
+    let out = '', pos = 0;
+    for (const item of lineMatches) {
+      if (item.m.start > pos) out += escHtml(rawLine.slice(pos, item.m.start));
+      const cls = item.idx === state.matchIdx ? 'q-hit cur' : 'q-hit';
+      out += `<mark class="${cls}">${escHtml(rawLine.slice(item.m.start, item.m.start + item.m.len))}</mark>`;
+      pos = item.m.start + item.m.len;
+    }
+    if (pos < rawLine.length) out += escHtml(rawLine.slice(pos));
+    return out;
+  }
+
+  function renderSourceLines(targetCount) {
+    const total = state.currentLines.length;
+    const limit = Math.min(total, Math.max(targetCount, 1));
+    const table = $('codeTable');
+    const ctx = { inComment: false };
+    const matchedLines = new Set();
+    if (state.searchQuery) for (const m of state.matches) matchedLines.add(m.line);
+
+    const parts = [];
+    for (let i = 0; i < limit; i++) {
+      let cls = 'code-line';
+      if (i === state.selectedLine) cls += ' hl-line';
+      else if (matchedLines.has(i)) cls += ' hl-match-line';
+      const html = renderLineWithSearch(i, ctx);
+      parts.push(`<div class="${cls}" data-ln="${i}"><span class="ln">${i + 1}</span><span class="lc">${html || ' '}</span></div>`);
+    }
+    table.innerHTML = parts.join('');
+    state.renderedLines = limit;
+
+    const bar = $('loadMoreBar');
+    if (limit < total) {
+      $('loadMoreText').textContent = T().shownLines(limit, total);
+      bar.classList.remove('hidden');
+    } else {
+      bar.classList.add('hidden');
+    }
+  }
+
+  function jumpToSourceLine(lineIdx) {
+    const clamped = Math.max(0, Math.min(lineIdx, state.currentLines.length - 1));
+    state.selectedLine = clamped;
+    if (clamped + 40 > state.renderedLines) {
+      renderSourceLines(Math.min(state.currentLines.length, clamped + 400));
+    } else {
+      renderSourceLines(state.renderedLines);
+    }
+    const row = $('codeTable').querySelector(`[data-ln="${clamped}"]`);
+    if (row) row.scrollIntoView({ block: 'center' });
+  }
+
+  function stepMatch(delta) {
+    if (!state.matches.length) return;
+    state.matchIdx = (state.matchIdx + delta + state.matches.length) % state.matches.length;
+    updateMatchCounter();
+    jumpToSourceLine(state.matches[state.matchIdx].line);
+  }
+
+  // ── Вкладка 2: DOM-дерево и Инспектор элемента ──
+  function indexDomTree(root) {
+    state.nodeMap.clear();
+    state.parentMap.clear();
+    state.expanded.clear();
+    const visit = (node, parentNid, depth) => {
+      if (!node) return;
+      state.nodeMap.set(node.nid, node);
+      if (parentNid) state.parentMap.set(node.nid, parentNid);
+      if (depth <= 2) state.expanded.add(node.nid);
+      if (node.children) for (const ch of node.children) visit(ch, node.nid, depth + 1);
+    };
+    visit(root, 0, 0);
+    if (root) {
+      // По умолчанию выбираем <body>, если он есть, иначе <html>
+      const body = (root.children || []).find(c => c.tag === 'body');
+      state.selectedNid = body ? body.nid : root.nid;
+    } else {
+      state.selectedNid = 0;
+    }
+  }
+
+  function nodeMatchesFilter(node, q) {
+    if (!q) return true;
+    if (q.startsWith('#')) {
+      const target = q.slice(1);
+      return node.attrs.some(([k, v]) => k.toLowerCase() === 'id' && v.toLowerCase().includes(target));
+    }
+    if (q.startsWith('.')) {
+      const target = q.slice(1);
+      return node.attrs.some(([k, v]) => k.toLowerCase() === 'class' && v.toLowerCase().includes(target));
+    }
+    if (q.startsWith('[') && q.endsWith(']') && q.length > 2) {
+      const inside = q.slice(1, -1);
+      const eq = inside.indexOf('=');
+      if (eq !== -1) {
+        const ak = inside.slice(0, eq).trim();
+        const av = inside.slice(eq + 1).trim().replace(/^["']|["']$/g, '');
+        return node.attrs.some(([k, v]) => k.toLowerCase().includes(ak) && v.toLowerCase().includes(av));
+      }
+      return node.attrs.some(([k]) => k.toLowerCase().includes(inside));
+    }
+    if (node.tag.includes(q)) return true;
+    if (node.text && node.text.toLowerCase().includes(q)) return true;
+    for (const [k, v] of node.attrs) {
+      if (k.toLowerCase().includes(q) || v.toLowerCase().includes(q)) return true;
+    }
+    return false;
+  }
+
+  function renderDomTree() {
+    const root = state.data && state.data.domTree;
+    const container = $('domTree');
+    if (!root) {
+      container.innerHTML = `<div class="empty-box">${escHtml(T().noItems)}</div>`;
+      renderDomInspector();
+      return;
+    }
+    const q = state.domFilter.trim().toLowerCase();
+    const rows = [];
+    state.visibleNids = [];
+    let matchCount = 0;
+
+    const filterCache = new Map();
+    const subtreeHasMatch = (node) => {
+      if (!q) return true;
+      if (filterCache.has(node.nid)) return filterCache.get(node.nid);
+      let ok = nodeMatchesFilter(node, q);
+      if (ok) matchCount++;
+      if (node.children) {
+        for (const ch of node.children) {
+          if (subtreeHasMatch(ch)) ok = true;
+        }
+      }
+      filterCache.set(node.nid, ok);
+      return ok;
+    };
+    if (q) subtreeHasMatch(root);
+
+    const renderNode = (node, depth) => {
+      if (q && !filterCache.get(node.nid)) return;
+      state.visibleNids.push(node.nid);
+      const hasKids = node.children && node.children.length > 0;
+      const isExp = q ? true : state.expanded.has(node.nid);
+      const sel = node.nid === state.selectedNid;
+
+      // Показываем до 3 ключевых атрибутов прямо в строке дерева + бейдж «+N»
+      const shownAttrs = [];
+      for (const [k, v] of node.attrs) {
+        if (shownAttrs.length >= 3) break;
+        const shortV = v.length > 36 ? v.slice(0, 36) + '…' : v;
+        shownAttrs.push(`<span class="syn-attr">${escHtml(k)}</span><span class="syn-punc">=</span><span class="syn-val">"${escHtml(shortV)}"</span>`);
+      }
+      const extraCount = Math.max(0, node.attrs.length - shownAttrs.length);
+      const extraBadge = extraCount > 0 ? `<span class="tree-more-attrs">+${extraCount}</span>` : '';
+      const textBadge = node.text ? `<span class="tree-text">${escHtml(node.text)}</span>` : '';
+
+      rows.push(
+        `<div class="tree-row${sel ? ' selected' : ''}${node.hidden ? ' is-hidden' : ''}" data-nid="${node.nid}" style="padding-left:${8 + depth * 16}px">` +
+          `<span class="twisty${hasKids ? '' : ' leaf'}" data-twisty="${node.nid}">${isExp ? '▾' : '▸'}</span>` +
+          `<span class="syn-punc">&lt;</span><span class="syn-tag">${escHtml(node.tag)}</span>` +
+          (shownAttrs.length ? ' ' + shownAttrs.join(' ') : '') +
+          extraBadge +
+          `<span class="syn-punc">${hasKids ? '&gt;' : ' /&gt;'}</span>` +
+          textBadge +
+        `</div>`
+      );
+      if (hasKids && isExp) {
+        for (const ch of node.children) renderNode(ch, depth + 1);
+      }
+    };
+
+    renderNode(root, 0);
+    container.innerHTML = rows.length ? rows.join('') : `<div class="empty-box">${escHtml(T().noItems)}</div>`;
+
+    const tp = $('domTruncPill');
+    if (state.data.domTreeTruncated) {
+      tp.textContent = T().domTruncated;
+      tp.className = 'pill warn';
+      tp.classList.remove('hidden');
+    } else {
+      tp.classList.add('hidden');
+    }
+    $('domMatchPill').textContent = q ? `${matchCount} / ${state.nodeMap.size}` : `${state.nodeMap.size} ${T().elements}`;
+    renderDomInspector();
+  }
+
+  function buildOpeningTagHtml(node) {
+    let s = '<' + node.tag;
+    for (const [k, v] of node.attrs) {
+      s += ` ${k}="${v.replace(/"/g, '&quot;')}"`;
+    }
+    s += '>';
+    return s;
+  }
+
+  function renderDomInspector() {
+    const t = T();
+    const pane = $('domInspector');
+    const node = state.nodeMap.get(state.selectedNid);
+    if (!node) {
+      pane.innerHTML = `<div class="empty-box">${escHtml(t.selectNode)}</div>`;
+      return;
+    }
+
+    const parts = [];
+    // 1. Заголовок узла и селектор
+    parts.push(
+      `<div class="card">` +
+        `<div class="card-head">` +
+          `<div class="card-title"><span class="syn-tag">&lt;${escHtml(node.tag)}&gt;</span>` +
+          `<span class="pill">${node.attrs.length} ${escHtml(t.attrs)}</span>` +
+          (node.childCount ? `<span class="pill">${node.childCount} children</span>` : '') +
+          `</div>` +
+          (node.box ? `<span class="pill ${node.hidden ? 'warn' : 'ok'}">${escHtml(node.hidden ? t.hiddenEl : t.visible)}</span>` : '') +
+        `</div>` +
+        `<div class="card-body">` +
+          `<div class="selector-box">${escHtml(node.selector || node.tag)}</div>` +
+          `<div class="copy-row">` +
+            `<button class="btn sm" data-copy-sel="1">${escHtml(t.copySelector)}</button>` +
+            `<button class="btn sm" data-copy-xp="1">${escHtml(t.copyXPath)}</button>` +
+            `<button class="btn sm" data-copy-tag="1">${escHtml(t.copyTag)}</button>` +
+          `</div>` +
+        `</div>` +
+      `</div>`
+    );
+
+    // 2. Все HTML-атрибуты выбранного элемента
+    let attrBody = '';
+    if (!node.attrs.length) {
+      attrBody = `<div class="empty-box" style="padding:14px;">${escHtml(t.noAttrs)}</div>`;
+    } else {
+      const aRows = node.attrs.map(([k, v], idx) => {
+        const kind = attrKind(k);
+        const linkUrl = URL_ATTRS.has(k.toLowerCase()) ? resolveRelativeUrl(v) : '';
+        const valHtml = linkUrl
+          ? `<a class="res-link" data-open-url="${escHtml(linkUrl)}">${escHtml(v)}</a>`
+          : escHtml(v === '' ? '(boolean)' : v);
+        return `<tr>` +
+          `<td class="attr-name-cell">${escHtml(k)}<span class="kind-tag kind-${kind}">${kind}</span></td>` +
+          `<td class="attr-val-cell">${valHtml}</td>` +
+          `<td style="width:1%;white-space:nowrap;"><button class="btn sm" data-copy-node-attr="${idx}">${escHtml(t.copy)}</button></td>` +
+        `</tr>`;
+      }).join('');
+      attrBody = `<table class="kv-table"><thead><tr><th>${escHtml(t.colAttr)}</th><th>${escHtml(t.colValue)}</th><th></th></tr></thead><tbody>${aRows}</tbody></table>`;
+    }
+    parts.push(
+      `<div class="card">` +
+        `<div class="card-head"><div class="card-title">${escHtml(t.allAttrsTitle)} <span class="pill accent">${node.attrs.length}</span></div></div>` +
+        attrBody +
+      `</div>`
+    );
+
+    // 3. Классы (classList)
+    const clsAttr = node.attrs.find(([k]) => k.toLowerCase() === 'class');
+    const classes = clsAttr ? clsAttr[1].trim().split(/\s+/).filter(Boolean) : [];
+    if (classes.length) {
+      const chips = classes.map((c) => `<span class="chip" data-copy-str="${escHtml(c)}">.${escHtml(c)}</span>`).join('');
+      parts.push(
+        `<div class="card">` +
+          `<div class="card-head"><div class="card-title">${escHtml(t.classesTitle)} <span class="pill">${classes.length}</span></div></div>` +
+          `<div class="card-body"><div class="chip-list">${chips}</div></div>` +
+        `</div>`
+      );
+    }
+
+    // 4. Геометрия и вычисленные стили (если живой снимок)
+    if (node.box || node.style) {
+      const rows = [];
+      if (node.box) {
+        rows.push(`<tr><td class="attr-name-cell">size</td><td class="attr-val-cell">${node.box[2]} × ${node.box[3]} px</td></tr>`);
+        rows.push(`<tr><td class="attr-name-cell">position</td><td class="attr-val-cell">x: ${node.box[0]} px, y: ${node.box[1]} px</td></tr>`);
+      }
+      if (node.style) {
+        const s = node.style;
+        const colorRow = (label, val) => `<tr><td class="attr-name-cell">${label}</td><td class="attr-val-cell"><span class="swatch" style="background:${escHtml(val)}"></span>${escHtml(val)}</td></tr>`;
+        rows.push(`<tr><td class="attr-name-cell">display / position</td><td class="attr-val-cell">${escHtml(s.display)} · ${escHtml(s.position)}</td></tr>`);
+        if (s.color) rows.push(colorRow('color', s.color));
+        if (s.bg && s.bg !== 'rgba(0, 0, 0, 0)') rows.push(colorRow('background', s.bg));
+        if (s.fontSize || s.font) rows.push(`<tr><td class="attr-name-cell">font</td><td class="attr-val-cell">${escHtml(s.fontSize)} (${escHtml(s.fontWeight)}) · ${escHtml(s.font)}</td></tr>`);
+        if (s.padding && s.padding !== '0px') rows.push(`<tr><td class="attr-name-cell">padding</td><td class="attr-val-cell">${escHtml(s.padding)}</td></tr>`);
+        if (s.margin && s.margin !== '0px') rows.push(`<tr><td class="attr-name-cell">margin</td><td class="attr-val-cell">${escHtml(s.margin)}</td></tr>`);
+        if (s.zIndex && s.zIndex !== 'auto') rows.push(`<tr><td class="attr-name-cell">z-index</td><td class="attr-val-cell">${escHtml(s.zIndex)}</td></tr>`);
+        if (s.opacity && s.opacity !== '1') rows.push(`<tr><td class="attr-name-cell">opacity</td><td class="attr-val-cell">${escHtml(s.opacity)}</td></tr>`);
+        if (s.overflow && s.overflow !== 'visible') rows.push(`<tr><td class="attr-name-cell">overflow</td><td class="attr-val-cell">${escHtml(s.overflow)}</td></tr>`);
+      }
+      parts.push(
+        `<div class="card">` +
+          `<div class="card-head"><div class="card-title">${escHtml(t.stylesTitle)}</div></div>` +
+          `<table class="kv-table"><tbody>${rows.join('')}</tbody></table>` +
+        `</div>`
+      );
+    }
+
+    // 5. Прямой текст
+    if (node.text) {
+      parts.push(
+        `<div class="card">` +
+          `<div class="card-head"><div class="card-title">${escHtml(t.textTitle)}</div></div>` +
+          `<div class="card-body"><div class="attr-val-cell">${escHtml(node.text)}</div></div>` +
+        `</div>`
+      );
+    }
+
+    // 6. HTML-фрагмент тега
+    const tagStr = buildOpeningTagHtml(node);
+    parts.push(
+      `<div class="card">` +
+        `<div class="card-head"><div class="card-title">${escHtml(t.snippetTitle)}</div></div>` +
+        `<div class="card-body"><pre class="snippet-pre">${highlightHtmlLine(tagStr, { inComment: false })}</pre></div>` +
+      `</div>`
+    );
+
+    pane.innerHTML = parts.join('');
+  }
+
+  function jumpToDomNode(nid) {
+    if (!nid || !state.nodeMap.has(nid)) return;
+    let cur = state.parentMap.get(nid);
+    while (cur) {
+      state.expanded.add(cur);
+      cur = state.parentMap.get(cur);
+    }
+    state.domFilter = '';
+    $('domFilter').value = '';
+    state.selectedNid = nid;
+    switchTab('dom');
+    renderDomTree();
+    const row = $('domTree').querySelector(`[data-nid="${nid}"]`);
+    if (row) row.scrollIntoView({ block: 'center' });
+  }
+
+  // ── Вкладка 3: Все атрибуты страницы ──
+  function renderAttrsExplorer() {
+    const t = T();
+    const data = state.data;
+    if (!data) return;
+
+    const kinds = [
+      ['all', t.allKinds],
+      ['core', t.kindCore],
+      ['data', t.kindData],
+      ['aria', t.kindAria],
+      ['link', t.kindLink],
+      ['event', t.kindEvent],
+      ['other', t.kindOther],
+    ];
+    $('attrKindChips').innerHTML = kinds.map(([k, label]) =>
+      `<button class="chip${state.attrKind === k ? ' active' : ''}" data-akind="${k}">${escHtml(label)}</button>`
+    ).join('');
+
+    const summary = (data.attrSummary || []).filter(item => state.attrKind === 'all' || item.kind === state.attrKind);
+    const sideHtml = [
+      `<button class="attr-side-item${!state.attrNameFilter ? ' active' : ''}" data-aname="">` +
+        `<span class="attr-side-name">${escHtml(t.allAttrNames)}</span>` +
+        `<span class="tab-count">${summary.length}</span>` +
+      `</button>`
+    ];
+    for (const item of summary) {
+      const act = state.attrNameFilter === item.name;
+      sideHtml.push(
+        `<button class="attr-side-item${act ? ' active' : ''}" data-aname="${escHtml(item.name)}">` +
+          `<span class="attr-side-name">${escHtml(item.name)}</span>` +
+          `<span class="tab-count">${item.count}</span>` +
+        `</button>`
+      );
+    }
+    $('attrSidebar').innerHTML = sideHtml.join('');
+
+    const q = state.attrSearch.trim().toLowerCase();
+    const entries = data.attrEntries || [];
+    const filtered = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i]; // [nid, tag, badge, name, value, kind]
+      if (state.attrKind !== 'all' && e[5] !== state.attrKind) continue;
+      if (state.attrNameFilter && e[3].toLowerCase() !== state.attrNameFilter) continue;
+      if (q && !e[3].toLowerCase().includes(q) && !e[4].toLowerCase().includes(q) && !e[2].toLowerCase().includes(q)) continue;
+      filtered.push(e);
+      if (filtered.length >= 600) break;
+    }
+
+    $('attrShownPill').textContent = t.shownOf(filtered.length, entries.length);
+
+    if (!filtered.length) {
+      $('attrTableWrap').innerHTML = `<div class="empty-box">${escHtml(t.noItems)}</div>`;
+      return;
+    }
+
+    const rows = filtered.map((e) => {
+      const [nid, , badge, name, val, kind] = e;
+      const url = URL_ATTRS.has(name.toLowerCase()) ? resolveRelativeUrl(val) : '';
+      const valHtml = url
+        ? `<a class="res-link" data-open-url="${escHtml(url)}">${escHtml(val)}</a>`
+        : escHtml(val === '' ? '(boolean)' : val);
+      const jumpBtn = nid && state.nodeMap.has(nid)
+        ? `<button class="btn sm" data-jump-nid="${nid}">${escHtml(t.jumpDom)}</button>`
+        : '';
+      return `<tr>` +
+        `<td class="attr-name-cell">${escHtml(name)}<span class="kind-tag kind-${kind}">${kind}</span></td>` +
+        `<td class="attr-val-cell">${valHtml}</td>` +
+        `<td style="font:11.5px/1.3 var(--mono);color:var(--syn-tag);white-space:nowrap;">${escHtml(badge)}</td>` +
+        `<td style="white-space:nowrap;"><div class="sub-group" style="flex-wrap:nowrap;">${jumpBtn}<button class="btn sm" data-copy-str="${escHtml(val)}">${escHtml(t.copy)}</button></div></td>` +
+      `</tr>`;
+    }).join('');
+
+    $('attrTableWrap').innerHTML =
+      `<table class="kv-table"><thead><tr><th>${escHtml(t.colAttr)}</th><th>${escHtml(t.colValue)}</th><th>${escHtml(t.colElement)}</th><th>${escHtml(t.colAction)}</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+
+  // ── Вкладка 4: Документ и Мета-теги ──
+  function renderMetaTab() {
+    const t = T();
+    const data = state.data;
+    if (!data) return;
+    const doc = data.doc || {};
+    const c = doc.counts || {};
+    const parts = [];
+
+    // 1. Карточки статистики
+    const statItems = [
+      [t.elements, (c.elements || 0).toLocaleString()],
+      [t.attrs, (c.totalAttrs || 0).toLocaleString()],
+      [t.uniqueAttrs, (c.uniqueAttrNames || 0).toLocaleString()],
+      ['data-*', (c.dataAttrs || 0).toLocaleString()],
+      ['aria-*', (c.ariaAttrs || 0).toLocaleString()],
+      ['<meta>', (c.metas || 0).toLocaleString()],
+      [t.resStyles, ((c.stylesheets || 0) + (c.inlineStyles || 0)).toLocaleString()],
+      [t.resScripts, (c.scripts || 0).toLocaleString()],
+      [t.resLinks, (c.links || 0).toLocaleString()],
+      [t.resMedia, (c.media || 0).toLocaleString()],
+    ];
+    parts.push(`<div class="stats-grid">${statItems.map(([l, v]) => `<div class="stat-card"><span class="stat-label">${escHtml(l)}</span><span class="stat-val">${escHtml(v)}</span></div>`).join('')}</div>`);
+
+    // 2. Свойства документа + Атрибуты <html> / <body>
+    const docProps = [
+      ['URL', doc.url],
+      ['Origin', doc.origin],
+      ['Title', doc.title],
+      ['Doctype', doc.doctype || '—'],
+      ['Charset', doc.characterSet],
+      ['Content-Type', doc.contentType],
+      ['Compat Mode', doc.compatMode],
+      ['lang / dir', `${doc.lang || '—'} / ${doc.dir || '—'}`],
+      ['Referrer', doc.referrer || '—'],
+      ['Last-Modified', doc.lastModified || '—'],
+      doc.viewport ? ['Viewport', `${doc.viewport.w} × ${doc.viewport.h} px (DPR ${doc.viewport.dpr})`] : null,
+      doc.viewport ? ['Scroll Size', `${doc.viewport.scrollW} × ${doc.viewport.scrollH} px`] : null,
+      doc.timing ? ['Timing', `TTFB ${doc.timing.ttfbMs} ms · DCL ${doc.timing.dclMs} ms · Load ${doc.timing.loadMs} ms${doc.timing.protocol ? ' · ' + doc.timing.protocol : ''}`] : null,
+    ].filter(Boolean);
+
+    const kvCard = (title, pairs, emptyText) => {
+      if (!pairs || !pairs.length) {
+        return `<div class="card"><div class="card-head"><div class="card-title">${escHtml(title)}</div></div><div class="empty-box" style="padding:14px;">${escHtml(emptyText || t.noItems)}</div></div>`;
+      }
+      const rows = pairs.map(([k, v]) =>
+        `<tr><td class="attr-name-cell">${escHtml(k)}</td><td class="attr-val-cell">${escHtml(v)}</td>` +
+        `<td style="width:1%;"><button class="btn sm" data-copy-str="${escHtml(v)}">${escHtml(t.copy)}</button></td></tr>`
+      ).join('');
+      return `<div class="card"><div class="card-head"><div class="card-title">${escHtml(title)} <span class="pill">${pairs.length}</span></div></div><table class="kv-table"><tbody>${rows}</tbody></table></div>`;
+    };
+
+    const rightStack = [];
+    rightStack.push(kvCard(t.htmlAttrs, doc.htmlAttrs || [], t.noAttrs));
+    rightStack.push(kvCard(t.bodyAttrs, doc.bodyAttrs || [], t.noAttrs));
+    if (doc.queryParams && doc.queryParams.length) {
+      rightStack.push(kvCard(t.queryParams, doc.queryParams, t.noItems));
+    }
+
+    parts.push(`<div class="two-col"><div>${kvCard(t.docProps, docProps, t.noItems)}</div><div style="display:flex;flex-direction:column;gap:14px;">${rightStack.join('')}</div></div>`);
+
+    // 3. HTTP-заголовки
+    if (data.http && data.http.headers && data.http.headers.length) {
+      const secHeaders = new Set(['content-security-policy','strict-transport-security','x-frame-options','x-content-type-options','referrer-policy','permissions-policy','cross-origin-opener-policy','cross-origin-embedder-policy']);
+      const hRows = data.http.headers.map(([k, v]) => {
+        const badge = secHeaders.has(k.toLowerCase()) ? '<span class="kind-tag kind-data">SEC</span>' : '';
+        return `<tr><td class="attr-name-cell">${escHtml(k)}${badge}</td><td class="attr-val-cell">${escHtml(v)}</td>` +
+          `<td style="width:1%;"><button class="btn sm" data-copy-str="${escHtml(v)}">${escHtml(t.copy)}</button></td></tr>`;
+      }).join('');
+      parts.push(
+        `<div class="card">` +
+          `<div class="card-head"><div class="card-title">${escHtml(t.httpHeaders)} <span class="pill ok">HTTP ${data.http.status} ${escHtml(data.http.statusText || '')}</span></div></div>` +
+          `<table class="kv-table"><tbody>${hRows}</tbody></table>` +
+        `</div>`
+      );
+    }
+
+    // 4. Мета-теги по категориям
+    const groups = [
+      ['basic', t.metaSeo],
+      ['og', t.metaOg],
+      ['twitter', t.metaTwitter],
+      ['http', t.metaHttp],
+      ['other', t.metaOther],
+    ];
+    for (const [cat, label] of groups) {
+      const list = (data.metas || []).filter(m => m.category === cat);
+      if (!list.length) continue;
+      const rows = list.map((m) => {
+        const allChips = m.attrs.map(([ak, av]) => `<span class="mini-attr"><span class="syn-attr">${escHtml(ak)}</span>=<span class="syn-val">"${escHtml(av)}"</span></span>`).join('');
+        return `<tr>` +
+          `<td class="attr-name-cell">${escHtml(m.key)}</td>` +
+          `<td class="attr-val-cell"><div>${escHtml(m.content)}</div><div class="mini-attrs" style="margin-top:5px;">${allChips}</div></td>` +
+          `<td style="width:1%;"><button class="btn sm" data-copy-str="${escHtml(m.content)}">${escHtml(t.copy)}</button></td>` +
+        `</tr>`;
+      }).join('');
+      parts.push(
+        `<div class="card">` +
+          `<div class="card-head"><div class="card-title">${escHtml(label)} <span class="pill">${list.length}</span></div></div>` +
+          `<table class="kv-table"><tbody>${rows}</tbody></table>` +
+        `</div>`
+      );
+    }
+
+    // 5. <link> документа
+    if (data.headLinks && data.headLinks.length) {
+      const rows = data.headLinks.map((l) => {
+        const openable = resolveRelativeUrl(l.href || l.rawHref);
+        const hrefHtml = openable
+          ? `<a class="res-link" data-open-url="${escHtml(openable)}">${escHtml(l.rawHref || l.href)}</a>`
+          : escHtml(l.rawHref || l.href);
+        const chips = l.attrs.map(([ak, av]) => `<span class="mini-attr"><span class="syn-attr">${escHtml(ak)}</span>=<span class="syn-val">"${escHtml(av)}"</span></span>`).join('');
+        return `<tr><td class="attr-name-cell">${escHtml(l.rel || '(link)')}</td><td class="attr-val-cell"><div>${hrefHtml}</div><div class="mini-attrs" style="margin-top:5px;">${chips}</div></td></tr>`;
+      }).join('');
+      parts.push(
+        `<div class="card">` +
+          `<div class="card-head"><div class="card-title">${escHtml(t.headLinks)} <span class="pill">${data.headLinks.length}</span></div></div>` +
+          `<table class="kv-table"><tbody>${rows}</tbody></table>` +
+        `</div>`
+      );
+    }
+
+    // 6. JSON-LD
+    if (data.jsonLd && data.jsonLd.length) {
+      const blocks = data.jsonLd.map((raw) => {
+        let formatted = raw;
+        try { formatted = JSON.stringify(JSON.parse(raw), null, 2); } catch (_) {}
+        return `<pre class="snippet-pre">${escHtml(formatted)}</pre>`;
+      }).join('');
+      parts.push(
+        `<div class="card">` +
+          `<div class="card-head"><div class="card-title">${escHtml(t.jsonLd)} <span class="pill">${data.jsonLd.length}</span></div></div>` +
+          `<div class="card-body" style="display:flex;flex-direction:column;gap:10px;">${blocks}</div>` +
+        `</div>`
+      );
+    }
+
+    $('metaScroll').innerHTML = parts.join('');
+  }
+
+  // ── Вкладка 5: Ресурсы (Стили, Скрипты, Ссылки, Медиа, Формы) ──
+  function renderAttrPills(attrs) {
+    if (!attrs || !attrs.length) return '';
+    return `<div class="mini-attrs">${attrs.map(([k, v]) =>
+      `<span class="mini-attr"><span class="syn-attr">${escHtml(k)}</span>${v !== '' ? `=<span class="syn-val">"${escHtml(v.length > 90 ? v.slice(0, 90) + '…' : v)}"</span>` : ''}</span>`
+    ).join('')}</div>`;
+  }
+
+  function renderResourcesTab() {
+    const t = T();
+    const data = state.data;
+    if (!data) return;
+
+    $('resTabStyles').textContent = `${t.resStyles} (${(data.styles || []).length})`;
+    $('resTabScripts').textContent = `${t.resScripts} (${(data.scripts || []).length})`;
+    $('resTabLinks').textContent = `${t.resLinks} (${(data.links || []).length})`;
+    $('resTabMedia').textContent = `${t.resMedia} (${(data.media || []).length})`;
+    $('resTabForms').textContent = `${t.resForms} (${(data.forms || []).length})`;
+
+    const q = state.resSearch.trim().toLowerCase();
+    const out = [];
+
+    if (state.resSub === 'styles') {
+      const list = (data.styles || []).filter(s => !q || (s.href || '').toLowerCase().includes(q) || (s.preview || '').toLowerCase().includes(q));
+      for (const s of list) {
+        const openable = s.kind === 'link' ? resolveRelativeUrl(s.href || s.rawHref) : '';
+        out.push(
+          `<div class="res-card">` +
+            `<div class="res-head">` +
+              `<div class="res-title">${s.kind === 'link'
+                ? (openable ? `<a class="res-link" data-open-url="${escHtml(openable)}">${escHtml(s.href || s.rawHref)}</a>` : escHtml(s.rawHref))
+                : `&lt;style&gt; (${escHtml(t.inline)})`}</div>` +
+              `<div class="sub-group">` +
+                (s.rulesCount != null ? `<span class="pill">${s.rulesCount} ${escHtml(t.rules)}</span>` : '') +
+                (s.size != null ? `<span class="pill">${escHtml(t.bytes(s.size))}</span>` : '') +
+                (s.media ? `<span class="pill info">${escHtml(s.media)}</span>` : '') +
+                (openable ? `<button class="btn sm" data-copy-str="${escHtml(openable)}">${escHtml(t.copy)}</button>` : '') +
+              `</div>` +
+            `</div>` +
+            (s.preview ? `<pre class="snippet-pre" style="max-height:90px;">${escHtml(s.preview)}</pre>` : '') +
+            renderAttrPills(s.attrs) +
+          `</div>`
+        );
+      }
+    } else if (state.resSub === 'scripts') {
+      const list = (data.scripts || []).filter(s => !q || (s.src || '').toLowerCase().includes(q) || (s.type || '').toLowerCase().includes(q) || (s.preview || '').toLowerCase().includes(q));
+      for (const s of list) {
+        const openable = s.kind === 'external' ? resolveRelativeUrl(s.src || s.rawSrc) : '';
+        out.push(
+          `<div class="res-card">` +
+            `<div class="res-head">` +
+              `<div class="res-title">${s.kind === 'external'
+                ? (openable ? `<a class="res-link" data-open-url="${escHtml(openable)}">${escHtml(s.src || s.rawSrc)}</a>` : escHtml(s.rawSrc))
+                : `&lt;script&gt; (${escHtml(t.inline)})`}</div>` +
+              `<div class="sub-group">` +
+                `<span class="pill">${escHtml(s.type)}</span>` +
+                (s.async ? `<span class="pill info">async</span>` : '') +
+                (s.defer ? `<span class="pill ok">defer</span>` : '') +
+                (s.size != null ? `<span class="pill">${escHtml(t.bytes(s.size))}</span>` : '') +
+                (openable ? `<button class="btn sm" data-copy-str="${escHtml(openable)}">${escHtml(t.copy)}</button>` : '') +
+              `</div>` +
+            `</div>` +
+            (s.preview ? `<pre class="snippet-pre" style="max-height:90px;">${escHtml(s.preview)}</pre>` : '') +
+            renderAttrPills(s.attrs) +
+          `</div>`
+        );
+      }
+    } else if (state.resSub === 'links') {
+      const list = (data.links || []).filter(l => !q || (l.href || '').toLowerCase().includes(q) || (l.text || '').toLowerCase().includes(q)).slice(0, 500);
+      if (list.length) {
+        const rows = list.map((l) => {
+          const openable = resolveRelativeUrl(l.href || l.rawHref);
+          const hrefHtml = openable
+            ? `<a class="res-link" data-open-url="${escHtml(openable)}">${escHtml(l.href || l.rawHref)}</a>`
+            : escHtml(l.rawHref || l.href);
+          return `<tr>` +
+            `<td style="max-width:220px;">${escHtml(l.text || '—')}</td>` +
+            `<td class="attr-val-cell"><div>${hrefHtml}</div>${renderAttrPills(l.attrs)}</td>` +
+            `<td style="white-space:nowrap;"><span class="pill ${l.external ? 'info' : ''}">${escHtml(l.external ? t.external : t.internal)}</span></td>` +
+            `<td style="width:1%;"><button class="btn sm" data-copy-str="${escHtml(l.href || l.rawHref)}">${escHtml(t.copy)}</button></td>` +
+          `</tr>`;
+        }).join('');
+        out.push(`<div class="card"><table class="kv-table"><tbody>${rows}</tbody></table></div>`);
+      }
+    } else if (state.resSub === 'media') {
+      const list = (data.media || []).filter(m => !q || (m.tag || '').includes(q) || (m.src || '').toLowerCase().includes(q) || (m.alt || '').toLowerCase().includes(q));
+      for (const m of list) {
+        const openable = resolveRelativeUrl(m.src || m.rawSrc);
+        const dim = (m.naturalW || m.w) ? `${m.naturalW || m.w} × ${m.naturalH || m.h}` : '';
+        out.push(
+          `<div class="res-card">` +
+            `<div class="res-head">` +
+              `<div class="res-title"><span class="syn-tag">&lt;${escHtml(m.tag)}&gt;</span> ${openable ? `<a class="res-link" data-open-url="${escHtml(openable)}">${escHtml(m.src || m.rawSrc)}</a>` : escHtml(m.rawSrc || m.alt || '—')}</div>` +
+              `<div class="sub-group">` +
+                (dim ? `<span class="pill">${escHtml(dim)}</span>` : '') +
+                (m.loading ? `<span class="pill info">loading=${escHtml(m.loading)}</span>` : '') +
+                (openable ? `<button class="btn sm" data-copy-str="${escHtml(openable)}">${escHtml(t.copy)}</button>` : '') +
+              `</div>` +
+            `</div>` +
+            (m.alt ? `<div style="font-size:12px;color:var(--text-dim);">alt/label: ${escHtml(m.alt)}</div>` : '') +
+            renderAttrPills(m.attrs) +
+          `</div>`
+        );
+      }
+    } else if (state.resSub === 'forms') {
+      const list = (data.forms || []).filter(f => !q || (f.action || '').toLowerCase().includes(q) || (f.name || '').toLowerCase().includes(q) || (f.id || '').toLowerCase().includes(q));
+      for (const f of list) {
+        const fieldRows = (f.fields || []).map(inp =>
+          `<tr><td class="attr-name-cell">&lt;${escHtml(inp.tag)}&gt;</td><td class="attr-val-cell">${escHtml(inp.type)}</td><td class="attr-val-cell">${escHtml(inp.name || inp.id || '—')}</td><td class="attr-val-cell">${renderAttrPills(inp.attrs)}</td></tr>`
+        ).join('');
+        out.push(
+          `<div class="card">` +
+            `<div class="card-head">` +
+              `<div class="card-title"><span class="pill accent">${escHtml(f.method)}</span> ${escHtml(f.action || '(current URL)')}</div>` +
+              `<span class="pill">${(f.fields || []).length} ${escHtml(t.fields)}</span>` +
+            `</div>` +
+            `<div class="card-body">${renderAttrPills(f.attrs)}</div>` +
+            (fieldRows ? `<table class="kv-table"><tbody>${fieldRows}</tbody></table>` : '') +
+          `</div>`
+        );
+      }
+    }
+
+    $('resScroll').innerHTML = out.length ? out.join('') : `<div class="empty-box">${escHtml(t.noItems)}</div>`;
+  }
+
+  // ── Общая отрисовка после получения снимка ──
+  function applySnapshot(snap) {
+    state.data = snap;
+    $('loadingView').classList.add('hidden');
+    $('errorView').classList.add('hidden');
+
+    const t = T();
+    const displayTitle = snap.title && snap.title.trim()
+      ? snap.title.trim()
+      : (snap.url === 'violet://home' ? t.homeTitle : (snap.url || t.tabSource));
+    $('pageTitle').textContent = displayTitle;
+    document.title = `${t.sourceLabel}: ${displayTitle.slice(0, 48)}`;
+    $('pageUrl').textContent = snap.url || BOOT.targetUrl || '';
+    $('pageUrl').title = snap.url || '';
+
+    const hb = $('httpBadge');
+    if (snap.http && snap.http.status) {
+      hb.textContent = `HTTP ${snap.http.status}`;
+      hb.className = 'pill ' + (snap.http.status < 300 ? 'ok' : snap.http.status < 400 ? 'info' : 'err');
+      hb.classList.remove('hidden');
+    } else {
+      hb.classList.add('hidden');
+    }
+
+    const mb = $('modeBadge');
+    mb.textContent = snap.mode === 'fetched' ? t.fetchedMode : t.liveMode;
+    mb.classList.remove('hidden');
+
+    // Если rawHtml отсутствует — по умолчанию переключаем в режим Живой DOM
+    if (snap.rawHtml == null && state.sourceMode === 'raw') {
+      state.sourceMode = 'dom';
+    }
+    syncSourceToolbar();
+
+    const c = (snap.doc && snap.doc.counts) || {};
+    const rawBytes = (snap.rawHtml || snap.domHtml || '').length;
+    $('quickStats').innerHTML =
+      `<span class="pill">${escHtml(t.bytes(rawBytes))}</span>` +
+      `<span class="pill">${(c.elements || 0).toLocaleString()} ${escHtml(t.elements)}</span>` +
+      `<span class="pill accent">${(c.totalAttrs || 0).toLocaleString()} ${escHtml(t.attrs)}</span>`;
+
+    $('cDom').textContent = (c.elements || 0).toLocaleString();
+    $('cAttrs').textContent = (c.totalAttrs || 0).toLocaleString();
+    $('cMeta').textContent = ((snap.metas || []).length + (snap.headLinks || []).length).toLocaleString();
+    $('cRes').textContent = ((snap.styles || []).length + (snap.scripts || []).length + (snap.links || []).length + (snap.media || []).length + (snap.forms || []).length).toLocaleString();
+
+    indexDomTree(snap.domTree);
+    rebuildSourceLines();
+    renderDomTree();
+    renderAttrsExplorer();
+    renderMetaTab();
+    renderResourcesTab();
+    switchTab(state.activeTab);
+  }
+
+  function showError(msg) {
+    $('loadingView').classList.add('hidden');
+    document.querySelectorAll('.panel').forEach(p => p.classList.add('hidden'));
+    $('errMsg').textContent = msg || '';
+    $('errorView').classList.remove('hidden');
+  }
+
+  function syncSourceToolbar() {
+    const hasRaw = !!(state.data && state.data.rawHtml != null);
+    $('btnModeRaw').classList.toggle('active', state.sourceMode === 'raw');
+    $('btnModeDom').classList.toggle('active', state.sourceMode === 'dom');
+    $('btnModeRaw').disabled = !hasRaw;
+    $('btnPretty').classList.toggle('active', state.pretty);
+    $('btnWrap').classList.toggle('active', state.wrap);
+    $('codeScroll').classList.toggle('wrap', state.wrap);
+    $('btnCase').classList.toggle('active', state.searchCase);
+    $('btnRegex').classList.toggle('active', state.searchRegex);
+  }
+
+  function switchTab(tab) {
+    state.activeTab = tab;
+    document.querySelectorAll('#tabsNav .tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+    if (!state.data) return;
+    document.querySelectorAll('.panel').forEach(p => p.classList.toggle('hidden', p.id !== 'panel-' + tab));
+  }
+
+  // ── Обработчики событий ──
+  $('tabsNav').addEventListener('click', (e) => {
+    const btn = e.target.closest('.tab-btn');
+    if (btn) switchTab(btn.dataset.tab);
+  });
+
+  $('btnRefresh').addEventListener('click', () => {
+    $('loadingView').classList.remove('hidden');
+    $('errorView').classList.add('hidden');
+    document.querySelectorAll('.panel').forEach(p => p.classList.add('hidden'));
+    postHost('refresh');
+  });
+
+  $('btnCopy').addEventListener('click', () => {
+    const txt = activeSourceText();
+    if (txt) copyText(txt);
+  });
+
+  $('btnSave').addEventListener('click', () => {
+    const txt = activeSourceText();
+    if (txt) postHost('save_html', { html: txt });
+  });
+
+  $('btnDevTools').addEventListener('click', () => postHost('open_devtools'));
+  $('btnNative').addEventListener('click', () => postHost('open_native_view_source'));
+  $('errRetry').addEventListener('click', () => $('btnRefresh').click());
+  $('errNative').addEventListener('click', () => postHost('open_native_view_source'));
+
+  $('pageUrl').addEventListener('click', () => {
+    const u = state.data && state.data.url ? state.data.url : BOOT.targetUrl;
+    if (isSafeUrl(u)) postHost('open_url', { url: u });
+  });
+
+  $('srcModeSeg').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-mode]');
+    if (!b || b.disabled) return;
+    state.sourceMode = b.dataset.mode;
+    syncSourceToolbar();
+    rebuildSourceLines();
+  });
+
+  $('btnPretty').addEventListener('click', () => {
+    state.pretty = !state.pretty;
+    syncSourceToolbar();
+    rebuildSourceLines();
+  });
+
+  $('btnWrap').addEventListener('click', () => {
+    state.wrap = !state.wrap;
+    syncSourceToolbar();
+  });
+
+  $('btnGoto').addEventListener('click', () => {
+    const pop = $('gotoPop');
+    pop.classList.toggle('hidden');
+    if (!pop.classList.contains('hidden')) {
+      $('gotoInput').max = String(Math.max(1, state.currentLines.length));
+      $('gotoInput').value = String(state.selectedLine >= 0 ? state.selectedLine + 1 : 1);
+      $('gotoInput').focus();
+      $('gotoInput').select();
+    }
+  });
+  $('gotoClose').addEventListener('click', () => $('gotoPop').classList.add('hidden'));
+  const execGoto = () => {
+    const v = parseInt($('gotoInput').value, 10);
+    if (Number.isFinite(v) && v >= 1) jumpToSourceLine(v - 1);
+    $('gotoPop').classList.add('hidden');
+  };
+  $('gotoGo').addEventListener('click', execGoto);
+  $('gotoInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') execGoto();
+    if (e.key === 'Escape') $('gotoPop').classList.add('hidden');
+  });
+
+  let searchTimer = null;
+  $('srcSearch').addEventListener('input', (e) => {
+    const val = e.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      if (val.startsWith(':') && /^\:\d+$/.test(val)) {
+        const ln = parseInt(val.slice(1), 10);
+        if (ln >= 1) jumpToSourceLine(ln - 1);
+        return;
+      }
+      state.searchQuery = val;
+      recomputeMatches();
+      renderSourceLines(Math.max(state.renderedLines, state.matches.length ? state.matches[0].line + 200 : 800));
+      if (state.matches.length) jumpToSourceLine(state.matches[0].line);
+    }, 90);
+  });
+  $('srcSearch').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); stepMatch(e.shiftKey ? -1 : 1); }
+    if (e.key === 'Escape') { state.searchQuery = ''; $('srcSearch').value = ''; recomputeMatches(); renderSourceLines(state.renderedLines); }
+  });
+  $('btnCase').addEventListener('click', () => { state.searchCase = !state.searchCase; syncSourceToolbar(); recomputeMatches(); renderSourceLines(state.renderedLines); });
+  $('btnRegex').addEventListener('click', () => { state.searchRegex = !state.searchRegex; syncSourceToolbar(); recomputeMatches(); renderSourceLines(state.renderedLines); });
+  $('btnPrevMatch').addEventListener('click', () => stepMatch(-1));
+  $('btnNextMatch').addEventListener('click', () => stepMatch(1));
+
+  $('btnLoadMore').addEventListener('click', () => renderSourceLines(state.renderedLines + 1000));
+  $('btnLoadAll').addEventListener('click', () => renderSourceLines(state.currentLines.length));
+
+  $('codeTable').addEventListener('click', (e) => {
+    const link = e.target.closest('a[data-open-url]');
+    if (link) { e.preventDefault(); postHost('open_url', { url: link.dataset.openUrl }); return; }
+    const ln = e.target.closest('.ln');
+    if (ln) {
+      const row = ln.closest('.code-line');
+      if (row) {
+        state.selectedLine = parseInt(row.dataset.ln, 10);
+        $('codeTable').querySelectorAll('.hl-line').forEach(x => x.classList.remove('hl-line'));
+        row.classList.add('hl-line');
+      }
+    }
+  });
+
+  // DOM-дерево клики и клавиатура
+  $('domFilter').addEventListener('input', (e) => { state.domFilter = e.target.value; renderDomTree(); });
+  $('btnDomExpand').addEventListener('click', () => {
+    state.nodeMap.forEach((_, nid) => state.expanded.add(nid));
+    renderDomTree();
+  });
+  $('btnDomCollapse').addEventListener('click', () => {
+    state.expanded.clear();
+    if (state.data && state.data.domTree) state.expanded.add(state.data.domTree.nid);
+    renderDomTree();
+  });
+
+  $('domTree').addEventListener('click', (e) => {
+    const tw = e.target.closest('[data-twisty]');
+    if (tw) {
+      const nid = parseInt(tw.dataset.twisty, 10);
+      if (state.expanded.has(nid)) state.expanded.delete(nid);
+      else state.expanded.add(nid);
+      renderDomTree();
+      return;
+    }
+    const row = e.target.closest('.tree-row[data-nid]');
+    if (row) {
+      state.selectedNid = parseInt(row.dataset.nid, 10);
+      $('domTree').querySelectorAll('.tree-row.selected').forEach(x => x.classList.remove('selected'));
+      row.classList.add('selected');
+      renderDomInspector();
+    }
+  });
+
+  $('domTree').addEventListener('dblclick', (e) => {
+    const row = e.target.closest('.tree-row[data-nid]');
+    if (!row) return;
+    const nid = parseInt(row.dataset.nid, 10);
+    const node = state.nodeMap.get(nid);
+    if (node && node.children && node.children.length) {
+      if (state.expanded.has(nid)) state.expanded.delete(nid);
+      else state.expanded.add(nid);
+      renderDomTree();
+    }
+  });
+
+  $('domTree').addEventListener('keydown', (e) => {
+    if (!state.visibleNids.length) return;
+    const idx = state.visibleNids.indexOf(state.selectedNid);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = state.visibleNids[Math.min(state.visibleNids.length - 1, idx + 1)];
+      if (next) { state.selectedNid = next; renderDomTree(); $('domTree').querySelector(`[data-nid="${next}"]`)?.scrollIntoView({ block: 'nearest' }); }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prev = state.visibleNids[Math.max(0, idx - 1)];
+      if (prev) { state.selectedNid = prev; renderDomTree(); $('domTree').querySelector(`[data-nid="${prev}"]`)?.scrollIntoView({ block: 'nearest' }); }
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      const node = state.nodeMap.get(state.selectedNid);
+      if (node && node.children && node.children.length) {
+        if (!state.expanded.has(node.nid)) { state.expanded.add(node.nid); renderDomTree(); }
+        else { state.selectedNid = node.children[0].nid; renderDomTree(); }
+      }
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      if (state.expanded.has(state.selectedNid)) { state.expanded.delete(state.selectedNid); renderDomTree(); }
+      else {
+        const p = state.parentMap.get(state.selectedNid);
+        if (p) { state.selectedNid = p; renderDomTree(); }
+      }
+    }
+  });
+
+  // Делегированные клики по инспектору, атрибутам, мета-тегам и ресурсам
+  document.addEventListener('click', (e) => {
+    const openEl = e.target.closest('[data-open-url]');
+    if (openEl && !openEl.closest('#codeTable')) {
+      e.preventDefault();
+      postHost('open_url', { url: openEl.dataset.openUrl });
+      return;
+    }
+    const copyStrEl = e.target.closest('[data-copy-str]');
+    if (copyStrEl) { copyText(copyStrEl.dataset.copyStr); return; }
+
+    const copyNodeAttr = e.target.closest('[data-copy-node-attr]');
+    if (copyNodeAttr) {
+      const node = state.nodeMap.get(state.selectedNid);
+      const pair = node && node.attrs[parseInt(copyNodeAttr.dataset.copyNodeAttr, 10)];
+      if (pair) copyText(pair[1]);
+      return;
+    }
+    if (e.target.closest('[data-copy-sel]')) {
+      const node = state.nodeMap.get(state.selectedNid);
+      if (node) copyText(node.selector || node.tag);
+      return;
+    }
+    if (e.target.closest('[data-copy-xp]')) {
+      const node = state.nodeMap.get(state.selectedNid);
+      if (node) copyText(node.xpath || '/' + node.tag);
+      return;
+    }
+    if (e.target.closest('[data-copy-tag]')) {
+      const node = state.nodeMap.get(state.selectedNid);
+      if (node) copyText(buildOpeningTagHtml(node));
+      return;
+    }
+    const jumpEl = e.target.closest('[data-jump-nid]');
+    if (jumpEl) { jumpToDomNode(parseInt(jumpEl.dataset.jumpNid, 10)); return; }
+
+    const ak = e.target.closest('[data-akind]');
+    if (ak) { state.attrKind = ak.dataset.akind; state.attrNameFilter = ''; renderAttrsExplorer(); return; }
+
+    const an = e.target.closest('[data-aname]');
+    if (an) { state.attrNameFilter = an.dataset.aname; renderAttrsExplorer(); return; }
+  });
+
+  $('attrSearch').addEventListener('input', (e) => { state.attrSearch = e.target.value; renderAttrsExplorer(); });
+
+  $('resSubSeg').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-sub]');
+    if (!b) return;
+    state.resSub = b.dataset.sub;
+    $('resSubSeg').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b));
+    renderResourcesTab();
+  });
+  $('resSearch').addEventListener('input', (e) => { state.resSearch = e.target.value; renderResourcesTab(); });
+
+  // Горячие клавиши внутри просмотрщика
+  window.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && (e.code === 'KeyF')) {
+      e.preventDefault();
+      if (state.activeTab === 'source') { $('srcSearch').focus(); $('srcSearch').select(); }
+      else if (state.activeTab === 'dom') { $('domFilter').focus(); $('domFilter').select(); }
+      else if (state.activeTab === 'attrs') { $('attrSearch').focus(); $('attrSearch').select(); }
+      else if (state.activeTab === 'resources') { $('resSearch').focus(); $('resSearch').select(); }
+    } else if (e.ctrlKey && !e.altKey && !e.shiftKey && e.code === 'KeyG' && state.activeTab === 'source') {
+      e.preventDefault();
+      $('btnGoto').click();
+    } else if (e.altKey && !e.ctrlKey && !e.shiftKey && e.code >= 'Digit1' && e.code <= 'Digit5') {
+      const order = ['source', 'dom', 'attrs', 'meta', 'resources'];
+      const idx = parseInt(e.code.slice(5), 10) - 1;
+      if (order[idx]) { e.preventDefault(); switchTab(order[idx]); }
+    }
+  });
+
+  // ── Приём сообщений от Violet (PostWebMessageAsString) ──
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.addEventListener('message', (event) => {
+      try {
+        const msg = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.kind === 'snapshot') {
+          applySnapshot(msg);
+        } else if (msg.kind === 'fetched') {
+          applySnapshot(buildSnapshotFromFetched(msg));
+        } else if (msg.kind === 'error') {
+          showError(msg.error || '');
+        } else if (msg.kind === 'lang') {
+          lang = msg.lang === 'en' ? 'en' : 'ru';
+          applyStaticStrings();
+          if (state.data) applySnapshot(state.data);
+        } else if (msg.kind === 'toast') {
+          showToast(msg.text || '', !!msg.error);
+        }
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+  }
+
+  applyStaticStrings();
+  postHost('ready');
+})();
+</script>
+</body>
+</html>

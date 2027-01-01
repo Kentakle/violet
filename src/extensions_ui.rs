@@ -548,7 +548,13 @@ mod tests {
             }
             assert_eq!(
                 switched,
-                vec![MenuKind::Settings, MenuKind::History, MenuKind::Passwords, MenuKind::Cookies]
+                vec![
+                    MenuKind::Settings,
+                    MenuKind::History,
+                    MenuKind::Downloads,
+                    MenuKind::Passwords,
+                    MenuKind::Cookies
+                ]
             );
         }
     }

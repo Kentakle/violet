@@ -30,6 +30,7 @@ use wry::{WebView, WebViewExtWindows};
 use crate::browser;
 use crate::hotkeys::Action;
 use crate::i18n::Lang;
+use crate::page_source;
 use crate::settings::Settings;
 use crate::speed_dial::{self, PinStatus};
 
@@ -307,6 +308,7 @@ impl PageMenuItem {
         PageMenuItem::SearchSelection,
         PageMenuItem::Back,
         PageMenuItem::Reload,
+        PageMenuItem::ViewSource,
         PageMenuItem::Inspect,
     ];
 
@@ -501,6 +503,8 @@ impl PageMenuItem {
             PageMenuItem::Back => Some(Action::Back),
             PageMenuItem::Forward => Some(Action::Forward),
             PageMenuItem::Reload => Some(Action::Reload),
+            PageMenuItem::ViewSource => Some(Action::ViewSource),
+            PageMenuItem::Inspect => Some(Action::DevTools),
             _ => None,
         }
     }
@@ -517,8 +521,6 @@ impl PageMenuItem {
             PageMenuItem::SelectAll => Some("Ctrl + A"),
             PageMenuItem::SavePageAs => Some("Ctrl + S"),
             PageMenuItem::Print => Some("Ctrl + P"),
-            PageMenuItem::ViewSource => Some("Ctrl + U"),
-            PageMenuItem::Inspect => Some("Ctrl + Shift + I"),
             _ => None,
         }
     }
@@ -891,6 +893,8 @@ pub enum PageNativeAction {
     Reload,
     PinToHome,
     SiteInfo,
+    ViewSource,
+    InspectDevTools,
     CustomizeMenu,
 }
 
@@ -1842,7 +1846,10 @@ pub fn build_page_menu(
                 }
             }
             PageMenuItem::ViewSource => {
-                if let Some(wv) = find_wv_item(&req.webview_items, &["viewSource"]) {
+                let already_source_view = page_source::is_view_source_url(tab_url);
+                if !already_source_view
+                    && (is_plain_page || find_wv_item(&req.webview_items, &["viewSource"]).is_some())
+                {
                     push_entry(
                         &mut out,
                         &mut prev_group,
@@ -1851,39 +1858,42 @@ pub fn build_page_menu(
                             label: item.title(lang).to_string(),
                             icon: item.icon(),
                             shortcut: item.shortcut_label(settings),
-                            enabled: wv.enabled,
+                            enabled: true,
                             checked: false,
                             danger: false,
-                            action: RuntimeMenuAction::WebViewCommand {
-                                req_id: req.id,
-                                command_id: wv.command_id,
-                            },
+                            action: RuntimeMenuAction::Page(PageNativeAction::ViewSource),
                             children: Vec::new(),
                         },
                     );
                 }
             }
             PageMenuItem::Inspect => {
-                if let Some(wv) = find_wv_item(&req.webview_items, &["inspectElement"]) {
-                    push_entry(
-                        &mut out,
-                        &mut prev_group,
-                        group,
-                        RuntimeMenuItem {
-                            label: item.title(lang).to_string(),
-                            icon: item.icon(),
-                            shortcut: item.shortcut_label(settings),
-                            enabled: wv.enabled,
-                            checked: false,
-                            danger: false,
-                            action: RuntimeMenuAction::WebViewCommand {
-                                req_id: req.id,
-                                command_id: wv.command_id,
-                            },
-                            children: Vec::new(),
+                let (enabled, action) = if let Some(wv) = find_wv_item(&req.webview_items, &["inspectElement"]) {
+                    (
+                        wv.enabled,
+                        RuntimeMenuAction::WebViewCommand {
+                            req_id: req.id,
+                            command_id: wv.command_id,
                         },
-                    );
-                }
+                    )
+                } else {
+                    (true, RuntimeMenuAction::Page(PageNativeAction::InspectDevTools))
+                };
+                push_entry(
+                    &mut out,
+                    &mut prev_group,
+                    group,
+                    RuntimeMenuItem {
+                        label: item.title(lang).to_string(),
+                        icon: item.icon(),
+                        shortcut: item.shortcut_label(settings),
+                        enabled,
+                        checked: false,
+                        danger: false,
+                        action,
+                        children: Vec::new(),
+                    },
+                );
             }
             PageMenuItem::Extensions => {
                 for wv in &req.webview_items {
@@ -2555,5 +2565,40 @@ mod tests {
         };
         assert!(!page_locked.enabled);
         assert!(page_locked.checked);
+    }
+
+    #[test]
+    fn view_source_and_inspect_use_dynamic_shortcuts_and_fallbacks() {
+        let mut s = Settings::default();
+        s.page_menu_items = vec![PageMenuItem::ViewSource, PageMenuItem::Inspect];
+        s.page_menu_style.show_dividers = false;
+
+        let req = PageContextMenuRequest {
+            id: 77,
+            tab_id: 2,
+            location_px: (40, 40),
+            cursor_screen_px: None,
+            target: ContextMenuTargetInfo {
+                kind: Some(TargetKind::Page),
+                page_uri: "https://example.com/".into(),
+                ..Default::default()
+            },
+            webview_items: Vec::new(),
+        };
+
+        let entries = build_page_menu(&req, &s, "https://example.com/", PinStatus::NotPinned);
+        assert_eq!(entries.len(), 2);
+        let RuntimeMenuEntry::Item(vs) = &entries[0] else { panic!("expected ViewSource") };
+        assert_eq!(vs.action, RuntimeMenuAction::Page(PageNativeAction::ViewSource));
+        assert_eq!(vs.shortcut, "Ctrl + U");
+        let RuntimeMenuEntry::Item(insp) = &entries[1] else { panic!("expected Inspect") };
+        assert_eq!(insp.action, RuntimeMenuAction::Page(PageNativeAction::InspectDevTools));
+        assert_eq!(insp.shortcut, "F12");
+
+        // На самой вкладке view-source: пункт «Код страницы» скрывается, а «Просмотреть код» остаётся
+        let entries_on_vs = build_page_menu(&req, &s, "view-source:https://example.com/", PinStatus::NotPinned);
+        assert_eq!(entries_on_vs.len(), 1);
+        let RuntimeMenuEntry::Item(only_insp) = &entries_on_vs[0] else { panic!("expected Inspect") };
+        assert_eq!(only_insp.action, RuntimeMenuAction::Page(PageNativeAction::InspectDevTools));
     }
 }

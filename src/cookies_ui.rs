@@ -2817,7 +2817,13 @@ mod tests {
             }
             assert_eq!(
                 switched,
-                vec![MenuKind::Settings, MenuKind::History, MenuKind::Extensions, MenuKind::Passwords]
+                vec![
+                    MenuKind::Settings,
+                    MenuKind::History,
+                    MenuKind::Downloads,
+                    MenuKind::Extensions,
+                    MenuKind::Passwords
+                ]
             );
             assert!(matches!(
                 ui.apply_hit(CookieHit::SwitchMenu(MenuKind::Settings), &store, "https://github.com", lang),
