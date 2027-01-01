@@ -378,12 +378,13 @@ pub enum ToolbarButton {
     Cookies,
     Extensions,
     SitePermissions,
+    Incognito,
     Home,
     Settings,
 }
 
 impl ToolbarButton {
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 9;
 
     pub const ALL: [ToolbarButton; Self::COUNT] = [
         ToolbarButton::History,
@@ -392,6 +393,7 @@ impl ToolbarButton {
         ToolbarButton::Cookies,
         ToolbarButton::Extensions,
         ToolbarButton::SitePermissions,
+        ToolbarButton::Incognito,
         ToolbarButton::Home,
         ToolbarButton::Settings,
     ];
@@ -404,8 +406,9 @@ impl ToolbarButton {
             ToolbarButton::Cookies => 3,
             ToolbarButton::Extensions => 4,
             ToolbarButton::SitePermissions => 5,
-            ToolbarButton::Home => 6,
-            ToolbarButton::Settings => 7,
+            ToolbarButton::Incognito => 6,
+            ToolbarButton::Home => 7,
+            ToolbarButton::Settings => 8,
         }
     }
 
@@ -417,6 +420,7 @@ impl ToolbarButton {
             ToolbarButton::Cookies => "cookies",
             ToolbarButton::Extensions => "extensions",
             ToolbarButton::SitePermissions => "site_permissions",
+            ToolbarButton::Incognito => "incognito",
             ToolbarButton::Home => "home",
             ToolbarButton::Settings => "settings",
         }
@@ -435,6 +439,7 @@ impl ToolbarButton {
             ToolbarButton::Cookies => lang.pick("Cookie", "Cookies"),
             ToolbarButton::Extensions => lang.pick("Расширения", "Extensions"),
             ToolbarButton::SitePermissions => lang.pick("Разрешения", "Permissions"),
+            ToolbarButton::Incognito => lang.pick("Инкогнито", "Incognito"),
             ToolbarButton::Home => lang.pick("Главная", "Home"),
             ToolbarButton::Settings => lang.pick("Параметры", "Settings"),
         }
@@ -449,6 +454,7 @@ impl ToolbarButton {
             ToolbarButton::Cookies => "\u{EA18}",
             ToolbarButton::Extensions => "\u{EA86}",
             ToolbarButton::SitePermissions => "\u{E9E9}",
+            ToolbarButton::Incognito => "\u{E727}",
             ToolbarButton::Home => "\u{E80F}",
             ToolbarButton::Settings => "\u{E713}",
         }
@@ -546,6 +552,8 @@ pub struct Settings {
     // ── Приватность ──
     /// Уровень защиты от трекеров и сторонних cookie (WebView2 Tracking Prevention)
     pub tracking_prevention: TrackingPrevention,
+    /// Принудительно использовать строгую защиту от трекинга в окнах инкогнито
+    pub incognito_strict_tracking: bool,
     /// Удалять незащищённые cookie при закрытии браузера
     pub clear_cookies_on_exit: bool,
     /// Сохранять историю посещённых страниц
@@ -620,6 +628,7 @@ impl Default for Settings {
             home_pin_blur: HOME_PIN_BLUR_DEFAULT,
             save_memory: true,
             tracking_prevention: TrackingPrevention::Balanced,
+            incognito_strict_tracking: true,
             clear_cookies_on_exit: false,
             save_history: true,
             clear_history_on_exit: false,
@@ -815,6 +824,7 @@ impl Settings {
                         s.tracking_prevention = e;
                     }
                 }
+                "incognito_strict_tracking" => s.incognito_strict_tracking = v != "false",
                 "clear_cookies_on_exit" => s.clear_cookies_on_exit = v == "true",
                 "save_history" => s.save_history = v != "false",
                 "clear_history_on_exit" => s.clear_history_on_exit = v == "true",
@@ -907,6 +917,7 @@ impl Settings {
              clipboard_clear_secs = {}\n\
              offer_save_passwords = {}\n\
              tracking_prevention = {}\n\
+             incognito_strict_tracking = {}\n\
              clear_cookies_on_exit = {}\n\
              save_history = {}\n\
              clear_history_on_exit = {}\n\
@@ -956,6 +967,7 @@ impl Settings {
             self.clipboard_clear_secs,
             self.offer_save_passwords,
             self.tracking_prevention.key(),
+            self.incognito_strict_tracking,
             self.clear_cookies_on_exit,
             self.save_history,
             self.clear_history_on_exit,
@@ -1485,5 +1497,24 @@ mod tests {
         assert_eq!(step_display_limit(0, -1, HISTORY_DISPLAY_LIMIT_STEPS), 0);
         assert_eq!(step_display_limit(12, 1, DOWNLOAD_DISPLAY_LIMIT_STEPS), 15);
         assert_eq!(step_display_limit(12, -1, DOWNLOAD_DISPLAY_LIMIT_STEPS), 10);
+    }
+
+    #[test]
+    fn incognito_settings_and_toolbar_button_roundtrip() {
+        let mut s = Settings::default();
+        assert!(s.incognito_strict_tracking);
+        s.incognito_strict_tracking = false;
+        assert!(s.toggle_toolbar_button(ToolbarButton::Incognito));
+
+        let ini = s.serialize();
+        assert!(ini.contains("incognito_strict_tracking = false"));
+        assert!(ini.contains("toolbar_buttons = incognito"));
+
+        let loaded = Settings::parse(&ini);
+        assert!(!loaded.incognito_strict_tracking);
+        assert_eq!(loaded.toolbar_buttons, vec![ToolbarButton::Incognito]);
+
+        // Legacy settings.ini без incognito_strict_tracking по умолчанию включает строгую защиту
+        assert!(Settings::parse("search = google\n").incognito_strict_tracking);
     }
 }

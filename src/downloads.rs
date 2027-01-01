@@ -1354,16 +1354,18 @@ impl DownloadStore {
 struct HookConfig {
     download_dir: String,
     ask_path: bool,
+    incognito: bool,
 }
 
 static HOOK_CFG: RwLock<Option<HookConfig>> = RwLock::new(None);
 
-/// Синхронизирует настройки папки загрузок и запроса места сохранения с обработчиками WebView2.
-pub fn sync_hook_config(s: &Settings) {
+/// Синхронизирует настройки папки загрузок, запроса места сохранения и режима инкогнито с обработчиками WebView2.
+pub fn sync_hook_config(s: &Settings, incognito: bool) {
     if let Ok(mut g) = HOOK_CFG.write() {
         *g = Some(HookConfig {
             download_dir: s.download_dir.clone(),
             ask_path: s.download_ask_path,
+            incognito,
         });
     }
 }
@@ -1438,7 +1440,8 @@ mod win_webview {
                 let default_path =
                     if args.ResultFilePath(&mut path_pw).is_ok() { take_pwstr(path_pw) } else { String::new() };
 
-                if extensions::is_crx_download(&mime, &uri, &default_path) {
+                let cfg = current_hook_config();
+                if !cfg.incognito && extensions::is_crx_download(&mime, &uri, &default_path) {
                     extensions::handle_crx_download(&args, &op, &emit_ext);
                     return Ok(());
                 }
@@ -1454,7 +1457,6 @@ mod win_webview {
                     if op.ContentDisposition(&mut cd_pw).is_ok() { take_pwstr(cd_pw) } else { String::new() };
 
                 let suggested_name = choose_suggested_filename(&default_path, &content_disp, &uri);
-                let cfg = current_hook_config();
                 let base_dir = effective_downloads_dir(&cfg.download_dir);
                 let _ = std::fs::create_dir_all(&base_dir);
 

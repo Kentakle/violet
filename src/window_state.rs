@@ -21,6 +21,17 @@ fn path() -> Option<PathBuf> {
 }
 
 impl WindowState {
+    /// Смещает неразвёрнутое окно на `(dx, dy)` (для нового окна инкогнито поверх обычного).
+    pub fn cascaded(mut self, dx: i32, dy: i32) -> Self {
+        if !self.maximized {
+            self.rect.left += dx;
+            self.rect.right += dx;
+            self.rect.top += dy;
+            self.rect.bottom += dy;
+        }
+        self
+    }
+
     pub fn load() -> Option<Self> {
         let text = std::fs::read_to_string(path()?).ok()?;
         let (mut l, mut t, mut r, mut b, mut maximized) = (None, None, None, None, false);

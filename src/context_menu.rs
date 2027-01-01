@@ -226,6 +226,7 @@ impl PageItemGroup {
 pub enum PageMenuItem {
     // Ссылки
     OpenLinkNewTab,
+    OpenLinkIncognito,
     CopyLink,
     SaveLinkAs,
     // Изображения и медиа
@@ -265,10 +266,11 @@ pub enum PageMenuItem {
 }
 
 impl PageMenuItem {
-    pub const COUNT: usize = 32;
+    pub const COUNT: usize = 33;
 
     pub const ALL: [PageMenuItem; Self::COUNT] = [
         PageMenuItem::OpenLinkNewTab,
+        PageMenuItem::OpenLinkIncognito,
         PageMenuItem::CopyLink,
         PageMenuItem::SaveLinkAs,
         PageMenuItem::OpenMediaNewTab,
@@ -306,6 +308,7 @@ impl PageMenuItem {
     /// (ссылка, медиа, текст, страница); остальные пункты пользователь может включить в параметрах.
     pub const DEFAULTS: &'static [PageMenuItem] = &[
         PageMenuItem::OpenLinkNewTab,
+        PageMenuItem::OpenLinkIncognito,
         PageMenuItem::CopyLink,
         PageMenuItem::OpenMediaNewTab,
         PageMenuItem::CopyImage,
@@ -323,37 +326,38 @@ impl PageMenuItem {
     pub const fn index(self) -> usize {
         match self {
             PageMenuItem::OpenLinkNewTab => 0,
-            PageMenuItem::CopyLink => 1,
-            PageMenuItem::SaveLinkAs => 2,
-            PageMenuItem::OpenMediaNewTab => 3,
-            PageMenuItem::SaveMediaAs => 4,
-            PageMenuItem::CopyImage => 5,
-            PageMenuItem::CopyMediaUrl => 6,
-            PageMenuItem::PictureInPicture => 7,
-            PageMenuItem::LoopMedia => 8,
-            PageMenuItem::MuteMedia => 9,
-            PageMenuItem::Undo => 10,
-            PageMenuItem::Redo => 11,
-            PageMenuItem::Cut => 12,
-            PageMenuItem::Copy => 13,
-            PageMenuItem::Paste => 14,
-            PageMenuItem::PastePlainText => 15,
-            PageMenuItem::SelectAll => 16,
-            PageMenuItem::SearchSelection => 17,
-            PageMenuItem::Emoji => 18,
-            PageMenuItem::SpellCheck => 19,
-            PageMenuItem::Back => 20,
-            PageMenuItem::Forward => 21,
-            PageMenuItem::Reload => 22,
-            PageMenuItem::CopyPageUrl => 23,
-            PageMenuItem::PinToHome => 24,
-            PageMenuItem::SavePageAs => 25,
-            PageMenuItem::Print => 26,
-            PageMenuItem::SiteInfo => 27,
-            PageMenuItem::ViewSource => 28,
-            PageMenuItem::Inspect => 29,
-            PageMenuItem::Extensions => 30,
-            PageMenuItem::CustomizeMenu => 31,
+            PageMenuItem::OpenLinkIncognito => 1,
+            PageMenuItem::CopyLink => 2,
+            PageMenuItem::SaveLinkAs => 3,
+            PageMenuItem::OpenMediaNewTab => 4,
+            PageMenuItem::SaveMediaAs => 5,
+            PageMenuItem::CopyImage => 6,
+            PageMenuItem::CopyMediaUrl => 7,
+            PageMenuItem::PictureInPicture => 8,
+            PageMenuItem::LoopMedia => 9,
+            PageMenuItem::MuteMedia => 10,
+            PageMenuItem::Undo => 11,
+            PageMenuItem::Redo => 12,
+            PageMenuItem::Cut => 13,
+            PageMenuItem::Copy => 14,
+            PageMenuItem::Paste => 15,
+            PageMenuItem::PastePlainText => 16,
+            PageMenuItem::SelectAll => 17,
+            PageMenuItem::SearchSelection => 18,
+            PageMenuItem::Emoji => 19,
+            PageMenuItem::SpellCheck => 20,
+            PageMenuItem::Back => 21,
+            PageMenuItem::Forward => 22,
+            PageMenuItem::Reload => 23,
+            PageMenuItem::CopyPageUrl => 24,
+            PageMenuItem::PinToHome => 25,
+            PageMenuItem::SavePageAs => 26,
+            PageMenuItem::Print => 27,
+            PageMenuItem::SiteInfo => 28,
+            PageMenuItem::ViewSource => 29,
+            PageMenuItem::Inspect => 30,
+            PageMenuItem::Extensions => 31,
+            PageMenuItem::CustomizeMenu => 32,
         }
     }
 
@@ -364,6 +368,7 @@ impl PageMenuItem {
     pub const fn key(self) -> &'static str {
         match self {
             PageMenuItem::OpenLinkNewTab => "open_link_new_tab",
+            PageMenuItem::OpenLinkIncognito => "open_link_incognito",
             PageMenuItem::CopyLink => "copy_link",
             PageMenuItem::SaveLinkAs => "save_link_as",
             PageMenuItem::OpenMediaNewTab => "open_media_new_tab",
@@ -405,7 +410,10 @@ impl PageMenuItem {
 
     pub const fn group(self) -> PageItemGroup {
         match self {
-            PageMenuItem::OpenLinkNewTab | PageMenuItem::CopyLink | PageMenuItem::SaveLinkAs => PageItemGroup::Link,
+            PageMenuItem::OpenLinkNewTab
+            | PageMenuItem::OpenLinkIncognito
+            | PageMenuItem::CopyLink
+            | PageMenuItem::SaveLinkAs => PageItemGroup::Link,
             PageMenuItem::OpenMediaNewTab
             | PageMenuItem::SaveMediaAs
             | PageMenuItem::CopyImage
@@ -439,6 +447,7 @@ impl PageMenuItem {
     pub const fn title(self, lang: Lang) -> &'static str {
         match self {
             PageMenuItem::OpenLinkNewTab => lang.pick("Открыть ссылку в новой вкладке", "Open link in new tab"),
+            PageMenuItem::OpenLinkIncognito => lang.pick("Открыть ссылку в инкогнито", "Open link in incognito"),
             PageMenuItem::CopyLink => lang.pick("Копировать адрес ссылки", "Copy link address"),
             PageMenuItem::SaveLinkAs => lang.pick("Сохранить ссылку как…", "Save link as…"),
             PageMenuItem::OpenMediaNewTab => lang.pick("Открыть медиа в новой вкладке", "Open media in new tab"),
@@ -476,6 +485,7 @@ impl PageMenuItem {
     pub const fn icon(self) -> &'static str {
         match self {
             PageMenuItem::OpenLinkNewTab | PageMenuItem::OpenMediaNewTab => "\u{E8A7}",
+            PageMenuItem::OpenLinkIncognito => "\u{E727}",
             PageMenuItem::CopyLink | PageMenuItem::CopyMediaUrl | PageMenuItem::CopyPageUrl => "\u{E71B}",
             PageMenuItem::SaveLinkAs => "\u{E896}",
             PageMenuItem::SaveMediaAs | PageMenuItem::SavePageAs => "\u{E74E}",
@@ -565,6 +575,7 @@ impl PageMenuItem {
             "emoji" => Some(PageMenuItem::Emoji),
             "spellCheck" | "spellcheck" => Some(PageMenuItem::SpellCheck),
             "openLinkInNewWindow" | "openLinkInTab" | "openLinkInNewTab" => Some(PageMenuItem::OpenLinkNewTab),
+            "openLinkInPrivateWindow" | "openLinkInInPrivateWindow" => Some(PageMenuItem::OpenLinkIncognito),
             "copyLinkLocation" | "copyLink" => Some(PageMenuItem::CopyLink),
             "saveLinkAs" => Some(PageMenuItem::SaveLinkAs),
             "openImageInNewWindow" | "openMediaInNewWindow" => Some(PageMenuItem::OpenMediaNewTab),
@@ -582,6 +593,7 @@ impl PageMenuItem {
     pub const fn keywords(self) -> &'static str {
         match self {
             PageMenuItem::OpenLinkNewTab => "ссылка новая вкладка link tab",
+            PageMenuItem::OpenLinkIncognito => "ссылка инкогнито приватное окно link incognito private window",
             PageMenuItem::CopyLink => "копировать ссылка url адрес copy link",
             PageMenuItem::SaveLinkAs => "сохранить скачать ссылка save download link",
             PageMenuItem::OpenMediaNewTab => "картинка изображение видео аудио медиа image video audio",
@@ -650,6 +662,7 @@ pub enum TabMenuItem {
     NewTabRight,
     Reload,
     Duplicate,
+    OpenInIncognito,
     ToggleMute,
     CopyUrl,
     PinToHome,
@@ -665,12 +678,13 @@ pub enum TabMenuItem {
 }
 
 impl TabMenuItem {
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 16;
 
     pub const ALL: [TabMenuItem; Self::COUNT] = [
         TabMenuItem::NewTabRight,
         TabMenuItem::Reload,
         TabMenuItem::Duplicate,
+        TabMenuItem::OpenInIncognito,
         TabMenuItem::ToggleMute,
         TabMenuItem::CopyUrl,
         TabMenuItem::PinToHome,
@@ -690,6 +704,7 @@ impl TabMenuItem {
     pub const DEFAULTS: &'static [TabMenuItem] = &[
         TabMenuItem::Reload,
         TabMenuItem::Duplicate,
+        TabMenuItem::OpenInIncognito,
         TabMenuItem::ToggleMute,
         TabMenuItem::PinToHome,
         TabMenuItem::CloseTab,
@@ -701,18 +716,19 @@ impl TabMenuItem {
             TabMenuItem::NewTabRight => 0,
             TabMenuItem::Reload => 1,
             TabMenuItem::Duplicate => 2,
-            TabMenuItem::ToggleMute => 3,
-            TabMenuItem::CopyUrl => 4,
-            TabMenuItem::PinToHome => 5,
-            TabMenuItem::SiteInfo => 6,
-            TabMenuItem::MoveLeft => 7,
-            TabMenuItem::MoveRight => 8,
-            TabMenuItem::ReopenClosed => 9,
-            TabMenuItem::CloseTab => 10,
-            TabMenuItem::CloseOthers => 11,
-            TabMenuItem::CloseToRight => 12,
-            TabMenuItem::CloseToLeft => 13,
-            TabMenuItem::CustomizeMenu => 14,
+            TabMenuItem::OpenInIncognito => 3,
+            TabMenuItem::ToggleMute => 4,
+            TabMenuItem::CopyUrl => 5,
+            TabMenuItem::PinToHome => 6,
+            TabMenuItem::SiteInfo => 7,
+            TabMenuItem::MoveLeft => 8,
+            TabMenuItem::MoveRight => 9,
+            TabMenuItem::ReopenClosed => 10,
+            TabMenuItem::CloseTab => 11,
+            TabMenuItem::CloseOthers => 12,
+            TabMenuItem::CloseToRight => 13,
+            TabMenuItem::CloseToLeft => 14,
+            TabMenuItem::CustomizeMenu => 15,
         }
     }
 
@@ -725,6 +741,7 @@ impl TabMenuItem {
             TabMenuItem::NewTabRight => "new_tab_right",
             TabMenuItem::Reload => "reload",
             TabMenuItem::Duplicate => "duplicate",
+            TabMenuItem::OpenInIncognito => "open_in_incognito",
             TabMenuItem::ToggleMute => "toggle_mute",
             TabMenuItem::CopyUrl => "copy_url",
             TabMenuItem::PinToHome => "pin_to_home",
@@ -750,6 +767,7 @@ impl TabMenuItem {
             TabMenuItem::NewTabRight
             | TabMenuItem::Reload
             | TabMenuItem::Duplicate
+            | TabMenuItem::OpenInIncognito
             | TabMenuItem::ToggleMute => TabItemGroup::TabActions,
             TabMenuItem::CopyUrl | TabMenuItem::PinToHome | TabMenuItem::SiteInfo => TabItemGroup::Page,
             TabMenuItem::MoveLeft | TabMenuItem::MoveRight => TabItemGroup::Order,
@@ -767,6 +785,7 @@ impl TabMenuItem {
             TabMenuItem::NewTabRight => lang.pick("Новая вкладка справа", "New tab to the right"),
             TabMenuItem::Reload => lang.pick("Обновить", "Reload"),
             TabMenuItem::Duplicate => lang.pick("Дублировать", "Duplicate"),
+            TabMenuItem::OpenInIncognito => lang.pick("Открыть в инкогнито", "Open in incognito"),
             TabMenuItem::ToggleMute => lang.pick("Звук сайта", "Mute / unmute site"),
             TabMenuItem::CopyUrl => lang.pick("Копировать адрес", "Copy link"),
             TabMenuItem::PinToHome => lang.pick("Закрепить на главной", "Pin to home"),
@@ -787,6 +806,7 @@ impl TabMenuItem {
             TabMenuItem::NewTabRight => "\u{E710}",
             TabMenuItem::Reload => "\u{E72C}",
             TabMenuItem::Duplicate => "\u{E8C8}",
+            TabMenuItem::OpenInIncognito => "\u{E727}",
             TabMenuItem::ToggleMute => "\u{E74F}",
             TabMenuItem::CopyUrl => "\u{E71B}",
             TabMenuItem::PinToHome => "\u{E718}",
@@ -827,6 +847,7 @@ impl TabMenuItem {
             TabMenuItem::NewTabRight => "новая вкладка справа new tab right",
             TabMenuItem::Reload => "обновить перезагрузить вкладку reload refresh",
             TabMenuItem::Duplicate => "дублировать клонировать копия вкладки duplicate clone",
+            TabMenuItem::OpenInIncognito => "инкогнито приватное окно открыть incognito private window",
             TabMenuItem::ToggleMute => "звук выключить включить тишина mute unmute audio",
             TabMenuItem::CopyUrl => "копировать адрес ссылку url copy link",
             TabMenuItem::PinToHome => "закрепить главная плитка спиддиал pin home speed dial",
@@ -896,6 +917,7 @@ pub fn format_tab_menu_items(items: &[TabMenuItem]) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageNativeAction {
     OpenUrlNewTab { url: String, activate: bool },
+    OpenUrlIncognito(String),
     CopyText(String),
     SearchSelection(String),
     Reload,
@@ -911,6 +933,7 @@ pub enum TabNativeAction {
     NewTabRight(u64),
     Reload(u64),
     Duplicate(u64),
+    OpenInIncognito(u64),
     ToggleMute(u64),
     CopyUrl(u64),
     PinToHome(u64),
@@ -1011,6 +1034,13 @@ pub fn build_tab_menu(ctx: &TabMenuCtx<'_>, settings: &Settings) -> Vec<RuntimeM
                 true,
                 false,
                 RuntimeMenuAction::Tab(TabNativeAction::Duplicate(ctx.tab_id)),
+            ),
+            TabMenuItem::OpenInIncognito => (
+                item.title(lang).to_string(),
+                item.icon(),
+                true,
+                false,
+                RuntimeMenuAction::Tab(TabNativeAction::OpenInIncognito(ctx.tab_id)),
             ),
             TabMenuItem::ToggleMute => (
                 if ctx.is_muted {
@@ -1278,6 +1308,7 @@ pub fn build_page_menu(
     settings: &Settings,
     tab_url: &str,
     pin_status: PinStatus,
+    incognito: bool,
 ) -> Vec<RuntimeMenuEntry> {
     if settings.page_menu_items.is_empty() {
         return Vec::new();
@@ -1299,7 +1330,7 @@ pub fn build_page_menu(
     } else {
         ""
     };
-    let can_pin_home = !effective_url.is_empty() && speed_dial::normalize_url(effective_url).is_ok();
+    let can_pin_home = !incognito && !effective_url.is_empty() && speed_dial::normalize_url(effective_url).is_ok();
 
     let mut out = Vec::new();
     let mut prev_group: Option<PageItemGroup> = None;
@@ -1338,6 +1369,27 @@ pub fn build_page_menu(
                                 url: url.to_string(),
                                 activate: false,
                             }),
+                            children: Vec::new(),
+                        },
+                    );
+                }
+            }
+            PageMenuItem::OpenLinkIncognito => {
+                if let Some(url) = t.link_uri.as_deref().filter(|u| !u.is_empty()) {
+                    push_entry(
+                        &mut out,
+                        &mut prev_group,
+                        group,
+                        RuntimeMenuItem {
+                            label: item.title(lang).to_string(),
+                            icon: item.icon(),
+                            shortcut: String::new(),
+                            enabled: true,
+                            checked: false,
+                            danger: false,
+                            action: RuntimeMenuAction::Page(PageNativeAction::OpenUrlIncognito(
+                                url.to_string(),
+                            )),
                             children: Vec::new(),
                         },
                     );
@@ -2572,7 +2624,7 @@ mod tests {
                 children: Vec::new(),
             }],
         };
-        let entries = build_page_menu(&req, &s, "https://example.com", PinStatus::NotPinned);
+        let entries = build_page_menu(&req, &s, "https://example.com", PinStatus::NotPinned, false);
         let actions: Vec<RuntimeMenuAction> = entries
             .iter()
             .filter_map(|e| match e {
@@ -2649,7 +2701,7 @@ mod tests {
             webview_items: Vec::new(),
         };
         let RuntimeMenuEntry::Item(page_unpinned) =
-            &build_page_menu(&page_req, &s, "https://example.com/", PinStatus::NotPinned)[0]
+            &build_page_menu(&page_req, &s, "https://example.com/", PinStatus::NotPinned, false)[0]
         else {
             panic!("expected item");
         };
@@ -2657,7 +2709,7 @@ mod tests {
         assert_eq!(page_unpinned.label, "Закрепить на главной");
 
         let RuntimeMenuEntry::Item(page_pinned) =
-            &build_page_menu(&page_req, &s, "https://example.com/", PinStatus::PinnedUnlocked)[0]
+            &build_page_menu(&page_req, &s, "https://example.com/", PinStatus::PinnedUnlocked, false)[0]
         else {
             panic!("expected item");
         };
@@ -2665,12 +2717,15 @@ mod tests {
         assert_eq!(page_pinned.label, "Открепить с главной");
 
         let RuntimeMenuEntry::Item(page_locked) =
-            &build_page_menu(&page_req, &s, "https://example.com/", PinStatus::PinnedLocked)[0]
+            &build_page_menu(&page_req, &s, "https://example.com/", PinStatus::PinnedLocked, false)[0]
         else {
             panic!("expected item");
         };
         assert!(!page_locked.enabled);
         assert!(page_locked.checked);
+
+        // В инкогнито пункт «Закрепить на главной» скрыт, чтобы не сохранять приватные адреса
+        assert!(build_page_menu(&page_req, &s, "https://example.com/", PinStatus::NotPinned, true).is_empty());
     }
 
     #[test]
@@ -2692,7 +2747,7 @@ mod tests {
             webview_items: Vec::new(),
         };
 
-        let entries = build_page_menu(&req, &s, "https://example.com/", PinStatus::NotPinned);
+        let entries = build_page_menu(&req, &s, "https://example.com/", PinStatus::NotPinned, false);
         assert_eq!(entries.len(), 2);
         let RuntimeMenuEntry::Item(vs) = &entries[0] else { panic!("expected ViewSource") };
         assert_eq!(vs.action, RuntimeMenuAction::Page(PageNativeAction::ViewSource));
@@ -2702,9 +2757,54 @@ mod tests {
         assert_eq!(insp.shortcut, "F12");
 
         // На самой вкладке view-source: пункт «Код страницы» скрывается, а «Просмотреть код» остаётся
-        let entries_on_vs = build_page_menu(&req, &s, "view-source:https://example.com/", PinStatus::NotPinned);
+        let entries_on_vs = build_page_menu(&req, &s, "view-source:https://example.com/", PinStatus::NotPinned, false);
         assert_eq!(entries_on_vs.len(), 1);
         let RuntimeMenuEntry::Item(only_insp) = &entries_on_vs[0] else { panic!("expected Inspect") };
         assert_eq!(only_insp.action, RuntimeMenuAction::Page(PageNativeAction::InspectDevTools));
+    }
+
+    #[test]
+    fn incognito_menu_items_emit_incognito_actions() {
+        let mut s = Settings::default();
+        s.page_menu_items = vec![PageMenuItem::OpenLinkIncognito];
+        s.tab_menu_items = vec![TabMenuItem::OpenInIncognito];
+
+        let req = PageContextMenuRequest {
+            id: 99,
+            tab_id: 3,
+            location_px: (20, 20),
+            cursor_screen_px: None,
+            target: ContextMenuTargetInfo {
+                kind: Some(TargetKind::Page),
+                link_uri: Some("https://example.org/private".into()),
+                ..Default::default()
+            },
+            webview_items: Vec::new(),
+        };
+        let page_entries = build_page_menu(&req, &s, "https://example.org/", PinStatus::NotPinned, false);
+        assert_eq!(page_entries.len(), 1);
+        let RuntimeMenuEntry::Item(page_it) = &page_entries[0] else { panic!("expected item") };
+        assert_eq!(
+            page_it.action,
+            RuntimeMenuAction::Page(PageNativeAction::OpenUrlIncognito("https://example.org/private".into()))
+        );
+
+        let tab_ctx = TabMenuCtx {
+            tab_id: 3,
+            url: "https://example.org/",
+            is_home: false,
+            is_loading: false,
+            is_muted: false,
+            has_origin: true,
+            can_pin_home: false,
+            pin_status: PinStatus::NotPinned,
+            open_idx: 0,
+            open_count: 1,
+            has_closed_tabs: false,
+        };
+        let tab_entries = build_tab_menu(&tab_ctx, &s);
+        assert_eq!(tab_entries.len(), 1);
+        let RuntimeMenuEntry::Item(tab_it) = &tab_entries[0] else { panic!("expected item") };
+        assert_eq!(tab_it.action, RuntimeMenuAction::Tab(TabNativeAction::OpenInIncognito(3)));
     }
 }

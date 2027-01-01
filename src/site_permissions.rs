@@ -489,6 +489,8 @@ pub struct SitePermissions {
     requested: BTreeMap<String, BTreeSet<SitePermission>>,
     /// Очередь активных запросов разрешений, ожидающих ответа пользователя.
     pub pending: Vec<PendingPermissionRequest>,
+    /// Писать ли изменения в `site_permissions.ini` (`false` в режиме инкогнито и тестах).
+    persist: bool,
 }
 
 /// Синхронный потокобезопасный кэш правил для мгновенного чтения из COM-коллбэка `PermissionRequested`.
@@ -512,10 +514,18 @@ fn store_path() -> Option<PathBuf> {
 
 impl SitePermissions {
     pub fn load() -> Self {
-        let store = match store_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        let mut store = match store_path().and_then(|p| std::fs::read_to_string(p).ok()) {
             Some(text) => Self::parse(&text),
             None => Self::empty(),
         };
+        store.persist = true;
+        store.sync_cache();
+        store
+    }
+
+    /// Эфемерное хранилище для режима инкогнито: чистое на старте, не читает и не пишет диск.
+    pub fn ephemeral() -> Self {
+        let store = Self::empty();
         store.sync_cache();
         store
     }
@@ -525,6 +535,7 @@ impl SitePermissions {
             rules: BTreeMap::new(),
             requested: BTreeMap::new(),
             pending: Vec::new(),
+            persist: false,
         }
     }
 
@@ -566,6 +577,9 @@ impl SitePermissions {
     }
 
     pub fn save(&self) {
+        if !self.persist {
+            return;
+        }
         let Some(p) = store_path() else { return };
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);

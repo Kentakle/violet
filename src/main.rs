@@ -20,6 +20,8 @@ mod history;
 mod history_ui;
 mod hotkeys;
 mod i18n;
+mod incognito;
+mod incognito_ui;
 mod page_info_ui;
 mod page_source;
 mod panel;
@@ -63,6 +65,8 @@ use history::{ClearRange, HistoryStore};
 use history_ui::{HistoryAction, HistoryHit, HistoryUi};
 use hotkeys::{Action, KeyCombo};
 use i18n::Lang;
+use incognito::LaunchMode;
+use incognito_ui::{IncognitoAction, IncognitoCtx, IncognitoHit, IncognitoUi};
 use page_info_ui::{PageInfoAction, PageInfoCtx, PageInfoHit, PageInfoUi, PageInfoView};
 use page_source::SourceFetchResult;
 use passwords::{HelloPurpose, MatchKind, PasswordStore, VaultEvent, VaultStatus};
@@ -104,6 +108,8 @@ use wry::{
     NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, Rect, WebContext,
     WebViewBuilder,
 };
+#[cfg(target_os = "macos")]
+use wry::WebViewBuilderExtMacos;
 
 /// События жизненного цикла навигации верхнего фрейма WebView2 (с `NavigationId`).
 enum NavEvent {
@@ -188,6 +194,7 @@ enum OverlayKind {
     Passwords,
     Cookies,
     PageInfo,
+    IncognitoInfo,
     ContextMenu,
     UpdatePopup,
 }
@@ -207,12 +214,18 @@ impl From<panel::MenuKind> for OverlayKind {
 
 struct App {
     proxy: EventLoopProxy<UserEvent>,
+    launch: LaunchMode,
     st: Option<State>,
 }
 
 /// Порядок полей важен: сначала уничтожаются вкладки (WebView), окно — последним.
 struct State {
     browser: Browser,
+    incognito: bool,
+    incognito_temp_dir: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    incognito_data_store: Option<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>>,
+    incognito_ui: IncognitoUi,
     settings: Settings,
     ui: SettingsUi,
     history: HistoryStore,
@@ -317,10 +330,13 @@ struct State {
 }
 
 fn main() {
-    updater::handle_startup_post_update();
+    let launch = LaunchMode::from_env();
+    if !launch.incognito {
+        updater::handle_startup_post_update();
+    }
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
     let proxy = event_loop.create_proxy();
-    let mut app = App { proxy, st: None };
+    let mut app = App { proxy, launch, st: None };
     event_loop.run_app(&mut app).expect("run");
 }
 
@@ -329,8 +345,18 @@ impl ApplicationHandler<UserEvent> for App {
         if self.st.is_some() {
             return;
         }
+        let incognito = self.launch.incognito;
+        let mut settings = Settings::load();
+        if !incognito {
+            settings.autostart = autostart::sync_on_startup();
+        }
+        let window_title = if incognito {
+            incognito_window_title(settings.lang)
+        } else {
+            "Violet"
+        };
         let mut attrs = Window::default_attributes()
-            .with_title("Violet")
+            .with_title(window_title)
             .with_inner_size(LogicalSize::new(1280.0, 800.0))
             .with_min_inner_size(LogicalSize::new(560.0, 320.0))
             .with_decorations(false)
@@ -351,11 +377,14 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let window = Arc::new(el.create_window(attrs).expect("window"));
         set_cloak(&window, true);
+        let loaded_ws = window_state::WindowState::load().map(|ws| {
+            if incognito { ws.cascaded(28, 28) } else { ws }
+        });
         #[cfg(target_os = "windows")]
         if let Some(h) = hwnd_of(&window) {
             set_dark_background(h);
             // Возвращаем окно туда и таким, каким его закрыли (пока оно ещё скрыто)
-            if let Some(ws) = window_state::WindowState::load() {
+            if let Some(ws) = loaded_ws {
                 ws.apply_rect(h);
                 if ws.maximized {
                     window.set_maximized(true);
@@ -365,7 +394,7 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(not(target_os = "windows"))]
         {
             set_dark_background_window(&window);
-            if let Some(ws) = window_state::WindowState::load() {
+            if let Some(ws) = loaded_ws {
                 ws.apply_to_window(&window);
                 if ws.maximized {
                     window.set_maximized(true);
@@ -374,46 +403,92 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let scale = window.scale_factor() as f32;
 
-        let mut settings = Settings::load();
-        settings.autostart = autostart::sync_on_startup();
         hotkeys::set_active(&settings.hotkeys);
         i18n::set_current(settings.lang);
         anim::set_speed(settings.anim_speed.factor());
         let mut fonts = gfx::make_font_system_with_locale(settings.lang.bcp47());
         let gfx = gfx::Gfx::new(window.clone());
         let mut browser = Browser::new(&mut fonts, scale);
+        browser.set_incognito(&mut fonts, incognito, settings.lang);
         browser.placeholder = settings.search.placeholder(settings.lang);
         browser.set_tab_trace_config(settings.tab_traces, settings.tab_trace_limit, settings.tab_trace_color);
         browser.set_toolbar_buttons(&settings.toolbar_buttons);
         context_menu::sync_page_menu_hook_config(settings.page_menu_mode, &settings.page_menu_items);
-        downloads::sync_hook_config(&settings);
+        downloads::sync_hook_config(&settings, incognito);
         let size = window.inner_size().to_logical::<f32>(scale as f64);
         browser.size = (size.width, size.height);
         browser.maximized = window.is_maximized();
 
-        let profile = platform::data_dir().map(|p| p.join("Profile"));
+        let incognito_temp_dir = if incognito {
+            incognito::create_temp_profile_dir()
+        } else {
+            None
+        };
+        incognito::sweep_stale_temp_profiles(incognito_temp_dir.as_deref());
+        let profile = if incognito {
+            incognito_temp_dir.clone()
+        } else {
+            platform::data_dir().map(|p| p.join("Profile"))
+        };
+        #[cfg(target_os = "macos")]
+        let incognito_data_store = if incognito {
+            objc2_foundation::MainThreadMarker::new().map(|mtm| {
+                #[allow(unused_unsafe)]
+                unsafe {
+                    objc2_web_kit::WKWebsiteDataStore::nonPersistentDataStore(mtm)
+                }
+            })
+        } else {
+            None
+        };
         let monitor = window.current_monitor();
         let frame_dt = refresh_period(monitor.as_ref());
 
         let lang = settings.lang;
-        let speed_dial = SpeedDialStore::load();
-        let favicons = FaviconCache::load_for_hosts(&speed_dial.unique_hosts());
+        let (speed_dial, favicons, history, downloads, extensions, cookies, site_perms) = if incognito {
+            (
+                SpeedDialStore::empty(),
+                FaviconCache::empty(),
+                HistoryStore::empty(),
+                DownloadStore::empty(),
+                ExtensionsState::incognito(lang),
+                CookieStore::ephemeral(),
+                SitePermissions::ephemeral(),
+            )
+        } else {
+            let sd = SpeedDialStore::load();
+            let fav = FaviconCache::load_for_hosts(&sd.unique_hosts());
+            (
+                sd,
+                fav,
+                HistoryStore::load(),
+                DownloadStore::load(lang),
+                ExtensionsState::new(lang),
+                CookieStore::new(),
+                SitePermissions::load(),
+            )
+        };
         let mut st = State {
             browser,
+            incognito,
+            incognito_temp_dir,
+            #[cfg(target_os = "macos")]
+            incognito_data_store,
+            incognito_ui: IncognitoUi::new(),
             settings,
             ui: SettingsUi::new(),
-            history: HistoryStore::load(),
+            history,
             history_ui: HistoryUi::new(),
-            downloads: DownloadStore::load(lang),
+            downloads,
             downloads_ui: DownloadsUi::new(),
             taskbar: TaskbarProgress::new(),
-            extensions: ExtensionsState::new(lang),
+            extensions,
             ext_ui: ExtensionsUi::new(),
             passwords: PasswordStore::new(),
             pm_ui: PasswordsUi::new(),
-            cookies: CookieStore::new(),
+            cookies,
             cookies_ui: CookiesUi::new(),
-            site_perms: SitePermissions::load(),
+            site_perms,
             page_info_ui: PageInfoUi::new(),
             page_info_tab: None,
             context_menu_ui: ContextMenuUi::new(),
@@ -474,47 +549,64 @@ impl ApplicationHandler<UserEvent> for App {
             proxy: self.proxy.clone(),
             window,
         };
-        if !(st.settings.restore_tabs && st.restore_session()) {
+        if incognito {
+            let initial = self.launch.initial_url.clone();
+            st.new_tab(initial.as_deref());
+        } else if let Some(initial) = self.launch.initial_url.clone() {
+            if st.settings.restore_tabs {
+                let _ = st.restore_session();
+            }
+            st.new_tab(Some(&initial));
+        } else if !(st.settings.restore_tabs && st.restore_session()) {
             st.new_tab(None);
         }
         st.apply_tracking_prevention();
         st.apply_download_folder();
-        st.purge_blocked_cookies();
+        if !incognito {
+            st.purge_blocked_cookies();
+        }
         st.refresh_site_permissions();
         st.sync_site_mute_all();
         st.sync_site_info_indicator();
-        st.refresh_extensions();
-        st.refresh_win_hello();
-        st.refresh_favicons_on_startup();
-        if st.settings.check_updates_on_startup {
-            st.start_update_check(CheckOrigin::Startup);
+        if !incognito {
+            st.refresh_extensions();
+            st.refresh_favicons_on_startup();
+            if st.settings.check_updates_on_startup {
+                st.start_update_check(CheckOrigin::Startup);
+            }
         }
+        st.refresh_win_hello();
         st.frame();
         self.st = Some(st);
     }
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         if let Some(mut st) = self.st.take() {
-            save_window_state(&st.window);
-            st.save_session();
-            if st.settings.clear_history_on_exit {
-                st.history.clear_all();
-            } else {
-                st.history.flush_if_dirty();
-            }
-            // Запасная синхронная очистка cookie при внезапном выходе
-            if let Some(wv) = st.any_webview() {
-                cookies::delete_all_cookies_sync_if_unrestricted(
-                    wv,
-                    st.settings.clear_cookies_on_exit,
-                    &st.cookies.rules,
-                );
+            let temp_dir = st.incognito_temp_dir.take();
+            if !st.incognito {
+                save_window_state(&st.window);
+                st.save_session();
+                if st.settings.clear_history_on_exit {
+                    st.history.clear_all();
+                } else {
+                    st.history.flush_if_dirty();
+                }
+                // Запасная синхронная очистка cookie при внезапном выходе
+                if let Some(wv) = st.any_webview() {
+                    cookies::delete_all_cookies_sync_if_unrestricted(
+                        wv,
+                        st.settings.clear_cookies_on_exit,
+                        &st.cookies.rules,
+                    );
+                }
             }
             // Завершаем все отложенные запросы разрешений, контекстного меню и загрузок, чтобы WebView2 не завис при закрытии
             site_permissions::cancel_all_pending_deferrals();
             context_menu::cancel_pending_page_menu();
             st.downloads.cancel_all_on_exit();
-            st.downloads.flush_if_dirty();
+            if !st.incognito {
+                st.downloads.flush_if_dirty();
+            }
             if let Some(cancel) = st.update_cancel.take() {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -531,6 +623,9 @@ impl ApplicationHandler<UserEvent> for App {
             st.browser.tabs.clear();
             st.browser.drop_retired();
             drop(st);
+            if let Some(dir) = temp_dir {
+                incognito::cleanup_temp_profile_dir(&dir);
+            }
         }
     }
 
@@ -645,7 +740,7 @@ impl ApplicationHandler<UserEvent> for App {
                         .tab(id)
                         .map(|t| {
                             if browser::is_home(&t.url) {
-                                i18n::tab_home(st.settings.lang).to_string()
+                                st.home_tab_title().to_string()
                             } else {
                                 browser::display_url(&t.url).to_string()
                             }
@@ -655,7 +750,8 @@ impl ApplicationHandler<UserEvent> for App {
                     title
                 };
                 st.browser.set_title(&mut st.fonts, id, &title);
-                if st.settings.save_history
+                if !st.incognito
+                    && st.settings.save_history
                     && let Some(url) = st.browser.tab(id).map(|t| t.url.clone())
                 {
                     st.history.update_tab_title(id, &url, &title);
@@ -681,7 +777,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if !browser::is_home(&url) {
                     st.home_unlocked.remove(&id);
                 }
-                if st.settings.save_history {
+                if !st.incognito && st.settings.save_history {
                     st.history.record_visit(id, &url, None);
                 }
                 st.dismiss_mismatched_pending(id, &url);
@@ -739,6 +835,9 @@ impl ApplicationHandler<UserEvent> for App {
                 st.end_patch(); // снимок другого размера под страницу уже не подходит
                 if st.overlay == Some(OverlayKind::PageInfo) && st.page_info_ui.is_open() {
                     st.page_info_ui.close();
+                }
+                if st.overlay == Some(OverlayKind::IncognitoInfo) && st.incognito_ui.is_open() {
+                    st.incognito_ui.close();
                 }
                 if st.overlay == Some(OverlayKind::ContextMenu) && st.context_menu_ui.is_open() {
                     st.close_context_menu();
@@ -876,7 +975,7 @@ impl State {
                     dt,
                     &self.history,
                     &active_url,
-                    self.settings.save_history,
+                    if self.incognito { true } else { self.settings.save_history },
                     self.settings.clear_history_on_exit,
                     self.settings.history_display_scope,
                     self.settings.history_display_limit,
@@ -947,6 +1046,16 @@ impl State {
                 };
                 self.page_info_ui.update(&mut self.fonts, self.scale, dt, &ctx)
             }
+            Some(OverlayKind::IncognitoInfo) => {
+                let ctx = IncognitoCtx {
+                    open_tabs: self.browser.open_ids().len(),
+                    tracking: self.effective_tracking_prevention(),
+                    lang: self.settings.lang,
+                    anchor: self.browser.incognito_badge_anchor(),
+                    win: self.browser.size,
+                };
+                self.incognito_ui.update(&mut self.fonts, self.scale, dt, &ctx)
+            }
             Some(OverlayKind::ContextMenu) => {
                 self.context_menu_ui.update(&mut self.fonts, self.scale, dt, self.browser.size)
             }
@@ -977,6 +1086,7 @@ impl State {
             Some(OverlayKind::Passwords) => self.pm_ui.finished_closing(),
             Some(OverlayKind::Cookies) => self.cookies_ui.finished_closing(),
             Some(OverlayKind::PageInfo) => self.page_info_ui.finished_closing(),
+            Some(OverlayKind::IncognitoInfo) => self.incognito_ui.finished_closing(),
             Some(OverlayKind::ContextMenu) => self.context_menu_ui.finished_closing(),
             Some(OverlayKind::UpdatePopup) => self.update_ui.finished_closing(),
             None => false,
@@ -994,6 +1104,10 @@ impl State {
                     self.page_info_ui.snap_closed();
                     self.page_info_tab = None;
                     self.browser.site_info_open = false;
+                }
+                Some(OverlayKind::IncognitoInfo) => {
+                    self.incognito_ui.snap_closed();
+                    self.browser.incognito_info_open = false;
                 }
                 Some(OverlayKind::ContextMenu) => {
                     if let Some(req_id) = self.context_menu_ui.take_page_req_id() {
@@ -1035,7 +1149,7 @@ impl State {
             }
             self.try_reveal_active_tab();
             self.update_hover();
-            if !matches!(was, Some(OverlayKind::PageInfo | OverlayKind::ContextMenu)) {
+            if !matches!(was, Some(OverlayKind::PageInfo | OverlayKind::IncognitoInfo | OverlayKind::ContextMenu)) {
                 self.maybe_present_pending_permission();
             }
             if !matches!(was, Some(OverlayKind::UpdatePopup)) {
@@ -1138,6 +1252,16 @@ impl State {
                     bounds,
                 })
             }
+            Some(OverlayKind::IncognitoInfo) => {
+                let bounds = self.incognito_ui.build(&mut self.obg, &mut otexts);
+                Some(gfx::Overlay {
+                    blur: 0.0,
+                    dim: [0.0; 4],
+                    layer: gfx::Layer { bg: &self.obg, texts: &otexts, fg: &[] },
+                    alpha: self.incognito_ui.alpha(),
+                    bounds,
+                })
+            }
             Some(OverlayKind::ContextMenu) => {
                 let bounds = self.context_menu_ui.build(&mut self.obg, &mut otexts);
                 Some(gfx::Overlay {
@@ -1164,7 +1288,7 @@ impl State {
         let page_rect = self.page_rect_px();
         self.gfx.render(
             &mut self.fonts,
-            theme::STRIP_BG,
+            self.browser.chrome_palette().strip_bg,
             gfx::Layer { bg: &self.bg, texts: &texts, fg: &self.fg },
             gfx::Layer { bg: &self.fbg, texts: &ftexts, fg: &self.ffg },
             overlay,
@@ -1220,27 +1344,29 @@ impl State {
         if let Some(cancel) = self.update_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        if self.settings.clear_history_on_exit {
-            self.history.clear_all();
-            if let Some(wv) = self.any_webview() {
-                history::clear_webview_history(wv, ClearRange::AllTime);
+        if !self.incognito {
+            if self.settings.clear_history_on_exit {
+                self.history.clear_all();
+                if let Some(wv) = self.any_webview() {
+                    history::clear_webview_history(wv, ClearRange::AllTime);
+                }
+            } else {
+                self.history.flush_if_dirty();
             }
-        } else {
-            self.history.flush_if_dirty();
-        }
-        // Запускаем очистку cookie при выходе параллельно с анимацией исчезновения окна
-        if let Some(wv) = self.any_webview() {
-            let proxy = self.proxy.clone();
-            let pending = cookies::cleanup_on_exit(
-                wv,
-                self.settings.clear_cookies_on_exit,
-                self.cookies.rules.clone(),
-                move || {
-                    let _ = proxy.send_event(UserEvent::Cookies(CookieEvent::ExitCleanupDone));
-                },
-            );
-            if pending {
-                self.exit_cleanup_until = Some(Instant::now() + Duration::from_millis(1500));
+            // Запускаем очистку cookie при выходе параллельно с анимацией исчезновения окна
+            if let Some(wv) = self.any_webview() {
+                let proxy = self.proxy.clone();
+                let pending = cookies::cleanup_on_exit(
+                    wv,
+                    self.settings.clear_cookies_on_exit,
+                    self.cookies.rules.clone(),
+                    move || {
+                        let _ = proxy.send_event(UserEvent::Cookies(CookieEvent::ExitCleanupDone));
+                    },
+                );
+                if pending {
+                    self.exit_cleanup_until = Some(Instant::now() + Duration::from_millis(1500));
+                }
             }
         }
         if self.reveal_at.is_some() {
@@ -1482,16 +1608,18 @@ impl State {
         let (p1, p4) = (self.proxy.clone(), self.proxy.clone());
         let is_view_source = url.is_some_and(page_source::is_view_source_url);
         #[cfg(target_os = "windows")]
-        let sync_store_script = lazy.is_none() && url.is_some_and(ext_store::is_trusted_store_url);
+        let sync_store_script = !self.incognito && lazy.is_none() && url.is_some_and(ext_store::is_trusted_store_url);
         let lang = self.settings.lang;
         let initial_home_html = (url.is_none() && lazy.is_none()).then(|| self.render_home_html(id));
         #[cfg(not(target_os = "windows"))]
         let mac_bridge_js = mac_page_bridge_script(&self.settings);
+        let page_bg = if self.incognito { theme::incognito_page_bg_u8() } else { theme::page_bg_u8() };
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_ctx)
             .with_devtools(true)
+            .with_incognito(self.incognito)
             .with_bounds(bounds)
             .with_visible(false)
-            .with_background_color(theme::page_bg_u8())
+            .with_background_color(page_bg)
             .with_focused(false)
             .with_document_title_changed_handler(move |t| {
                 let _ = p1.send_event(UserEvent::Title(id, t));
@@ -1504,7 +1632,7 @@ impl State {
         #[cfg(target_os = "windows")]
         {
             builder = builder
-                .with_browser_extensions_enabled(true)
+                .with_browser_extensions_enabled(!self.incognito)
                 .with_theme(wry::Theme::Dark)
                 .with_scroll_bar_style(ScrollBarStyle::FluentOverlay);
             if sync_store_script {
@@ -1543,8 +1671,23 @@ impl State {
 
             builder = builder
                 .with_back_forward_navigation_gestures(true)
-                .with_initialization_script(&mac_bridge_js)
-                .with_initialization_script(passwords::LOGIN_CAPTURE_INIT_SCRIPT)
+                .with_initialization_script(&mac_bridge_js);
+            #[cfg(target_os = "macos")]
+            if let Some(store) = &self.incognito_data_store
+                && let Some(mtm) = objc2_foundation::MainThreadMarker::new()
+            {
+                #[allow(unused_unsafe)]
+                let cfg = unsafe {
+                    let c = objc2_web_kit::WKWebViewConfiguration::new(mtm);
+                    c.setWebsiteDataStore(store);
+                    c
+                };
+                builder = builder.with_webview_configuration(cfg);
+            }
+            if !self.incognito {
+                builder = builder.with_initialization_script(passwords::LOGIN_CAPTURE_INIT_SCRIPT);
+            }
+            builder = builder
                 .with_on_page_load_handler(move |ev, loaded_url| {
                     if let Ok(mut g) = cur_load.lock() {
                         *g = loaded_url.clone();
@@ -1720,11 +1863,13 @@ impl State {
             // Подложка контейнера WebView2 и его внутреннего Chrome_WidgetWin_0 — цвет страницы, а не белая/чёрная
             set_dark_background(webview.hwnd());
             set_dark_background_children(webview.hwnd());
-            if !sync_store_script {
+            if !self.incognito && !sync_store_script {
                 register_store_script_async(&webview);
             }
             disable_webview_password_autosave(&webview);
-            register_pm_capture_script_async(&webview);
+            if !self.incognito {
+                register_pm_capture_script_async(&webview);
+            }
             hook_hotkeys(&webview, self.proxy.clone());
             hook_navigation_events(&webview, id, self.proxy.clone());
             hook_source_changed(&webview, id, self.proxy.clone());
@@ -1771,7 +1916,7 @@ impl State {
             _ => {}
         }
         let title = match (url, lazy) {
-            (None, _) => i18n::tab_home(lang),
+            (None, _) => self.home_tab_title(),
             (Some(_), Some(t)) if !t.is_empty() => t,
             (Some(u), Some(_)) => browser::display_url(u),
             (Some(_), None) => i18n::tab_loading(lang),
@@ -1837,6 +1982,9 @@ impl State {
 
     /// Запоминает открытые вкладки (или забывает, если параметр выключен)
     fn save_session(&self) {
+        if self.incognito {
+            return;
+        }
         if !self.settings.restore_tabs {
             session::Session::clear();
             return;
@@ -1952,7 +2100,8 @@ impl State {
         if self.browser.has_tab_drag() && (self.browser.tab_drag_id() == Some(id) || open.len() <= 2) {
             self.end_tab_drag(false);
         }
-        if self.settings.save_history
+        if !self.incognito
+            && self.settings.save_history
             && let Some(t) = self.browser.tab(id)
         {
             self.history.record_closed_tab(&t.url, &t.title, id, idx);
@@ -2022,6 +2171,7 @@ impl State {
             Some(OverlayKind::Passwords) => self.pm_ui.is_open(),
             Some(OverlayKind::Cookies) => self.cookies_ui.is_open(),
             Some(OverlayKind::PageInfo) => self.page_info_ui.is_open(),
+            Some(OverlayKind::IncognitoInfo) => self.incognito_ui.is_open(),
             Some(OverlayKind::ContextMenu) => self.context_menu_ui.is_open(),
             Some(OverlayKind::UpdatePopup) => self.update_ui.is_open(),
             None => false,
@@ -2097,6 +2247,12 @@ impl State {
                         // должно плавно нарастать с нуля
                         0.0
                     }
+                    OverlayKind::IncognitoInfo => {
+                        self.incognito_ui.close();
+                        self.incognito_ui.snap_closed();
+                        self.browser.incognito_info_open = false;
+                        0.0
+                    }
                     OverlayKind::ContextMenu => {
                         if let Some(req_id) = self.context_menu_ui.take_page_req_id() {
                             context_menu::complete_page_menu(req_id, None);
@@ -2111,7 +2267,10 @@ impl State {
                         0.0
                     }
                 };
-                Some(if matches!(kind, OverlayKind::PageInfo | OverlayKind::ContextMenu | OverlayKind::UpdatePopup) {
+                Some(if matches!(
+                    kind,
+                    OverlayKind::PageInfo | OverlayKind::IncognitoInfo | OverlayKind::ContextMenu | OverlayKind::UpdatePopup
+                ) {
                     0.0
                 } else {
                     v
@@ -2147,6 +2306,7 @@ impl State {
         self.overlay = Some(kind);
         self.browser.site_info_open = kind == OverlayKind::PageInfo
             && self.page_info_tab.is_none_or(|id| id == self.browser.active);
+        self.browser.incognito_info_open = kind == OverlayKind::IncognitoInfo;
         #[cfg(target_os = "windows")]
         let bounds = self.page_bounds();
         if handoff {
@@ -2216,6 +2376,7 @@ impl State {
                 }
                 OverlayKind::Cookies => self.cookies_ui.close(),
                 OverlayKind::PageInfo => self.page_info_ui.close(),
+                OverlayKind::IncognitoInfo => self.incognito_ui.close(),
                 OverlayKind::ContextMenu => self.close_context_menu(),
                 OverlayKind::UpdatePopup => self.update_ui.close(),
             }
@@ -2232,10 +2393,28 @@ impl State {
             }
             OverlayKind::History => {
                 self.history.clear_notice();
+                if self.incognito {
+                    self.history.set_notice(
+                        self.settings.lang.pick(
+                            "В режиме инкогнито история и закрытые вкладки не сохраняются",
+                            "Browsing history and closed tabs are not saved in incognito",
+                        ),
+                        false,
+                    );
+                }
                 self.history_ui.open(remember, prev_show);
             }
             OverlayKind::Downloads => {
                 self.downloads.clear_notice();
+                if self.incognito {
+                    self.downloads.set_notice(
+                        self.settings.lang.pick(
+                            "Список загрузок очистится при закрытии окна (файлы останутся на диске)",
+                            "Incognito download list clears on close (files stay on disk)",
+                        ),
+                        false,
+                    );
+                }
                 self.downloads.mark_seen();
                 self.downloads.refresh_file_existence();
                 self.sync_downloads_indicator();
@@ -2275,6 +2454,9 @@ impl State {
                 self.page_info_ui.open_view(PageInfoView::Main, prev_show);
                 self.refresh_site_permissions();
                 self.refresh_cookies();
+            }
+            OverlayKind::IncognitoInfo => {
+                self.incognito_ui.open(prev_show);
             }
             OverlayKind::ContextMenu | OverlayKind::UpdatePopup => {}
         }
@@ -2431,7 +2613,7 @@ impl State {
     }
 
     fn maybe_present_update_popup(&mut self) {
-        if !self.pending_update_popup || !self.shown || self.reveal_at.is_some() || self.closing {
+        if self.incognito || !self.pending_update_popup || !self.shown || self.reveal_at.is_some() || self.closing {
             return;
         }
         if self.overlay.is_some() {
@@ -2711,12 +2893,12 @@ impl State {
         } else {
             ""
         };
-        let pin_status = if effective_url.is_empty() {
+        let pin_status = if self.incognito || effective_url.is_empty() {
             PinStatus::NotPinned
         } else {
             self.speed_dial.pin_status(effective_url)
         };
-        let entries = context_menu::build_page_menu(&req, &self.settings, &tab_url, pin_status);
+        let entries = context_menu::build_page_menu(&req, &self.settings, &tab_url, pin_status, self.incognito);
         if entries.is_empty() {
             context_menu::complete_page_menu(req.id, None);
             return;
@@ -2775,7 +2957,7 @@ impl State {
         let is_loading = tab.load.is_loading() && !is_home;
         let has_origin = site_permissions::extract_origin(&url).is_some();
         let is_muted = has_origin && self.site_perms.is_muted(&url);
-        let can_pin_home = !is_home && speed_dial::normalize_url(&url).is_ok();
+        let can_pin_home = !self.incognito && !is_home && speed_dial::normalize_url(&url).is_ok();
         let pin_status = if can_pin_home {
             self.speed_dial.pin_status(&url)
         } else {
@@ -2792,7 +2974,7 @@ impl State {
             pin_status,
             open_idx,
             open_count: open_ids.len(),
-            has_closed_tabs: !self.history.closed_tabs.is_empty(),
+            has_closed_tabs: !self.incognito && !self.history.closed_tabs.is_empty(),
         };
         let entries = context_menu::build_tab_menu(&ctx, &self.settings);
         if entries.is_empty() {
@@ -2814,6 +2996,9 @@ impl State {
     }
 
     fn toggle_pin_url_to_home(&mut self, title: &str, url: &str) {
+        if self.incognito {
+            return;
+        }
         match self.speed_dial.toggle_pin_by_url(title, url) {
             Ok(Some(tile_id)) => {
                 if let Some(saved_url) = self.speed_dial.find_tile(tile_id, None).map(|t| t.url.clone()) {
@@ -2929,6 +3114,10 @@ impl State {
                             }
                         }
                     }
+                    PageNativeAction::OpenUrlIncognito(url) => {
+                        self.context_menu_ui.close();
+                        incognito::spawn_incognito_window(Some(&url));
+                    }
                     PageNativeAction::CopyText(text) => {
                         self.context_menu_ui.close();
                         if let Some(cb) = self.clipboard() {
@@ -2997,6 +3186,15 @@ impl State {
                     {
                         self.activate(new_id);
                     }
+                }
+                TabNativeAction::OpenInIncognito(tab_id) => {
+                    self.context_menu_ui.close();
+                    let url = self
+                        .browser
+                        .tab(tab_id)
+                        .map(|t| t.url.clone())
+                        .filter(|u| !browser::is_home(u));
+                    incognito::spawn_incognito_window(url.as_deref());
                 }
                 TabNativeAction::ToggleMute(tab_id) => {
                     self.context_menu_ui.close();
@@ -3124,7 +3322,7 @@ impl State {
             let floating = gfx::Layer { bg: &self.fbg, texts: &ftexts, fg: &self.ffg };
             if self.gfx.render(
                 &mut self.fonts,
-                theme::STRIP_BG,
+                self.browser.chrome_palette().strip_bg,
                 base,
                 floating,
                 Some(gfx::Overlay::default()),
@@ -3325,6 +3523,9 @@ impl State {
     }
 
     fn refresh_extensions(&mut self) {
+        if self.incognito {
+            return;
+        }
         let Some(wv) = self.any_webview() else { return };
         let lang = self.settings.lang;
         let proxy = self.proxy.clone();
@@ -3427,7 +3628,7 @@ impl State {
     }
 
     fn handle_store_ipc(&mut self, tab_id: u64, source_url: &str, body: &str) {
-        if !ext_store::is_trusted_store_url(source_url) {
+        if self.incognito || !ext_store::is_trusted_store_url(source_url) {
             return;
         }
         let Some(cmd) = ext_store::parse_ipc(body) else { return };
@@ -3666,12 +3867,16 @@ impl State {
         let lang = self.settings.lang;
         i18n::set_current(lang);
         self.browser.placeholder = self.settings.search.placeholder(lang);
+        if self.incognito {
+            self.window.set_title(incognito_window_title(lang));
+            self.browser.set_incognito_lang(&mut self.fonts, lang);
+        }
         self.extensions.set_lang(lang);
-        if self.extensions.unsupported.is_some() {
+        if !self.incognito && self.extensions.unsupported.is_some() {
             self.refresh_extensions();
         }
 
-        let home_title = i18n::tab_home(lang);
+        let home_title = self.home_tab_title();
         let loading_title = i18n::tab_loading(lang);
         let mut retitle: Vec<(u64, &'static str)> = Vec::new();
         let mut reload_home: Vec<u64> = Vec::new();
@@ -3827,13 +4032,13 @@ impl State {
             UiHit::ResetDownloadDir => {
                 if !s.download_dir.is_empty() {
                     s.download_dir.clear();
-                    downloads::sync_hook_config(&self.settings);
+                    downloads::sync_hook_config(&self.settings, self.incognito);
                     self.apply_download_folder();
                 }
             }
             UiHit::Toggle(Field::DownloadAskPath) => {
                 s.download_ask_path = !s.download_ask_path;
-                downloads::sync_hook_config(&self.settings);
+                downloads::sync_hook_config(&self.settings, self.incognito);
             }
             UiHit::Choice(Field::DownloadDisplayScope, i) => {
                 s.download_display_scope =
@@ -3860,6 +4065,21 @@ impl State {
             UiHit::Choice(Field::TrackingPrevention, i) => {
                 s.tracking_prevention = TrackingPrevention::ALL[i.min(TrackingPrevention::ALL.len() - 1)];
                 self.apply_tracking_prevention();
+                if self.incognito {
+                    self.sync_all_home_tabs();
+                }
+            }
+            UiHit::Button(Field::OpenIncognito) => {
+                self.ui.close();
+                incognito::spawn_incognito_window(None);
+                return;
+            }
+            UiHit::Toggle(Field::IncognitoStrictTracking) => {
+                s.incognito_strict_tracking = !s.incognito_strict_tracking;
+                if self.incognito {
+                    self.apply_tracking_prevention();
+                    self.sync_all_home_tabs();
+                }
             }
             UiHit::Toggle(Field::ClearCookiesOnExit) => {
                 s.clear_cookies_on_exit = !s.clear_cookies_on_exit;
@@ -4853,7 +5073,7 @@ impl State {
                 if let Some(dir) = picked {
                     self.settings.download_dir = dir.to_string_lossy().into_owned();
                     self.settings.save();
-                    downloads::sync_hook_config(&self.settings);
+                    downloads::sync_hook_config(&self.settings, self.incognito);
                     self.apply_download_folder();
                 }
             }
@@ -5152,7 +5372,7 @@ impl State {
     }
 
     fn handle_pm_capture(&mut self, tab_id: u64, verified_source: &str, body: &str) {
-        if !self.settings.offer_save_passwords || !self.passwords.is_unlocked() {
+        if self.incognito || !self.settings.offer_save_passwords || !self.passwords.is_unlocked() {
             return;
         }
         // Принимаем захват только от активной вкладки и только если source совпадает с её URL
@@ -5901,9 +6121,20 @@ impl State {
 
     // ─────────── Управление cookie ───────────
 
+    fn effective_tracking_prevention(&self) -> TrackingPrevention {
+        if self.incognito {
+            incognito::effective_tracking_level(
+                self.settings.tracking_prevention,
+                self.settings.incognito_strict_tracking,
+            )
+        } else {
+            self.settings.tracking_prevention
+        }
+    }
+
     fn apply_tracking_prevention(&self) {
         if let Some(wv) = self.any_webview() {
-            cookies::apply_tracking_prevention(wv, self.settings.tracking_prevention);
+            cookies::apply_tracking_prevention(wv, self.effective_tracking_prevention());
         }
     }
 
@@ -6424,6 +6655,7 @@ impl State {
             Some(OverlayKind::Passwords) => self.pm_ui.scroll_at(p, -dy),
             Some(OverlayKind::Cookies) => self.cookies_ui.scroll_at(p, -dy),
             Some(OverlayKind::PageInfo) => self.page_info_ui.scroll_at(p, -dy),
+            Some(OverlayKind::IncognitoInfo) => false,
             Some(OverlayKind::ContextMenu) => self.context_menu_ui.scroll_at(p, -dy),
             Some(OverlayKind::UpdatePopup) => false,
             None => return,
@@ -6439,6 +6671,10 @@ impl State {
             return;
         }
         match a {
+            Action::NewIncognito => {
+                incognito::spawn_incognito_window(None);
+                return;
+            }
             Action::Settings => {
                 self.toggle_overlay(OverlayKind::Settings);
                 return;
@@ -6486,7 +6722,8 @@ impl State {
                 self.open_active_devtools();
             }
             Action::ViewSource => self.view_active_page_source(),
-            Action::Settings
+            Action::NewIncognito
+            | Action::Settings
             | Action::History
             | Action::Downloads
             | Action::Extensions
@@ -6710,7 +6947,7 @@ impl State {
                 }
                 self.dismiss_mismatched_pending(id, &tab_url);
                 self.sync_tab_mute(id);
-                if self.settings.save_history {
+                if !self.incognito && self.settings.save_history {
                     self.history.record_visit(id, &tab_url, loaded_title.as_deref());
                 }
                 if self.overlay.is_some() && id == self.browser.active {
@@ -6759,7 +6996,7 @@ impl State {
                 }
                 self.dismiss_mismatched_pending(id, &tab_url);
                 self.sync_tab_mute(id);
-                if self.settings.save_history {
+                if !self.incognito && self.settings.save_history {
                     self.history.record_visit(id, &tab_url, loaded_title.as_deref());
                 }
                 self.try_reveal_active_tab();
@@ -6773,9 +7010,16 @@ impl State {
         }
     }
 
+    fn home_tab_title(&self) -> &'static str {
+        if self.incognito {
+            i18n::tab_incognito(self.settings.lang)
+        } else {
+            i18n::tab_home(self.settings.lang)
+        }
+    }
+
     fn go_home(&mut self) {
         self.browser.field.blur();
-        let lang = self.settings.lang;
         let active_id = self.browser.active;
         self.home_unlocked.remove(&active_id);
         self.source_tabs.remove(&active_id);
@@ -6788,7 +7032,8 @@ impl State {
             let _ = t.webview.load_html(&html);
             let _ = t.webview.focus();
         }
-        self.browser.set_title(&mut self.fonts, active_id, i18n::tab_home(lang));
+        let home_title = self.home_tab_title();
+        self.browser.set_title(&mut self.fonts, active_id, home_title);
         self.history.forget_tab(active_id);
         self.dismiss_mismatched_pending(active_id, "");
         self.sync_tab_mute(active_id);
@@ -7292,6 +7537,12 @@ impl State {
     }
 
     fn render_home_html(&self, tab_id: u64) -> String {
+        if self.incognito {
+            return incognito::render_incognito_html(
+                self.settings.lang,
+                self.effective_tracking_prevention(),
+            );
+        }
         let unlocked = self.home_unlocked.get(&tab_id).cloned().unwrap_or_default();
         let open_tabs = self.open_tab_hints(tab_id);
         speed_dial::render_home_html(
@@ -7310,6 +7561,16 @@ impl State {
             .tab(tab_id)
             .is_some_and(|t| !t.closing && t.pending.is_none() && browser::is_home(&t.url));
         if !is_home_ready {
+            return;
+        }
+        if self.incognito {
+            let js = incognito::state_update_script(
+                self.settings.lang,
+                self.effective_tracking_prevention(),
+            );
+            if let Some(t) = self.browser.tab(tab_id) {
+                let _ = t.webview.evaluate_script(&js);
+            }
             return;
         }
         let want_live_capture = self.overlay.is_some() && tab_id == self.browser.active;
@@ -7405,6 +7666,9 @@ impl State {
     }
 
     fn handle_home_ipc(&mut self, tab_id: u64, source: &str, body: &str) {
+        if self.incognito {
+            return;
+        }
         if source != "about:blank" && !source.starts_with("data:") {
             return;
         }
@@ -7440,6 +7704,7 @@ impl State {
                 };
                 let folder_id = obj.get("folder_id").and_then(speed_dial::JsonVal::as_u64);
                 let new_tab = obj.get("new_tab").and_then(speed_dial::JsonVal::as_bool).unwrap_or(false);
+                let open_incognito = obj.get("incognito").and_then(speed_dial::JsonVal::as_bool).unwrap_or(false);
                 if !self.is_home_tile_accessible(tab_id, item_id, folder_id) {
                     self.send_home_reply(tab_id, req_id, false, Some(locked_err));
                     return;
@@ -7448,7 +7713,11 @@ impl State {
                     self.send_home_reply(tab_id, req_id, false, None);
                     return;
                 };
-                self.navigate_from_home(tab_id, &url, new_tab);
+                if open_incognito {
+                    incognito::spawn_incognito_window(Some(&url));
+                } else {
+                    self.navigate_from_home(tab_id, &url, new_tab);
+                }
                 self.send_home_reply(tab_id, req_id, true, None);
             }
             "open_folder_all" => {
@@ -7909,6 +8178,16 @@ impl State {
                 }
                 return;
             }
+            Some(OverlayKind::IncognitoInfo) => {
+                let hit = self.incognito_ui.hit(self.cursor);
+                if hit != self.incognito_ui.hover() {
+                    self.incognito_ui.set_hover(hit);
+                    let icon = if hit.clickable() { CursorIcon::Pointer } else { CursorIcon::Default };
+                    self.window.set_cursor(icon);
+                    self.window.request_redraw();
+                }
+                return;
+            }
             Some(OverlayKind::ContextMenu) => {
                 let hit = self.context_menu_ui.hit(self.cursor);
                 if hit != self.context_menu_ui.hover() {
@@ -7949,7 +8228,11 @@ impl State {
                 Hit::Resize(NorthWest | SouthEast) => CursorIcon::NwseResize,
                 Hit::Resize(NorthEast | SouthWest) => CursorIcon::NeswResize,
                 Hit::Address => CursorIcon::Text,
-                Hit::SiteInfo | Hit::SavePromptAccept | Hit::SavePromptDismiss | Hit::DownloadPill => {
+                Hit::SiteInfo
+                | Hit::IncognitoBadge
+                | Hit::SavePromptAccept
+                | Hit::SavePromptDismiss
+                | Hit::DownloadPill => {
                     CursorIcon::Pointer
                 }
                 _ => CursorIcon::Default,
@@ -8148,6 +8431,32 @@ impl State {
                 self.window.request_redraw();
                 return;
             }
+            Some(OverlayKind::IncognitoInfo) => {
+                let hit = self.incognito_ui.hit(self.cursor);
+                match (button, state) {
+                    (MouseButton::Left, ElementState::Pressed) => match hit {
+                        IncognitoHit::Outside => self.incognito_ui.close(),
+                        h if h.clickable() => self.incognito_ui.set_pressed(Some(h)),
+                        _ => {}
+                    },
+                    (MouseButton::Left, ElementState::Released)
+                        if self.incognito_ui.take_pressed() == Some(hit) =>
+                    {
+                        match self.incognito_ui.apply_hit(hit) {
+                            IncognitoAction::None | IncognitoAction::ClosePopover => {}
+                            IncognitoAction::NewIncognitoWindow => {
+                                incognito::spawn_incognito_window(None);
+                            }
+                            IncognitoAction::CloseIncognitoWindow => {
+                                self.begin_close();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.window.request_redraw();
+                return;
+            }
             Some(OverlayKind::ContextMenu) => {
                 let hit = self.context_menu_ui.hit(self.cursor);
                 match (button, state) {
@@ -8250,6 +8559,7 @@ impl State {
                     | Hit::Button(_)
                     | Hit::ToolbarButton(_)
                     | Hit::SiteInfo
+                    | Hit::IncognitoBadge
                     | Hit::SavePromptAccept
                     | Hit::SavePromptDismiss
                     | Hit::DownloadPill => {
@@ -8281,6 +8591,9 @@ impl State {
                                 PageInfoView::Main
                             };
                             self.open_page_info(view);
+                        }
+                        Hit::IncognitoBadge => {
+                            self.toggle_overlay(OverlayKind::IncognitoInfo);
                         }
                         Hit::SavePromptAccept => {
                             let _ = self.passwords.accept_pending_save();
@@ -8364,6 +8677,9 @@ impl State {
             ToolbarButton::Cookies => self.toggle_overlay(OverlayKind::Cookies),
             ToolbarButton::Extensions => self.toggle_overlay(OverlayKind::Extensions),
             ToolbarButton::SitePermissions => self.open_site_permissions_view(),
+            ToolbarButton::Incognito => {
+                incognito::spawn_incognito_window(None);
+            }
             ToolbarButton::Home => self.go_home(),
             ToolbarButton::Settings => self.toggle_overlay(OverlayKind::Settings),
         }
@@ -8450,6 +8766,12 @@ impl State {
                                 self.page_info_ui.scroll_at((ax + 60.0, ay + 80.0), d * panel::WHEEL_STEP);
                             }
                             _ => {}
+                        }
+                        self.window.request_redraw();
+                    }
+                    OverlayKind::IncognitoInfo if self.incognito_ui.is_open() => {
+                        if code == KeyCode::Escape {
+                            self.incognito_ui.close();
                         }
                         self.window.request_redraw();
                     }
@@ -8585,6 +8907,10 @@ impl State {
         }
         self.clipboard.as_mut()
     }
+}
+
+fn incognito_window_title(lang: Lang) -> &'static str {
+    lang.pick("Violet — Инкогнито", "Violet — Incognito")
 }
 
 fn primary_mod_down(mods: ModifiersState) -> bool {

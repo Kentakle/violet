@@ -75,6 +75,10 @@ pub const fn tab_home(lang: Lang) -> &'static str {
     lang.pick("Главная", "Home")
 }
 
+pub const fn tab_incognito(lang: Lang) -> &'static str {
+    lang.pick("Инкогнито", "Incognito")
+}
+
 pub const fn tab_loading(lang: Lang) -> &'static str {
     lang.pick("Загрузка…", "Loading…")
 }

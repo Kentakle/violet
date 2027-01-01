@@ -103,6 +103,7 @@ pub enum Hit {
     ToolbarButton(ToolbarButton),
     SiteInfo,
     Address,
+    IncognitoBadge,
     SavePromptAccept,
     SavePromptDismiss,
     DownloadPill,
@@ -700,6 +701,14 @@ pub struct Browser {
     save_prompt_label: Label,
     save_prompt_hover: Anim,
     save_dismiss_hover: Anim,
+    /// Режим инкогнито: стелс-палитра и кликабельный значок «Инкогнито» на панели
+    pub incognito: bool,
+    pub incognito_info_open: bool,
+    incognito_text: String,
+    incognito_label: Label,
+    incognito_icon: Label,
+    incognito_hover: Anim,
+    incognito_press: Anim,
     /// Состояние активных загрузок для индикатора на кнопке тулбара и временной пилюли
     pub downloads_active: usize,
     pub downloads_in_progress: usize,
@@ -804,6 +813,13 @@ impl Browser {
             save_prompt_label: Label::new(fs, 12.0),
             save_prompt_hover: Anim::new(0.0, FAST),
             save_dismiss_hover: Anim::new(0.0, FAST),
+            incognito: false,
+            incognito_info_open: false,
+            incognito_text: String::new(),
+            incognito_label: Label::bold(fs, 12.0),
+            incognito_icon: Label::icon(fs, 13.0, "\u{E727}", s),
+            incognito_hover: Anim::new(0.0, FAST),
+            incognito_press: Anim::new(0.0, FAST * 1.5),
             downloads_active: 0,
             downloads_in_progress: 0,
             downloads_progress: None,
@@ -1200,10 +1216,36 @@ impl Browser {
         if let Some(txt) = &self.save_prompt_text {
             self.save_prompt_label.set(fs, txt, scale);
         }
+        self.incognito_icon.set(fs, "\u{E727}", scale);
+        if !self.incognito_text.is_empty() {
+            self.incognito_label.set(fs, &self.incognito_text, scale);
+        }
         self.download_pill_icon.set(fs, "\u{E896}", scale);
         if let Some(txt) = &self.download_pill_text {
             self.download_pill_label.set(fs, txt, scale);
         }
+    }
+
+    /// Включает или выключает стелс-оформление окна инкогнито и обновляет подпись значка.
+    pub fn set_incognito(&mut self, fs: &mut FontSystem, incognito: bool, lang: crate::i18n::Lang) {
+        self.incognito = incognito;
+        if incognito {
+            self.set_incognito_lang(fs, lang);
+        }
+    }
+
+    /// Обновляет локализованную подпись значка «Инкогнито» при смене языка.
+    pub fn set_incognito_lang(&mut self, fs: &mut FontSystem, lang: crate::i18n::Lang) {
+        let txt = crate::i18n::tab_incognito(lang);
+        if self.incognito_text != txt {
+            self.incognito_text = txt.to_string();
+            self.incognito_label.set(fs, &self.incognito_text, self.scale);
+        }
+    }
+
+    /// Текущая палитра «хрома» окна (обычная или стелс-инкогнито).
+    pub fn chrome_palette(&self) -> theme::ChromePalette {
+        theme::ChromePalette::for_mode(self.incognito)
     }
 
     /// Обновляет индикатор загрузок на кнопке тулбара и (если кнопка не закреплена) временную пилюлю.
@@ -1300,12 +1342,56 @@ impl Browser {
         R { x: x0 + pos as f32 * step, y: ny, w: NAV_BTN, h: NAV_BTN }
     }
 
-    /// Правый край области адресной строки (и плашки сохранения пароля)
-    fn right_area_limit(&self) -> f32 {
+    /// Правый край области перед пользовательскими кнопками тулбара.
+    fn toolbar_left_edge(&self) -> f32 {
         if self.toolbar_buttons.is_empty() {
             self.size.0 - 8.0
         } else {
             self.toolbar_btn_rect(0).x - 6.0
+        }
+    }
+
+    /// Значок «Инкогнито» справа от адресной строки (только в окне инкогнито).
+    /// Возвращает `(прямоугольник, показывать_ли_текст)`.
+    fn incognito_badge_rect(&self) -> Option<(R, bool)> {
+        if !self.incognito {
+            return None;
+        }
+        let limit = self.toolbar_left_edge();
+        let h = 28.0;
+        let y = STRIP_H + (TOOLBAR_H - h) * 0.5;
+        let max_avail = (limit - FIELD_X - 110.0).max(0.0);
+        if max_avail < 30.0 {
+            return None;
+        }
+        let label_w = if self.incognito_text.is_empty() {
+            0.0
+        } else {
+            self.incognito_label.width() / self.scale
+        };
+        let full_w = 26.0 + label_w + 10.0;
+        if label_w > 1.0 && full_w <= max_avail && self.size.0 >= 620.0 {
+            Some((R { x: limit - full_w, y, w: full_w, h }, true))
+        } else {
+            let w = 30.0;
+            Some((R { x: limit - w, y, w, h }, false))
+        }
+    }
+
+    /// Точка привязки карточки статуса инкогнито (правый нижний угол значка).
+    pub fn incognito_badge_anchor(&self) -> (f32, f32) {
+        if let Some((r, _)) = self.incognito_badge_rect() {
+            (r.x + r.w, r.y + r.h + 4.0)
+        } else {
+            (self.size.0 - 8.0, TOP_H + 4.0)
+        }
+    }
+
+    /// Правый край области адресной строки (и плашки сохранения пароля / пилюли загрузки)
+    fn right_area_limit(&self) -> f32 {
+        match self.incognito_badge_rect() {
+            Some((r, _)) => r.x - 6.0,
+            None => self.toolbar_left_edge(),
         }
     }
 
@@ -1460,6 +1546,11 @@ impl Browser {
             if self.toolbar_btn_rect(pos).contains(p) {
                 return Hit::ToolbarButton(tb);
             }
+        }
+        if let Some((ir, _)) = self.incognito_badge_rect()
+            && ir.contains(p)
+        {
+            return Hit::IncognitoBadge;
         }
         if let Some((acc, dis)) = self.save_prompt_rects() {
             if acc.contains(p) {
@@ -1642,6 +1733,8 @@ impl Browser {
         self.field.hover.set(if matches!(hover, Hit::Address | Hit::SiteInfo) { 1.0 } else { 0.0 });
         self.site_info_hover.set(if hover == Hit::SiteInfo { 1.0 } else { 0.0 });
         self.site_info_press.set(if pressed == Some(Hit::SiteInfo) && hover == Hit::SiteInfo { 1.0 } else { 0.0 });
+        self.incognito_hover.set(if hover == Hit::IncognitoBadge { 1.0 } else { 0.0 });
+        self.incognito_press.set(if pressed == Some(Hit::IncognitoBadge) && hover == Hit::IncognitoBadge { 1.0 } else { 0.0 });
         self.save_prompt_hover.set(if hover == Hit::SavePromptAccept { 1.0 } else { 0.0 });
         self.save_dismiss_hover.set(if hover == Hit::SavePromptDismiss { 1.0 } else { 0.0 });
         self.download_pill_hover.set(if hover == Hit::DownloadPill { 1.0 } else { 0.0 });
@@ -1649,6 +1742,8 @@ impl Browser {
         busy |= self.field.hover.step(dt);
         busy |= self.site_info_hover.step(dt);
         busy |= self.site_info_press.step(dt);
+        busy |= self.incognito_hover.step(dt);
+        busy |= self.incognito_press.step(dt);
         busy |= self.save_prompt_hover.step(dt);
         busy |= self.save_dismiss_hover.step(dt);
         busy |= self.download_pill_hover.step(dt);
@@ -1782,12 +1877,13 @@ impl Browser {
     ) {
         let s = self.scale;
         let (w, h) = self.size;
+        let pal = self.chrome_palette();
 
         // Панель инструментов (и рамка вокруг страницы)
-        bg.push(Quad::new(R { x: 0.0, y: STRIP_H, w, h: h - STRIP_H }.px(s), theme::TOOLBAR_BG, 0.0));
+        bg.push(Quad::new(R { x: 0.0, y: STRIP_H, w, h: h - STRIP_H }.px(s), pal.toolbar_bg, 0.0));
         // Подложка области страницы (видна, пока новая вкладка WebView2 встаёт в размер)
         let (px, py, pw, ph) = self.page_rect();
-        bg.push(Quad::new(R { x: px, y: py, w: pw, h: ph }.px(s), theme::PAGE_BG, 0.0));
+        bg.push(Quad::new(R { x: px, y: py, w: pw, h: ph }.px(s), pal.page_bg, 0.0));
 
         // Вкладки: перетаскиваемую (или доезжающую в слот) рисуем отдельным слоем поверх остальных
         let floating_id = self.floating_tab.filter(|&id| self.tabs.iter().any(|t| t.id == id && !t.closing));
@@ -1841,7 +1937,7 @@ impl Browser {
             let y = ((TAB_Y + TAB_H - 3.0) * s).round();
             let h = (2.0 * s).round().max(1.0);
             let ind_fg: &mut Vec<Quad> = if floating_id == Some(self.active) { ffg } else { fg };
-            ind_fg.push(Quad::new([l * s, y, (r - l) * s, h], theme::ACCENT, h * 0.5));
+            ind_fg.push(Quad::new([l * s, y, (r - l) * s, h], pal.accent, h * 0.5));
         }
 
         // Кнопки
@@ -2013,11 +2109,42 @@ impl Browser {
             self.icon(&self.ic_tab_close, dis, mix(theme::TEXT_DIM, theme::TEXT, dhv), texts);
         }
 
+        // Значок «Инкогнито» справа от адресной строки
+        if let Some((ir, show_text)) = self.incognito_badge_rect() {
+            let hv = self.incognito_hover.value;
+            let pr = self.incognito_press.value;
+            let open_boost = if self.incognito_info_open { 1.0 } else { 0.0 };
+            let active_k = hv.max(open_boost);
+            let base_bg = with_alpha(pal.accent_dim, 0.44);
+            let hot_bg = with_alpha(pal.accent_dim, 0.80);
+            let bg_c = mix(mix(base_bg, hot_bg, active_k), theme::PRESS, pr * 0.35);
+            let brd_c = mix(with_alpha(pal.accent, 0.34), with_alpha(pal.accent, 0.78), active_k);
+            bg.push(Quad::new(ir.px(s), bg_c, 8.0 * s).with_border(1.0 * s, brd_c));
+
+            let ic_col = mix(pal.accent, [1.0; 4], active_k * 0.35);
+            if show_text {
+                let icon_r = R { x: ir.x + 5.0, y: ir.y, w: 20.0, h: ir.h };
+                self.icon(&self.incognito_icon, icon_r, ic_col, texts);
+                let lx = (ir.x + 26.0) * s;
+                let ly = (ir.y + ir.h * 0.5) * s - self.incognito_label.line_h() * 0.5;
+                texts.push(Text {
+                    label: &self.incognito_label,
+                    x: lx,
+                    y: ly,
+                    clip: ir.px(s).into_clip(),
+                    color: mix(theme::TEXT, [1.0; 4], active_k * 0.25),
+                });
+            } else {
+                self.icon(&self.incognito_icon, ir, ic_col, texts);
+            }
+        }
+
         // Адресная строка
         let f = &self.field;
         let fr = self.field_rect();
-        let fbg = mix(mix(theme::FIELD_BG, theme::TAB_HOVER, f.hover.value * 0.5), theme::FIELD_BG_FOCUS, f.focus.value);
-        let border = mix(with_alpha(theme::ACCENT_DIM, 0.0), theme::ACCENT_DIM, f.focus.value);
+        let fbg = mix(mix(pal.field_bg, pal.tab_hover, f.hover.value * 0.5), pal.field_bg_focus, f.focus.value);
+        let idle_border = if self.incognito { with_alpha(pal.accent_dim, 0.38) } else { with_alpha(pal.accent_dim, 0.0) };
+        let border = mix(idle_border, pal.accent_dim, f.focus.value);
         bg.push(Quad::new(fr.px(s), fbg, 10.0 * s).with_border(1.0 * s, border));
 
         // Кнопка сведений о странице (замок / предупреждение / инфо) внутри адресной строки слева
@@ -2115,6 +2242,7 @@ impl Browser {
 
     fn build_tab<'a>(&'a self, tv: TabVisual<'a>, bg: &mut Vec<Quad>, fg: &mut Vec<Quad>, texts: &mut Vec<Text<'a>>) {
         let s = self.scale;
+        let pal = self.chrome_palette();
         let r = tv.r;
         if r.w < 0.25 {
             return;
@@ -2128,11 +2256,11 @@ impl Browser {
             bg.push(Quad::new(s2.px(s), [0.0, 0.0, 0.0, 0.14 * lift], 11.0 * s));
             bg.push(Quad::new(s1.px(s), [0.0, 0.0, 0.0, 0.24 * lift], 9.5 * s));
         }
-        let (bg_c, under) = tab_bg_colors(tv.hover, tv.active, vis);
+        let (bg_c, under) = tab_bg_colors_with_palette(pal, tv.hover, tv.active, vis);
         if bg_c[3] > 0.001 {
             let mut q = Quad::new(r.px(s), bg_c, 8.0 * s);
             if lift > 0.001 {
-                q = q.with_border(1.0 * s, with_alpha(theme::ACCENT_DIM, 0.55 * lift));
+                q = q.with_border(1.0 * s, with_alpha(pal.accent_dim, 0.55 * lift));
             }
             bg.push(q);
         }
@@ -2388,20 +2516,25 @@ fn tab_slot_advance(w: f32, open: f32) -> f32 {
 }
 
 /// Цвет фона вкладки (для `bg`-квадрата) и точный итоговый непрозрачный цвет под текстом
-/// (для градиента затухания заголовка), с учётом текущей прозрачности `vis`.
-fn tab_bg_colors(hover: f32, active: f32, vis: f32) -> (Rgba, Rgba) {
+/// (для градиента затухания заголовка), с учётом палитры и текущей прозрачности `vis`.
+fn tab_bg_colors_with_palette(pal: theme::ChromePalette, hover: f32, active: f32, vis: f32) -> (Rgba, Rgba) {
     let h = hover.clamp(0.0, 1.0);
     let a = active.clamp(0.0, 1.0);
     let bg_a = h + (1.0 - h) * a;
     let bg_rgb = if bg_a > 0.001 {
-        mix(theme::TAB_HOVER, theme::TOOLBAR_BG, a / bg_a)
+        mix(pal.tab_hover, pal.toolbar_bg, a / bg_a)
     } else {
-        theme::TOOLBAR_BG
+        pal.toolbar_bg
     };
     let eff_a = bg_a * vis.clamp(0.0, 1.0);
     let quad = with_alpha(bg_rgb, eff_a);
-    let under = if eff_a > 0.001 { mix(theme::STRIP_BG, bg_rgb, eff_a) } else { theme::STRIP_BG };
+    let under = if eff_a > 0.001 { mix(pal.strip_bg, bg_rgb, eff_a) } else { pal.strip_bg };
     (quad, under)
+}
+
+#[cfg(test)]
+fn tab_bg_colors(hover: f32, active: f32, vis: f32) -> (Rgba, Rgba) {
+    tab_bg_colors_with_palette(theme::ChromePalette::for_mode(false), hover, active, vis)
 }
 
 /// Прямоугольник и максимальная непрозрачность градиента затухания заголовка вкладки.
@@ -3417,5 +3550,28 @@ mod tests {
         assert_eq!(idx, 1);
         let idx2 = order.insert_after(3, 11, &[1, 10, 2, 3]);
         assert_eq!(idx2, 4);
+    }
+
+    #[test]
+    fn incognito_mode_switches_palette_and_exposes_clickable_badge() {
+        let mut fs = crate::gfx::make_font_system();
+        let mut b = Browser::new(&mut fs, 1.0);
+        b.size = (1280.0, 800.0);
+
+        assert!(!b.incognito);
+        assert!(b.incognito_badge_rect().is_none());
+        assert_eq!(b.chrome_palette().strip_bg, theme::STRIP_BG);
+
+        b.set_incognito(&mut fs, true, crate::i18n::Lang::Ru);
+        assert_eq!(b.chrome_palette().strip_bg, theme::INCOGNITO_STRIP_BG);
+        let (r, show_text) = b.incognito_badge_rect().expect("badge rect");
+        assert!(show_text);
+        assert_eq!(b.hit((r.x + r.w * 0.5, r.y + r.h * 0.5)), Hit::IncognitoBadge);
+
+        // В узком окне значок схлопывается до компактной иконки и остаётся кликабельным
+        b.size = (560.0, 400.0);
+        let (narrow_r, show_text_narrow) = b.incognito_badge_rect().expect("narrow badge rect");
+        assert!(!show_text_narrow);
+        assert_eq!(b.hit((narrow_r.x + narrow_r.w * 0.5, narrow_r.y + narrow_r.h * 0.5)), Hit::IncognitoBadge);
     }
 }

@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="{{LANG}}">
+<head>
+<meta charset="utf-8">
+<title>{{TITLE}}</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #111018;
+    --surface: #181622;
+    --surface-2: rgba(255, 255, 255, 0.032);
+    --border: rgba(169, 146, 246, 0.14);
+    --border-soft: rgba(255, 255, 255, 0.07);
+    --accent: #A992F6;
+    --accent-soft: rgba(169, 146, 246, 0.14);
+    --accent-glow: rgba(169, 146, 246, 0.20);
+    --ok: #59D997;
+    --text: #E7E3F0;
+    --text-dim: #9A93AD;
+    --text-faint: #676178;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    background:
+      radial-gradient(ellipse 72% 46% at 50% -10%, rgba(169, 146, 246, 0.16), transparent 72%),
+      radial-gradient(ellipse 46% 36% at 50% 108%, rgba(82, 66, 133, 0.14), transparent 70%),
+      var(--bg);
+    background-attachment: fixed;
+    color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    user-select: none;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(169, 146, 246, 0.35); }
+
+  .page {
+    min-height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 44px 28px 52px;
+  }
+
+  .wrap {
+    width: 100%;
+    max-width: 720px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 28px;
+  }
+
+  .hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 14px;
+  }
+
+  .emblem {
+    width: 74px;
+    height: 74px;
+    border-radius: 22px;
+    background: linear-gradient(155deg, rgba(169, 146, 246, 0.20) 0%, rgba(82, 66, 133, 0.22) 100%);
+    border: 1px solid rgba(169, 146, 246, 0.34);
+    box-shadow:
+      0 14px 36px rgba(0, 0, 0, 0.42),
+      0 0 42px rgba(169, 146, 246, 0.14),
+      inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #CFC0FF;
+  }
+
+  .emblem svg {
+    width: 40px;
+    height: 40px;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 28px;
+    font-weight: 500;
+    letter-spacing: -0.015em;
+    background: linear-gradient(135deg, #ECE6FF 0%, #B8A5FA 58%, #8F7CE2 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    line-height: 1.2;
+  }
+
+  .lead {
+    margin: 0;
+    max-width: 540px;
+    font-size: 14px;
+    color: var(--text-dim);
+    line-height: 1.55;
+  }
+
+  .grid {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  @media (max-width: 640px) {
+    .grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .card {
+    background: linear-gradient(180deg, rgba(28, 25, 40, 0.86) 0%, rgba(21, 19, 31, 0.86) 100%);
+    border: 1px solid var(--border-soft);
+    border-radius: 16px;
+    padding: 20px 22px;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.24);
+  }
+
+  .card-primary {
+    border-color: var(--border);
+  }
+
+  .card-title {
+    margin: 0 0 12px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .card-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 99px;
+    background: var(--accent);
+    box-shadow: 0 0 10px var(--accent);
+    flex-shrink: 0;
+  }
+
+  .card-dot.dim {
+    background: var(--text-faint);
+    box-shadow: none;
+  }
+
+  .list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .list li {
+    position: relative;
+    padding-left: 15px;
+    font-size: 13px;
+    color: var(--text-dim);
+    line-height: 1.45;
+  }
+
+  .list li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 8px;
+    width: 5px;
+    height: 5px;
+    border-radius: 99px;
+    background: rgba(169, 146, 246, 0.55);
+  }
+
+  .card-muted .list li::before {
+    background: rgba(154, 147, 173, 0.40);
+  }
+
+  .pills {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 12px;
+    border-radius: 99px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-soft);
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+
+  .pill.active {
+    background: var(--accent-soft);
+    border-color: rgba(169, 146, 246, 0.28);
+    color: #DFD5FF;
+  }
+
+  .pill-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 99px;
+    background: var(--ok);
+    flex-shrink: 0;
+  }
+
+  .pill-dot.accent {
+    background: var(--accent);
+  }
+</style>
+</head>
+<body>
+  <main class="page">
+    <section class="wrap">
+      <div class="hero">
+        <div class="emblem" aria-hidden="true">
+          <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22 L17.5 10.5 L24 12.6 L30.5 10.5 L36 22"/>
+            <line x1="6.5" y1="22.5" x2="41.5" y2="22.5"/>
+            <circle cx="16.5" cy="33.5" r="5.8"/>
+            <circle cx="31.5" cy="33.5" r="5.8"/>
+            <line x1="22.3" y1="33" x2="25.7" y2="33"/>
+          </svg>
+        </div>
+        <h1 id="heading"></h1>
+        <p class="lead" id="lead"></p>
+      </div>
+
+      <div class="grid">
+        <article class="card card-primary">
+          <h2 class="card-title"><span class="card-dot"></span><span id="wontTitle"></span></h2>
+          <ul class="list" id="wontList"></ul>
+        </article>
+        <article class="card card-muted">
+          <h2 class="card-title"><span class="card-dot dim"></span><span id="visibleTitle"></span></h2>
+          <ul class="list" id="visibleList"></ul>
+        </article>
+      </div>
+
+      <div class="pills" id="pills"></div>
+    </section>
+  </main>
+
+<script>
+(() => {
+  const INITIAL = {{INITIAL_STATE}};
+
+  function render(st) {
+    if (!st) return;
+    document.documentElement.lang = st.lang || "ru";
+    document.title = st.title || "";
+    document.getElementById("heading").textContent = st.heading || "";
+    document.getElementById("lead").textContent = st.lead || "";
+    document.getElementById("wontTitle").textContent = st.wont_title || "";
+    document.getElementById("visibleTitle").textContent = st.visible_title || "";
+
+    const fillList = (id, items) => {
+      const ul = document.getElementById(id);
+      ul.textContent = "";
+      for (const item of (items || [])) {
+        const li = document.createElement("li");
+        li.textContent = item;
+        ul.appendChild(li);
+      }
+    };
+    fillList("wontList", st.wont_items);
+    fillList("visibleList", st.visible_items);
+
+    const pills = document.getElementById("pills");
+    pills.textContent = "";
+    for (const p of (st.pills || [])) {
+      const el = document.createElement("span");
+      el.className = "pill" + (p.active ? " active" : "");
+      const dot = document.createElement("span");
+      dot.className = "pill-dot" + (p.accent ? " accent" : "");
+      el.appendChild(dot);
+      el.appendChild(document.createTextNode(p.label || ""));
+      pills.appendChild(el);
+    }
+  }
+
+  window.__violetIncognitoUpdate = render;
+  render(INITIAL);
+})();
+</script>
+</body>
+</html>

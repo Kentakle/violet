@@ -114,6 +114,16 @@ pub struct ExtensionsState {
     aliases: HashMap<String, String>,
     /// Активный язык интерфейса (для выбора локали `_locales/*/messages.json`)
     lang: Lang,
+    /// Расширения отключены, т.к. окно запущено в режиме инкогнито
+    incognito: bool,
+}
+
+fn incognito_disabled_msg(lang: Lang) -> String {
+    lang.pick(
+        "Расширения отключены в режиме инкогнито ради вашей конфиденциальности",
+        "Extensions are disabled in incognito mode to protect your privacy",
+    )
+    .to_string()
 }
 
 impl ExtensionsState {
@@ -129,6 +139,22 @@ impl ExtensionsState {
             paths,
             aliases,
             lang,
+            incognito: false,
+        }
+    }
+
+    pub fn incognito(lang: Lang) -> Self {
+        Self {
+            items: Vec::new(),
+            loading: false,
+            unsupported: Some(incognito_disabled_msg(lang)),
+            picking: false,
+            notice: None,
+            installing: HashSet::new(),
+            paths: HashMap::new(),
+            aliases: HashMap::new(),
+            lang,
+            incognito: true,
         }
     }
 
@@ -138,6 +164,10 @@ impl ExtensionsState {
             return;
         }
         self.lang = lang;
+        if self.incognito {
+            self.unsupported = Some(incognito_disabled_msg(lang));
+            return;
+        }
         for item in &mut self.items {
             if let Some(folder) = item.path.as_deref() {
                 let (version, description) = read_manifest_meta(folder, lang);
@@ -1139,6 +1169,7 @@ mod tests {
             paths: HashMap::new(),
             aliases: HashMap::new(),
             lang: Lang::Ru,
+            incognito: false,
         };
         st.apply_loaded(vec![
             RawExtension { id: "mhjfbmdgcfjbbpaeojofohoefgiehjai".into(), name: "Microsoft Edge PDF Viewer".into(), enabled: true },
@@ -1185,6 +1216,7 @@ mod tests {
             paths: HashMap::new(),
             aliases: HashMap::new(),
             lang: Lang::Ru,
+            incognito: false,
         };
         st.upsert_local(&RawExtension { id: "demo".into(), name: "Demo".into(), enabled: true }, &root);
         assert_eq!(st.items[0].description.as_deref(), Some("Русское описание"));

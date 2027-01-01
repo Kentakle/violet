@@ -290,7 +290,7 @@ struct BlurCache {
 
 // ───────────────────────────── Текст ─────────────────────────────
 
-/// Встроенный векторный шрифт иконок для macOS (покрывает все 67 иконок интерфейса Violet).
+/// Встроенный векторный шрифт иконок для macOS (покрывает все 68 иконок интерфейса Violet).
 #[cfg(not(target_os = "windows"))]
 const VIOLET_ICONS_TTF: &[u8] = include_bytes!("../assets/violet-icons.ttf");
 
@@ -1424,7 +1424,7 @@ mod tests {
         let has_family = db.faces().any(|f| f.families.iter().any(|(n, _)| n == "Violet Icons"));
         assert!(has_family, "Violet Icons font family missing from violet-icons.ttf");
         let mut fs = FontSystem::new_with_locale_and_db("ru-RU".into(), db);
-        for glyph in ["\u{E72B}", "\u{E72A}", "\u{E72C}", "\u{E710}", "\u{E713}", "\u{E72E}", "\u{E81C}", "\u{E896}", "\u{E8D7}", "\u{EA18}", "\u{EA86}", "\u{F012}"] {
+        for glyph in ["\u{E727}", "\u{E72B}", "\u{E72A}", "\u{E72C}", "\u{E710}", "\u{E713}", "\u{E72E}", "\u{E81C}", "\u{E896}", "\u{E8D7}", "\u{EA18}", "\u{EA86}", "\u{F012}"] {
             let mut buf = Buffer::new(&mut fs, Metrics::new(16.0, 20.0));
             buf.set_text(glyph, &Attrs::new().family(Family::Name("Violet Icons")), Shaping::Basic, None);
             buf.shape_until_scroll(&mut fs, false);

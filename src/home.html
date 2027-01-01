@@ -1549,6 +1549,7 @@
       del: "Удалить",
       openFolder: "Открыть папку",
       openAll: "Открыть все вкладки",
+      openIncognito: "Открыть в инкогнито",
       edit: "Редактировать / PIN",
       moveToRoot: "Вынести на главную",
       dropOutsideHint: "Отпустите, чтобы вынести на главную",
@@ -1607,6 +1608,7 @@
       del: "Delete",
       openFolder: "Open folder",
       openAll: "Open all tabs",
+      openIncognito: "Open in incognito",
       edit: "Edit / PIN",
       moveToRoot: "Move to Home",
       dropOutsideHint: "Drop here to move to Home",
@@ -1637,6 +1639,7 @@
     close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
     edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>',
     trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
+    incognito: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M6 11l2.8-5.5L12 6.6l3.2-1.1L18 11"/><line x1="3" y1="11.2" x2="21" y2="11.2"/><circle cx="8.2" cy="16.8" r="2.8"/><circle cx="15.8" cy="16.8" r="2.8"/><line x1="11" y1="16.6" x2="13" y2="16.6"/></svg>',
     ext: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6M10 14L21 3"/></svg>',
     out: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14l-4-4 4-4"/><path d="M5 10h11a4 4 0 0 1 0 8h-1"/></svg>',
     eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>',
@@ -4852,6 +4855,11 @@
           }
         });
       }
+      addSep();
+    } else if (!item.locked) {
+      addEntry(SVG.incognito, t.openIncognito, () => {
+        sendIpc("open_url", { item_id: item.id, folder_id: folderId, incognito: true });
+      });
       addSep();
     }
 

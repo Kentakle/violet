@@ -48,6 +48,7 @@ impl ActionGroup {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Action {
     NewTab,
+    NewIncognito,
     CloseTab,
     ReopenTab,
     NextTab,
@@ -69,11 +70,12 @@ pub enum Action {
 }
 
 impl Action {
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 20;
 
     /// Порядок и подписи для списка в параметрах (внутри своей группы `Action::group`)
     pub const ALL: [Action; Self::COUNT] = [
         Action::NewTab,
+        Action::NewIncognito,
         Action::CloseTab,
         Action::ReopenTab,
         Action::NextTab,
@@ -97,30 +99,32 @@ impl Action {
     pub const fn index(self) -> usize {
         match self {
             Action::NewTab => 0,
-            Action::CloseTab => 1,
-            Action::ReopenTab => 2,
-            Action::NextTab => 3,
-            Action::PrevTab => 4,
-            Action::FocusAddress => 5,
-            Action::Reload => 6,
-            Action::Back => 7,
-            Action::Forward => 8,
-            Action::Settings => 9,
-            Action::History => 10,
-            Action::Downloads => 11,
-            Action::Extensions => 12,
-            Action::Passwords => 13,
-            Action::Cookies => 14,
-            Action::DevTools => 15,
-            Action::InspectElement => 16,
-            Action::DevToolsConsole => 17,
-            Action::ViewSource => 18,
+            Action::NewIncognito => 1,
+            Action::CloseTab => 2,
+            Action::ReopenTab => 3,
+            Action::NextTab => 4,
+            Action::PrevTab => 5,
+            Action::FocusAddress => 6,
+            Action::Reload => 7,
+            Action::Back => 8,
+            Action::Forward => 9,
+            Action::Settings => 10,
+            Action::History => 11,
+            Action::Downloads => 12,
+            Action::Extensions => 13,
+            Action::Passwords => 14,
+            Action::Cookies => 15,
+            Action::DevTools => 16,
+            Action::InspectElement => 17,
+            Action::DevToolsConsole => 18,
+            Action::ViewSource => 19,
         }
     }
 
     pub const fn ini_key(self) -> &'static str {
         match self {
             Action::NewTab => "new_tab",
+            Action::NewIncognito => "new_incognito",
             Action::CloseTab => "close_tab",
             Action::ReopenTab => "reopen_tab",
             Action::NextTab => "next_tab",
@@ -152,7 +156,8 @@ impl Action {
                 ActionGroup::Tabs
             }
             Action::FocusAddress | Action::Reload | Action::Back | Action::Forward => ActionGroup::Navigation,
-            Action::Settings
+            Action::NewIncognito
+            | Action::Settings
             | Action::History
             | Action::Downloads
             | Action::Extensions
@@ -167,6 +172,7 @@ impl Action {
     pub fn title(self, lang: Lang) -> &'static str {
         match self {
             Action::NewTab => lang.pick("Новая вкладка", "New tab"),
+            Action::NewIncognito => lang.pick("Новое окно инкогнито", "New incognito window"),
             Action::CloseTab => lang.pick("Закрыть вкладку", "Close tab"),
             Action::ReopenTab => lang.pick("Вернуть закрытую вкладку", "Reopen closed tab"),
             Action::NextTab => lang.pick("Следующая вкладка", "Next tab"),
@@ -199,6 +205,7 @@ impl Action {
                 | Action::Passwords
                 | Action::Cookies
                 | Action::NewTab
+                | Action::NewIncognito
                 | Action::ReopenTab
                 | Action::DevTools
                 | Action::InspectElement
@@ -211,6 +218,7 @@ impl Action {
     pub const fn default_combos(self) -> &'static [KeyCombo] {
         match self {
             Action::NewTab => const { &[KeyCombo::new(true, false, false, KeyCode::KeyT)] },
+            Action::NewIncognito => const { &[KeyCombo::new(true, true, false, KeyCode::KeyN)] },
             Action::CloseTab => const { &[KeyCombo::new(true, false, false, KeyCode::KeyW)] },
             Action::ReopenTab => const { &[KeyCombo::new(true, true, false, KeyCode::KeyT)] },
             Action::NextTab => const { &[KeyCombo::new(true, false, false, KeyCode::Tab)] },

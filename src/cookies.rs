@@ -261,9 +261,16 @@ pub struct DomainRule {
 }
 
 /// Хранилище правил доменов (`%LOCALAPPDATA%\Violet\cookie_rules.ini`).
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct CookieRules {
     pub entries: Vec<DomainRule>,
+    persist: bool,
+}
+
+impl Default for CookieRules {
+    fn default() -> Self {
+        Self { entries: Vec::new(), persist: false }
+    }
 }
 
 fn rules_path() -> Option<PathBuf> {
@@ -272,10 +279,17 @@ fn rules_path() -> Option<PathBuf> {
 
 impl CookieRules {
     pub fn load() -> Self {
-        let Some(text) = rules_path().and_then(|p| std::fs::read_to_string(p).ok()) else {
-            return Self::default();
+        let mut rules = match rules_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+            Some(text) => Self::parse(&text),
+            None => Self::default(),
         };
-        Self::parse(&text)
+        rules.persist = true;
+        rules
+    }
+
+    /// Эфемерный набор правил в памяти (для режима инкогнито: ничего не читает и не пишет на диск).
+    pub fn ephemeral() -> Self {
+        Self { entries: Vec::new(), persist: false }
     }
 
     pub fn parse(text: &str) -> Self {
@@ -296,6 +310,7 @@ impl CookieRules {
         }
         Self {
             entries: map.into_iter().map(|(domain, policy)| DomainRule { domain, policy }).collect(),
+            persist: false,
         }
     }
 
@@ -311,6 +326,9 @@ impl CookieRules {
     }
 
     pub fn save(&self) {
+        if !self.persist {
+            return;
+        }
         let Some(p) = rules_path() else { return };
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -433,6 +451,20 @@ impl CookieStore {
         Self {
             items: Vec::new(),
             rules: CookieRules::load(),
+            loading: false,
+            busy: false,
+            busy_label: None,
+            unsupported: None,
+            notice: None,
+        }
+    }
+
+    /// Эфемерный менеджер cookie для режима инкогнито: работает с cookie текущего приватного
+    /// сеанса, но не читает и не перезаписывает `cookie_rules.ini`.
+    pub fn ephemeral() -> Self {
+        Self {
+            items: Vec::new(),
+            rules: CookieRules::ephemeral(),
             loading: false,
             busy: false,
             busy_label: None,

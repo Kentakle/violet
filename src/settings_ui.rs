@@ -152,6 +152,8 @@ pub enum Field {
     SaveMemory,
     // Приватность
     TrackingPrevention,
+    OpenIncognito,
+    IncognitoStrictTracking,
     ClearCookiesOnExit,
     ManageCookies,
     SitePermissions,
@@ -187,7 +189,7 @@ pub enum Field {
 
 impl Field {
     #[cfg(test)]
-    const ALL: [Field; 58] = [
+    const ALL: [Field; 60] = [
         Field::Search,
         Field::RestoreTabs,
         Field::Autostart,
@@ -217,6 +219,8 @@ impl Field {
         Field::HomePinBlur,
         Field::SaveMemory,
         Field::TrackingPrevention,
+        Field::OpenIncognito,
+        Field::IncognitoStrictTracking,
         Field::ClearCookiesOnExit,
         Field::ManageCookies,
         Field::SitePermissions,
@@ -788,7 +792,7 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                         },
                     )
                     .with_keywords(
-                        "кнопки панель адресная строка поиск справа история загрузки скачать куки cookie пароли расширения разрешения главная параметры toolbar buttons bar right history downloads cookies passwords extensions permissions home settings",
+                        "кнопки панель адресная строка поиск справа история загрузки скачать куки cookie пароли расширения разрешения инкогнито приватный главная параметры toolbar buttons bar right history downloads cookies passwords extensions permissions incognito private home settings",
                     ),
                 ],
             ),
@@ -1005,6 +1009,39 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                     ),
                 )
                 .with_keywords("куки cookie сторонние трекеры отслеживание tracking third-party")],
+            ),
+            Group::new(
+                lang.pick("Инкогнито", "Incognito"),
+                vec![
+                    Row::new(
+                        lang.pick("Приватное окно", "Private window"),
+                        Some(
+                            lang.pick(
+                                "Отдельное окно без истории и cookie",
+                                "Separate window without history or cookies",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Button(Field::OpenIncognito, lang.pick("Открыть", "Open")),
+                    )
+                    .with_keywords(
+                        "инкогнито приватный режим приватное окно анонимно скрытый incognito private browsing window",
+                    ),
+                    Row::new(
+                        lang.pick("Строгая защита от трекеров", "Strict tracking protection"),
+                        Some(
+                            lang.pick(
+                                "Максимум блокировки в окнах инкогнито",
+                                "Maximum tracker blocking in incognito",
+                            )
+                            .into(),
+                        ),
+                        Ctl::Toggle(Field::IncognitoStrictTracking, s.incognito_strict_tracking),
+                    )
+                    .with_keywords(
+                        "инкогнито приватный трекеры защита строгая отслеживание cookie incognito private strict tracking protection",
+                    ),
+                ],
             ),
             Group::new(
                 lang.pick("Данные сайтов", "Site data"),
@@ -6486,6 +6523,54 @@ mod tests {
             assert!(
                 h_hits.contains(&UiHit::Step(Field::HistoryDisplayLimit, 1)),
                 "HistoryDisplayLimit missing ({lang:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn incognito_settings_are_searchable_clickable_and_unclipped() {
+        let mut fs = gfx::make_font_system();
+        let mut ui = SettingsUi::new();
+        let win = (1280.0, 800.0);
+
+        for lang in Lang::ALL {
+            let s = Settings { lang, ..Settings::default() };
+            for (q, expected) in [
+                (lang.pick("инкогнито", "incognito"), Field::OpenIncognito),
+                (lang.pick("строгая защита", "strict tracking"), Field::IncognitoStrictTracking),
+                (lang.pick("инкогнито", "incognito"), Field::ToolbarButtons),
+            ] {
+                let found = search_groups(q, &s);
+                let fields: Vec<Field> = found.iter().flat_map(|g| &g.rows).filter_map(|r| r.ctl.field()).collect();
+                assert!(fields.contains(&expected), "query {q:?} did not find {expected:?} ({lang:?})");
+            }
+
+            ui.snap_closed();
+            ui.open_section(Section::Privacy, Some(1.0));
+            ui.update(&mut fs, 1.0, 0.016, &s, win);
+            let mut bg = Vec::new();
+            let mut texts = Vec::new();
+            ui.build(&mut bg, &mut texts);
+            for t in &texts {
+                assert!(
+                    t.x + t.label.width() <= t.clip[2] + 1.5,
+                    "text clipped in Privacy Incognito ({lang:?}): {:?}",
+                    t.label.text()
+                );
+            }
+            let mut hits = Vec::new();
+            for y in (160..660).step_by(6) {
+                for x in (480..1040).step_by(8) {
+                    let h = ui.hit((x as f32, y as f32));
+                    if h.clickable() && !hits.contains(&h) {
+                        hits.push(h);
+                    }
+                }
+            }
+            assert!(hits.contains(&UiHit::Button(Field::OpenIncognito)), "OpenIncognito missing ({lang:?})");
+            assert!(
+                hits.contains(&UiHit::Toggle(Field::IncognitoStrictTracking)),
+                "IncognitoStrictTracking missing ({lang:?})"
             );
         }
     }

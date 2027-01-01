@@ -85,6 +85,16 @@ pub const FIELD_BG_FOCUS: Rgba = hex(0x141218);
 /// Фон под страницей (видна, пока страница грузится)
 pub const PAGE_BG: Rgba = hex(0x1A181F);
 
+/// Стелс-палитра окна инкогнито: более глубокий тёмно-индиговый фон и яркий лавандовый акцент
+pub const INCOGNITO_STRIP_BG: Rgba = hex(0x0E0D13);
+pub const INCOGNITO_TOOLBAR_BG: Rgba = hex(0x181622);
+pub const INCOGNITO_TAB_HOVER: Rgba = hex(0x15131E);
+pub const INCOGNITO_FIELD_BG: Rgba = hex(0x110F19);
+pub const INCOGNITO_FIELD_BG_FOCUS: Rgba = hex(0x0C0B13);
+pub const INCOGNITO_PAGE_BG: Rgba = hex(0x111018);
+pub const INCOGNITO_ACCENT: Rgba = hex(0xA992F6);
+pub const INCOGNITO_ACCENT_DIM: Rgba = hex(0x524285);
+
 /// Акцент: нежный фиолетовый
 pub const ACCENT_RGB: u32 = 0x9F8FE0;
 pub const ACCENT: Rgba = hex(ACCENT_RGB);
@@ -137,6 +147,53 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 pub fn page_bg_u8() -> (u8, u8, u8, u8) {
     let c = PAGE_BG;
     ((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, 255)
+}
+
+/// Цвет фона страницы для WebView в окне инкогнито
+pub fn incognito_page_bg_u8() -> (u8, u8, u8, u8) {
+    let c = INCOGNITO_PAGE_BG;
+    ((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, 255)
+}
+
+/// Палитра «хрома» окна (обычный режим или стелс-палитра инкогнито).
+#[derive(Clone, Copy)]
+pub struct ChromePalette {
+    pub strip_bg: Rgba,
+    pub toolbar_bg: Rgba,
+    pub tab_hover: Rgba,
+    pub field_bg: Rgba,
+    pub field_bg_focus: Rgba,
+    pub page_bg: Rgba,
+    pub accent: Rgba,
+    pub accent_dim: Rgba,
+}
+
+impl ChromePalette {
+    pub const fn for_mode(incognito: bool) -> Self {
+        if incognito {
+            Self {
+                strip_bg: INCOGNITO_STRIP_BG,
+                toolbar_bg: INCOGNITO_TOOLBAR_BG,
+                tab_hover: INCOGNITO_TAB_HOVER,
+                field_bg: INCOGNITO_FIELD_BG,
+                field_bg_focus: INCOGNITO_FIELD_BG_FOCUS,
+                page_bg: INCOGNITO_PAGE_BG,
+                accent: INCOGNITO_ACCENT,
+                accent_dim: INCOGNITO_ACCENT_DIM,
+            }
+        } else {
+            Self {
+                strip_bg: STRIP_BG,
+                toolbar_bg: TOOLBAR_BG,
+                tab_hover: TAB_HOVER,
+                field_bg: FIELD_BG,
+                field_bg_focus: FIELD_BG_FOCUS,
+                page_bg: PAGE_BG,
+                accent: ACCENT,
+                accent_dim: ACCENT_DIM,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
