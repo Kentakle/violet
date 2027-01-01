@@ -2960,10 +2960,11 @@ fn make_part_path(target: &Path) -> PathBuf {
 }
 
 fn file_name_from_path_or_url(path: &Path, url: &str) -> String {
-    if let Some(n) = path.file_name().and_then(|s| s.to_str())
-        && !n.trim().is_empty()
-    {
-        return n.to_string();
+    if let Some(n) = path.file_name().and_then(|s| s.to_str()) {
+        let base = n.rsplit(['/', '\\']).next().unwrap_or(n).trim();
+        if !base.is_empty() {
+            return base.to_string();
+        }
     }
     filename_from_url(url)
 }

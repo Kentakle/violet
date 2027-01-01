@@ -5593,7 +5593,10 @@ mod tests {
             assert!(hits.contains(&UiHit::HotkeySlot(Action::CloseTab, None)));
 
             // Поиск находит изменённое сочетание как с пробелами, так и слитно
-            for q in ["ctrl + n", "ctrl+n"] {
+            let mod_key = crate::hotkeys::primary_mod_label().to_ascii_lowercase();
+            let q_spaced = format!("{mod_key} + n");
+            let q_compact = format!("{mod_key}+n");
+            for q in [q_spaced.as_str(), q_compact.as_str()] {
                 let found = search_groups(q, &s);
                 assert!(
                     found
