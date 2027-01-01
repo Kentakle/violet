@@ -47,6 +47,9 @@ const TAB_DRAG_THRESHOLD: f32 = 4.0;
 const TAB_SWAP_OVERLAP: f32 = 0.55;
 /// Доля ширины плитки вкладки для верхней центральной линии подсветки угасания
 pub const TAB_TRACE_WIDTH_FRAC: f32 = 0.95;
+/// Максимум символов URL в неактивной адресной строке (с запасом шире 8K-экрана,
+/// чтобы URL длиной в несколько килобайт не перегружали шейпинг текста и атлас глифов).
+const UNFOCUSED_URL_MAX_CHARS: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Btn {
@@ -141,6 +144,17 @@ impl R {
     fn px(&self, s: f32) -> [f32; 4] {
         [self.x * s, self.y * s, self.w * s, self.h * s]
     }
+}
+
+/// Единожды рассчитанная геометрия элементов адресной строки и прилегающих плашек
+/// (чтобы `hit()` и `build()` не пересчитывали их по 6–7 раз на каждый `CursorMoved`).
+#[derive(Clone, Copy)]
+struct ToolbarLayout {
+    incognito: Option<(R, bool)>,
+    save_prompt: Option<(R, R)>,
+    download_pill: Option<R>,
+    field: R,
+    site_info: R,
 }
 
 /// Состояние первичного показа вкладки: пока внутренние окна WebView2
@@ -670,6 +684,9 @@ pub struct Browser {
     strip_busy: bool,
     /// Идут конечные анимации интерфейса (без учёта бесконечного блика загрузки страницы)
     ui_busy: bool,
+    /// Приостанавливать фоновые циклические эффекты (блик загрузки/индикатор) под размытым модальным окном,
+    /// чтобы не пересобирать пирамиду размытия на GPU на каждом кадре
+    pub freeze_ambient: bool,
     // Иконки
     ic_back: Label,
     ic_fwd: Label,
@@ -739,6 +756,14 @@ pub fn is_home(url: &str) -> bool {
     url.is_empty() || url.starts_with("about:") || url.starts_with("data:")
 }
 
+/// Ограничивает длину отображаемого URL в неактивной адресной строке без выделений памяти.
+fn clip_unfocused_url(url: &str) -> &str {
+    match url.char_indices().nth(UNFOCUSED_URL_MAX_CHARS) {
+        Some((byte_idx, _)) => &url[..byte_idx],
+        None => url,
+    }
+}
+
 impl Browser {
     pub fn new(fs: &mut FontSystem, scale: f32) -> Self {
         let s = scale;
@@ -784,6 +809,7 @@ impl Browser {
             load_vis: Anim::new(0.0, 8.0),
             strip_busy: false,
             ui_busy: false,
+            freeze_ambient: false,
             ic_back: Label::icon(fs, 14.0, "\u{E72B}", s),
             ic_fwd: Label::icon(fs, 14.0, "\u{E72A}", s),
             ic_reload: Label::icon(fs, 13.0, "\u{E72C}", s),
@@ -1351,31 +1377,94 @@ impl Browser {
         }
     }
 
+    /// Рассчитывает геометрию всех элементов правой части тулбара и адресной строки за один проход.
+    fn toolbar_layout(&self) -> ToolbarLayout {
+        let toolbar_limit = self.toolbar_left_edge();
+        let pill_h = 28.0;
+        let pill_y = STRIP_H + (TOOLBAR_H - pill_h) * 0.5;
+
+        let incognito = if !self.incognito {
+            None
+        } else {
+            let max_avail = (toolbar_limit - FIELD_X - 110.0).max(0.0);
+            if max_avail < 30.0 {
+                None
+            } else {
+                let label_w = if self.incognito_text.is_empty() {
+                    0.0
+                } else {
+                    self.incognito_label.width() / self.scale
+                };
+                let full_w = 26.0 + label_w + 10.0;
+                if label_w > 1.0 && full_w <= max_avail && self.size.0 >= 620.0 {
+                    Some((R { x: toolbar_limit - full_w, y: pill_y, w: full_w, h: pill_h }, true))
+                } else {
+                    let w = 30.0;
+                    Some((R { x: toolbar_limit - w, y: pill_y, w, h: pill_h }, false))
+                }
+            }
+        };
+
+        let right_limit = match incognito {
+            Some((r, _)) => r.x - 6.0,
+            None => toolbar_limit,
+        };
+
+        let save_prompt = self.save_prompt_text.as_ref().and_then(|_| {
+            let dismiss_w = 24.0;
+            let label_w = (self.save_prompt_label.width() / self.scale).clamp(64.0, 210.0);
+            let accept_w = label_w + 20.0;
+            let total_w = accept_w + dismiss_w + 2.0;
+            let max_avail = (right_limit - FIELD_X - 140.0).max(0.0);
+            if total_w > max_avail {
+                return None;
+            }
+            let x0 = right_limit - total_w;
+            Some((
+                R { x: x0, y: pill_y, w: accept_w, h: pill_h },
+                R { x: x0 + accept_w + 2.0, y: pill_y, w: dismiss_w, h: pill_h },
+            ))
+        });
+
+        let download_pill = if self.toolbar_buttons.contains(&ToolbarButton::Downloads)
+            || self.save_prompt_text.is_some()
+        {
+            None
+        } else {
+            self.download_pill_text.as_ref().and_then(|_| {
+                let label_w = (self.download_pill_label.width() / self.scale).clamp(32.0, 120.0);
+                let w = 26.0 + label_w + 10.0;
+                let max_avail = (right_limit - FIELD_X - 140.0).max(0.0);
+                if w > max_avail {
+                    return None;
+                }
+                Some(R { x: right_limit - w, y: pill_y, w, h: pill_h })
+            })
+        };
+
+        let field_h = 32.0;
+        let field_right = match save_prompt {
+            Some((acc, _)) => acc.x - 6.0,
+            None => match download_pill {
+                Some(dp) => dp.x - 6.0,
+                None => right_limit,
+            },
+        };
+        let field = R {
+            x: FIELD_X,
+            y: STRIP_H + (TOOLBAR_H - field_h) * 0.5,
+            w: (field_right - FIELD_X).max(80.0),
+            h: field_h,
+        };
+        let site_info = R { x: field.x + 4.0, y: field.y + 4.0, w: 26.0, h: field.h - 8.0 };
+
+        ToolbarLayout { incognito, save_prompt, download_pill, field, site_info }
+    }
+
     /// Значок «Инкогнито» справа от адресной строки (только в окне инкогнито).
     /// Возвращает `(прямоугольник, показывать_ли_текст)`.
     fn incognito_badge_rect(&self) -> Option<(R, bool)> {
-        if !self.incognito {
-            return None;
-        }
-        let limit = self.toolbar_left_edge();
-        let h = 28.0;
-        let y = STRIP_H + (TOOLBAR_H - h) * 0.5;
-        let max_avail = (limit - FIELD_X - 110.0).max(0.0);
-        if max_avail < 30.0 {
-            return None;
-        }
-        let label_w = if self.incognito_text.is_empty() {
-            0.0
-        } else {
-            self.incognito_label.width() / self.scale
-        };
-        let full_w = 26.0 + label_w + 10.0;
-        if label_w > 1.0 && full_w <= max_avail && self.size.0 >= 620.0 {
-            Some((R { x: limit - full_w, y, w: full_w, h }, true))
-        } else {
-            let w = 30.0;
-            Some((R { x: limit - w, y, w, h }, false))
-        }
+        self.toolbar_layout().incognito
     }
 
     /// Точка привязки карточки статуса инкогнито (правый нижний угол значка).
@@ -1387,72 +1476,29 @@ impl Browser {
         }
     }
 
-    /// Правый край области адресной строки (и плашки сохранения пароля / пилюли загрузки)
-    fn right_area_limit(&self) -> f32 {
-        match self.incognito_badge_rect() {
-            Some((r, _)) => r.x - 6.0,
-            None => self.toolbar_left_edge(),
-        }
-    }
-
+    #[cfg(test)]
     fn save_prompt_rects(&self) -> Option<(R, R)> {
-        self.save_prompt_text.as_ref()?;
-        let limit = self.right_area_limit();
-        let h = 28.0;
-        let y = STRIP_H + (TOOLBAR_H - h) * 0.5;
-        let dismiss_w = 24.0;
-        let label_w = (self.save_prompt_label.width() / self.scale).clamp(64.0, 210.0);
-        let accept_w = label_w + 20.0;
-        let total_w = accept_w + dismiss_w + 2.0;
-        let max_avail = (limit - FIELD_X - 140.0).max(0.0);
-        if total_w > max_avail {
-            return None;
-        }
-        let x0 = limit - total_w;
-        Some((
-            R { x: x0, y, w: accept_w, h },
-            R { x: x0 + accept_w + 2.0, y, w: dismiss_w, h },
-        ))
+        self.toolbar_layout().save_prompt
     }
 
+    #[cfg(test)]
     fn download_pill_rect(&self) -> Option<R> {
-        if self.toolbar_buttons.contains(&ToolbarButton::Downloads) || self.save_prompt_text.is_some() {
-            return None;
-        }
-        self.download_pill_text.as_ref()?;
-        let limit = self.right_area_limit();
-        let h = 28.0;
-        let y = STRIP_H + (TOOLBAR_H - h) * 0.5;
-        let label_w = (self.download_pill_label.width() / self.scale).clamp(32.0, 120.0);
-        let w = 26.0 + label_w + 10.0;
-        let max_avail = (limit - FIELD_X - 140.0).max(0.0);
-        if w > max_avail {
-            return None;
-        }
-        Some(R { x: limit - w, y, w, h })
+        self.toolbar_layout().download_pill
     }
 
     fn field_rect(&self) -> R {
-        let h = 32.0;
-        let right = match self.save_prompt_rects() {
-            Some((acc, _)) => acc.x - 6.0,
-            None => match self.download_pill_rect() {
-                Some(dp) => dp.x - 6.0,
-                None => self.right_area_limit(),
-            },
-        };
-        R { x: FIELD_X, y: STRIP_H + (TOOLBAR_H - h) * 0.5, w: (right - FIELD_X).max(80.0), h }
+        self.toolbar_layout().field
     }
 
     /// Кнопка сведений о странице (замок/предупреждение/инфо) в левой части адресной строки.
+    #[cfg(test)]
     fn site_info_rect(&self) -> R {
-        let fr = self.field_rect();
-        R { x: fr.x + 4.0, y: fr.y + 4.0, w: 26.0, h: fr.h - 8.0 }
+        self.toolbar_layout().site_info
     }
 
     /// Левый край текста внутри адресной строки (после кнопки сведений о странице).
     fn field_text_left(&self) -> f32 {
-        self.field_rect().x + 36.0
+        FIELD_X + 36.0
     }
 
     /// Точка привязки всплывающего окна «Сведения о странице» (x, y в логических пикселях).
@@ -1536,40 +1582,52 @@ impl Browser {
                 return Hit::Resize(d);
             }
         }
-        for b in ALL_BTNS {
+        if p.1 >= STRIP_H && p.1 < TOP_H {
+            for b in [Btn::Back, Btn::Forward, Btn::Reload] {
+                if self.btn_rect(b).contains(p) {
+                    return Hit::Button(b);
+                }
+            }
+            for (pos, &tb) in self.toolbar_buttons.iter().enumerate() {
+                if self.toolbar_btn_rect(pos).contains(p) {
+                    return Hit::ToolbarButton(tb);
+                }
+            }
+            let tl = self.toolbar_layout();
+            if let Some((ir, _)) = tl.incognito
+                && ir.contains(p)
+            {
+                return Hit::IncognitoBadge;
+            }
+            if let Some((acc, dis)) = tl.save_prompt {
+                if acc.contains(p) {
+                    return Hit::SavePromptAccept;
+                }
+                if dis.contains(p) {
+                    return Hit::SavePromptDismiss;
+                }
+            }
+            if let Some(dp) = tl.download_pill
+                && dp.contains(p)
+            {
+                return Hit::DownloadPill;
+            }
+            if tl.site_info.contains(p) {
+                return Hit::SiteInfo;
+            }
+            if tl.field.contains(p) {
+                return Hit::Address;
+            }
+            return Hit::Nothing;
+        }
+        if p.1 >= TOP_H {
+            return Hit::Nothing;
+        }
+        for b in [Btn::NewTab, Btn::Min, Btn::Max, Btn::Close] {
             let r = if b == Btn::NewTab { self.new_tab_hit_rect() } else { self.btn_rect(b) };
             if r.contains(p) {
                 return Hit::Button(b);
             }
-        }
-        for (pos, &tb) in self.toolbar_buttons.iter().enumerate() {
-            if self.toolbar_btn_rect(pos).contains(p) {
-                return Hit::ToolbarButton(tb);
-            }
-        }
-        if let Some((ir, _)) = self.incognito_badge_rect()
-            && ir.contains(p)
-        {
-            return Hit::IncognitoBadge;
-        }
-        if let Some((acc, dis)) = self.save_prompt_rects() {
-            if acc.contains(p) {
-                return Hit::SavePromptAccept;
-            }
-            if dis.contains(p) {
-                return Hit::SavePromptDismiss;
-            }
-        }
-        if let Some(dp) = self.download_pill_rect()
-            && dp.contains(p)
-        {
-            return Hit::DownloadPill;
-        }
-        if self.site_info_rect().contains(p) {
-            return Hit::SiteInfo;
-        }
-        if self.field_rect().contains(p) {
-            return Hit::Address;
         }
         if let Some(fid) = self.floating_tab
             && let Some((i, t)) = self.tabs.iter().filter(|t| !t.closing).enumerate().find(|(_, t)| t.id == fid)
@@ -1598,6 +1656,38 @@ impl Browser {
 
     fn close_visible(&self, t: &Tab) -> bool {
         !t.closing && (t.width.value > 72.0 || (t.id == self.active && t.width.value > 32.0))
+    }
+
+    /// Сбрасывает кратковременные hover/press-анимации панели перед открытием модального меню,
+    /// чтобы их догорание не перестраивало GPU-пирамиду размытия на каждом кадре.
+    pub fn snap_transient_hover(&mut self) {
+        self.hover = Hit::Nothing;
+        self.pressed = None;
+        self.middle_pressed = None;
+        self.field.hover.snap(0.0);
+        self.site_info_hover.snap(0.0);
+        self.site_info_press.snap(0.0);
+        self.incognito_hover.snap(0.0);
+        self.incognito_press.snap(0.0);
+        self.save_prompt_hover.snap(0.0);
+        self.save_dismiss_hover.snap(0.0);
+        self.download_pill_hover.snap(0.0);
+        for a in &mut self.btn_hover {
+            a.snap(0.0);
+        }
+        for a in &mut self.btn_press {
+            a.snap(0.0);
+        }
+        for a in &mut self.tb_hover {
+            a.snap(0.0);
+        }
+        for a in &mut self.tb_press {
+            a.snap(0.0);
+        }
+        for t in &mut self.tabs {
+            t.hover.snap(0.0);
+            t.close_hover.snap(0.0);
+        }
     }
 
     // ─────────── Анимации ───────────
@@ -1748,7 +1838,7 @@ impl Browser {
         busy |= self.save_dismiss_hover.step(dt);
         busy |= self.download_pill_hover.step(dt);
 
-        if self.downloads_in_progress > 0 && self.downloads_progress.is_none() {
+        if !self.freeze_ambient && self.downloads_in_progress > 0 && self.downloads_progress.is_none() {
             self.download_indeterminate = (self.download_indeterminate + dt * 0.9).fract();
             busy = true;
         }
@@ -1761,7 +1851,9 @@ impl Browser {
         self.strip_busy = strip_busy;
         self.ui_busy = busy;
 
-        busy |= self.load_vis.value > 0.001; // полоса загрузки бежит непрерывно
+        if !self.freeze_ambient {
+            busy |= self.load_vis.value > 0.001; // полоса загрузки бежит непрерывно
+        }
 
         busy
     }
@@ -1822,33 +1914,38 @@ impl Browser {
         busy
     }
 
-    /// Обновляет текст адресной строки (вне фокуса — адрес активной вкладки)
+    /// Обновляет текст адресной строки (вне фокуса — адрес активной вкладки).
+    /// Без выделений памяти и с безопасным ограничением длины неактивного URL.
     pub fn sync_field_label(&mut self, fs: &mut FontSystem) {
         let s = self.scale;
-        let text: String = if self.field.focused {
-            self.field.text.clone()
-        } else {
-            match self.active_tab() {
-                Some(t) if !is_home(&t.url) => display_url(&t.url).to_string(),
-                _ => String::new(),
-            }
-        };
-        self.field.label.set(fs, &text, s);
-        // Горизонтальная прокрутка, чтобы курсор был виден
         let fr = self.field_rect();
         let text_left = self.field_text_left();
-        let inner = (fr.x + fr.w - FIELD_PAD - text_left).max(16.0) * s;
-        if self.field.focused {
-            let cx = self.field.label.caret_x(self.field.cursor);
-            if cx - self.field.scroll > inner {
-                self.field.scroll = cx - inner;
-            } else if cx < self.field.scroll {
-                self.field.scroll = cx;
-            }
-            let max_scroll = (self.field.label.width() - inner).max(0.0);
-            self.field.scroll = self.field.scroll.clamp(0.0, max_scroll);
+        let active_id = self.active;
+        let tabs = &self.tabs;
+        let field = &mut self.field;
+        if field.focused {
+            field.label.set(fs, &field.text, s);
         } else {
-            self.field.scroll = 0.0;
+            let display = tabs
+                .iter()
+                .find(|t| t.id == active_id)
+                .filter(|t| !is_home(&t.url))
+                .map_or("", |t| clip_unfocused_url(display_url(&t.url)));
+            field.label.set(fs, display, s);
+        }
+        // Горизонтальная прокрутка, чтобы курсор был виден
+        let inner = (fr.x + fr.w - FIELD_PAD - text_left).max(16.0) * s;
+        if field.focused {
+            let cx = field.label.caret_x(field.cursor);
+            if cx - field.scroll > inner {
+                field.scroll = cx - inner;
+            } else if cx < field.scroll {
+                field.scroll = cx;
+            }
+            let max_scroll = (field.label.width() - inner).max(0.0);
+            field.scroll = field.scroll.clamp(0.0, max_scroll);
+        } else {
+            field.scroll = 0.0;
         }
     }
 
@@ -1879,10 +1976,20 @@ impl Browser {
         let (w, h) = self.size;
         let pal = self.chrome_palette();
 
-        // Панель инструментов (и рамка вокруг страницы)
-        bg.push(Quad::new(R { x: 0.0, y: STRIP_H, w, h: h - STRIP_H }.px(s), pal.toolbar_bg, 0.0));
-        // Подложка области страницы (видна, пока новая вкладка WebView2 встаёт в размер)
+        // Панель инструментов (без лишней перезаливки области под WebView2) и тонкая рамка вокруг страницы
+        bg.push(Quad::new(R { x: 0.0, y: STRIP_H, w, h: TOOLBAR_H }.px(s), pal.toolbar_bg, 0.0));
         let (px, py, pw, ph) = self.page_rect();
+        if !self.maximized {
+            let side_h = (h - TOP_H).max(0.0);
+            if side_h > 0.0 {
+                bg.push(Quad::new(R { x: 0.0, y: TOP_H, w: PAD, h: side_h }.px(s), pal.toolbar_bg, 0.0));
+                bg.push(Quad::new(R { x: (w - PAD).max(0.0), y: TOP_H, w: PAD, h: side_h }.px(s), pal.toolbar_bg, 0.0));
+            }
+            if pw > 0.0 {
+                bg.push(Quad::new(R { x: px, y: (h - PAD).max(TOP_H), w: pw, h: PAD }.px(s), pal.toolbar_bg, 0.0));
+            }
+        }
+        // Подложка области страницы (видна, пока новая вкладка WebView2 встаёт в размер)
         bg.push(Quad::new(R { x: px, y: py, w: pw, h: ph }.px(s), pal.page_bg, 0.0));
 
         // Вкладки: перетаскиваемую (или доезжающую в слот) рисуем отдельным слоем поверх остальных
@@ -2041,8 +2148,10 @@ impl Browser {
             }
         }
 
+        let tl = self.toolbar_layout();
+
         // Компактная пилюля прогресса загрузки (когда кнопка «Загрузки» не закреплена на панели)
-        if let Some(dp) = self.download_pill_rect() {
+        if let Some(dp) = tl.download_pill {
             let hv = self.download_pill_hover.value;
             let active = self.downloads_active > 0;
             let paused = active && self.downloads_in_progress == 0;
@@ -2088,7 +2197,7 @@ impl Browser {
         }
 
         // Нативная плашка «Сохранить / Обновить пароль» в панели инструментов
-        if let Some((acc, dis)) = self.save_prompt_rects() {
+        if let Some((acc, dis)) = tl.save_prompt {
             let ahv = self.save_prompt_hover.value;
             let abg = mix(with_alpha(theme::ACCENT_DIM, 0.58), with_alpha(theme::ACCENT_DIM, 0.92), ahv);
             let abrd = mix(with_alpha(theme::ACCENT, 0.42), with_alpha(theme::ACCENT, 0.80), ahv);
@@ -2110,7 +2219,7 @@ impl Browser {
         }
 
         // Значок «Инкогнито» справа от адресной строки
-        if let Some((ir, show_text)) = self.incognito_badge_rect() {
+        if let Some((ir, show_text)) = tl.incognito {
             let hv = self.incognito_hover.value;
             let pr = self.incognito_press.value;
             let open_boost = if self.incognito_info_open { 1.0 } else { 0.0 };
@@ -2141,7 +2250,7 @@ impl Browser {
 
         // Адресная строка
         let f = &self.field;
-        let fr = self.field_rect();
+        let fr = tl.field;
         let fbg = mix(mix(pal.field_bg, pal.tab_hover, f.hover.value * 0.5), pal.field_bg_focus, f.focus.value);
         let idle_border = if self.incognito { with_alpha(pal.accent_dim, 0.38) } else { with_alpha(pal.accent_dim, 0.0) };
         let border = mix(idle_border, pal.accent_dim, f.focus.value);
@@ -2149,7 +2258,7 @@ impl Browser {
 
         // Кнопка сведений о странице (замок / предупреждение / инфо) внутри адресной строки слева
         {
-            let sr = self.site_info_rect();
+            let sr = tl.site_info;
             let hv = self.site_info_hover.value;
             let pr = self.site_info_press.value;
             if self.site_perm_pending {
@@ -2221,7 +2330,7 @@ impl Browser {
 
         // Полоса загрузки: мягкий бегущий блик по нижнему краю панели
         let lv = self.load_vis.value;
-        if lv > 0.001 {
+        if lv > 0.001 && !self.freeze_ambient {
             let (px, _, pw, _) = self.page_rect();
             let y = TOP_H - 2.0;
             let seg = pw * 0.35;
@@ -3573,5 +3682,47 @@ mod tests {
         let (narrow_r, show_text_narrow) = b.incognito_badge_rect().expect("narrow badge rect");
         assert!(!show_text_narrow);
         assert_eq!(b.hit((narrow_r.x + narrow_r.w * 0.5, narrow_r.y + narrow_r.h * 0.5)), Hit::IncognitoBadge);
+    }
+
+    #[test]
+    fn unfocused_url_clip_non_overlapping_chrome_and_hover_snap() {
+        // Короткий URL не обрезается, длинный кириллический — безопасно обрезается по границе UTF-8
+        assert_eq!(clip_unfocused_url("example.com/search?q=violet"), "example.com/search?q=violet");
+        let long_cyrillic = "пример.рф/".to_string() + &"абвгдеёж".repeat(200);
+        let clipped = clip_unfocused_url(&long_cyrillic);
+        assert_eq!(clipped.chars().count(), UNFOCUSED_URL_MAX_CHARS);
+        assert!(long_cyrillic.starts_with(clipped));
+
+        let mut fs = crate::gfx::make_font_system();
+        let mut b = Browser::new(&mut fs, 1.0);
+        b.size = (1280.0, 800.0);
+        b.maximized = false;
+
+        // В неразвёрнутом окне фон тулбара не перекрывает область страницы (нет двойной полноэкранной заливки)
+        let (mut bg, mut fg, mut texts, mut fbg, mut ffg, mut ftexts) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        b.build(0.0, &mut bg, &mut fg, &mut texts, &mut fbg, &mut ffg, &mut ftexts);
+        let (px, py, pw, ph) = b.page_rect();
+        for q in &bg {
+            if q.color0 == theme::TOOLBAR_BG {
+                let overlap_x = q.rect[0] < px + pw && q.rect[0] + q.rect[2] > px;
+                let overlap_y = q.rect[1] < py + ph && q.rect[1] + q.rect[3] > py;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "toolbar quad {:?} should not overdraw page_rect {:?}",
+                    q.rect,
+                    [px, py, pw, ph]
+                );
+            }
+        }
+
+        // Наведение на адресную строку запускает hover-анимацию, а snap_transient_hover мгновенно гасит её
+        b.hover = Hit::Address;
+        assert!(b.step(0.016));
+        assert!(b.field.hover.value > 0.0);
+        b.snap_transient_hover();
+        assert_eq!(b.hover, Hit::Nothing);
+        assert_eq!(b.field.hover.value, 0.0);
+        assert!(!b.step(0.016));
     }
 }

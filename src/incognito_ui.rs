@@ -2,15 +2,17 @@
 //! справа от адресной строки, показывает число открытых приватных вкладок, активные
 //! меры приватности и кнопки «Новое окно инкогнито» / «Закрыть инкогнито».
 
+use std::collections::HashMap;
+
 use glyphon::FontSystem;
 
 use crate::anim::{Anim, FAST, Spring};
-use crate::gfx::{Label, Quad, Text};
+use crate::gfx::{Quad, Text};
 use crate::hotkeys::{self, Action};
 use crate::i18n::Lang;
 use crate::panel::{
-    Anchor, BR, El, Font, HIDDEN, ICON_CLEAR, Lay, Place, Q, R, Rule, SHOW_OMEGA, TL, anim_id,
-    contains,
+    Anchor, BR, El, Font, HIDDEN, ICON_CLEAR, LabelCache, Lay, Place, Q, R, Rule, SHOW_OMEGA, TL,
+    anim_id, contains,
 };
 use crate::settings::TrackingPrevention;
 use crate::theme::{self, Rgba, mix, with_alpha};
@@ -62,8 +64,8 @@ pub struct IncognitoUi {
     show: Spring,
     pub hover: IncognitoHit,
     pub pressed: Option<IncognitoHit>,
-    labels: Vec<(String, f32, Font, Label)>,
-    anims: Vec<(u64, Anim)>,
+    labels: LabelCache,
+    anims: HashMap<u64, Anim>,
     els: Vec<El<IncognitoHit>>,
     anchors: Vec<Anchor>,
     busy: bool,
@@ -78,8 +80,8 @@ impl IncognitoUi {
             show: Spring::new(0.0, SHOW_OMEGA).with_eps(0.003),
             hover: IncognitoHit::None,
             pressed: None,
-            labels: Vec::new(),
-            anims: Vec::new(),
+            labels: LabelCache::new(),
+            anims: HashMap::new(),
             els: Vec::new(),
             anchors: Vec::new(),
             busy: false,
@@ -181,21 +183,7 @@ impl IncognitoUi {
     }
 
     fn label_of(&mut self, fs: &mut FontSystem, text: &str, size: f32, font: Font) -> usize {
-        let scale = self.scale;
-        let i = match self.labels.iter().position(|(t, s, f, _)| t == text && *s == size && *f == font) {
-            Some(i) => i,
-            None => {
-                let l = match font {
-                    Font::Normal => Label::new(fs, size),
-                    Font::Bold => Label::bold(fs, size),
-                    Font::Icon => Label::icon(fs, size, text, scale),
-                };
-                self.labels.push((text.to_string(), size, font, l));
-                self.labels.len() - 1
-            }
-        };
-        self.labels[i].3.set(fs, text, scale);
-        i
+        self.labels.get_or_insert(fs, text, size, font, self.scale)
     }
 
     fn label(&mut self, fs: &mut FontSystem, text: &str, size: f32, bold: bool) -> usize {
@@ -203,7 +191,7 @@ impl IncognitoUi {
     }
 
     fn text_w(&self, idx: usize) -> f32 {
-        self.labels[idx].3.width() / self.scale
+        self.labels.get(idx).width() / self.scale
     }
 
     fn fit_label(&mut self, fs: &mut FontSystem, text: &str, size: f32, bold: bool, max_w: f32) -> usize {
@@ -228,14 +216,7 @@ impl IncognitoUi {
     }
 
     fn anim(&mut self, id: u64, target: f32, rate: f32, dt: f32) -> f32 {
-        let i = match self.anims.iter().position(|(k, _)| *k == id) {
-            Some(i) => i,
-            None => {
-                self.anims.push((id, Anim::new(target, rate)));
-                self.anims.len() - 1
-            }
-        };
-        let a = &mut self.anims[i].1;
+        let a = self.anims.entry(id).or_insert_with(|| Anim::new(target, rate));
         a.set(target);
         self.busy |= a.step(dt);
         a.value
@@ -532,7 +513,7 @@ impl IncognitoUi {
                     bg.push(quad);
                 }
                 El::Text { label, at, p, ax, clip, c } => {
-                    let l = &self.labels[*label].3;
+                    let l = self.labels.get(*label);
                     let (a, pa) = (an[*at], ph[*at]);
                     let x = pa.0 + ((p.0 - a.x) * s).round() - (ax * l.width()).round();
                     let cy = pa.1 + ((p.1 - a.y) * s).round();

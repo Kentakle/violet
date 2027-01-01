@@ -305,12 +305,16 @@ struct State {
     tab_drag_captured: bool,
     scale: f32,
     cursor: (f32, f32),
+    cursor_icon: CursorIcon,
     mods: ModifiersState,
     last_frame: Instant,
     /// Период обновления монитора, с
     frame_dt: f32,
     /// Монитор, для которого посчитан `frame_dt`
     monitor: Option<MonitorHandle>,
+    /// Фоновый VSync-таймер для `PresentMode::Mailbox` (не блокирует главный Win32/WebView2-поток)
+    #[cfg(target_os = "windows")]
+    vsync: Option<VsyncPacer>,
     /// Время анимаций: целые периоды обновления экрана, по кадру за период (см. frame)
     clock: f64,
     shown: bool,
@@ -443,6 +447,8 @@ impl ApplicationHandler<UserEvent> for App {
         };
         let monitor = window.current_monitor();
         let frame_dt = refresh_period(monitor.as_ref());
+        #[cfg(target_os = "windows")]
+        let vsync = gfx.needs_vsync_pacing().then(|| VsyncPacer::new(window.clone(), frame_dt));
 
         let lang = settings.lang;
         let (speed_dial, favicons, history, downloads, extensions, cookies, site_perms) = if incognito {
@@ -533,10 +539,13 @@ impl ApplicationHandler<UserEvent> for App {
             tab_drag_captured: false,
             scale,
             cursor: (0.0, 0.0),
+            cursor_icon: CursorIcon::Default,
             mods: ModifiersState::empty(),
             last_frame: Instant::now(),
             frame_dt,
             monitor,
+            #[cfg(target_os = "windows")]
+            vsync,
             clock: 0.0,
             shown: false,
             reveal_at: Some(Instant::now() + Duration::from_millis(1500)), // запасной таймер
@@ -637,14 +646,18 @@ impl ApplicationHandler<UserEvent> for App {
             st.check_password_timers();
             st.history.check_auto_save();
             st.downloads.check_auto_save();
+            let mut need_redraw = false;
             if st.downloads.expire_recent_completed() {
                 st.sync_downloads_indicator();
+                need_redraw = true;
             }
             st.check_exit_cleanup();
             st.check_page_capture_timer();
             st.check_source_snap_timers();
-            // Таймер мигания курсора
-            st.window.request_redraw();
+            // Таймер мигания курсора в адресной строке (остальные проверки сами запрашивают кадр при изменениях)
+            if need_redraw || st.browser.field.focused {
+                st.window.request_redraw();
+            }
         }
     }
 
@@ -908,7 +921,7 @@ impl ApplicationHandler<UserEvent> for App {
                         let was_active = st.browser.is_dragging_tab();
                         if st.browser.update_tab_drag(st.cursor.0) {
                             if !was_active && st.browser.is_dragging_tab() {
-                                st.window.set_cursor(CursorIcon::Default);
+                                st.set_cursor(CursorIcon::Default);
                                 if let Some(t) = st.browser.active_tab() {
                                     let _ = t.webview.focus_parent();
                                 }
@@ -944,20 +957,50 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 impl State {
+    fn set_cursor(&mut self, icon: CursorIcon) {
+        if self.cursor_icon != icon {
+            self.cursor_icon = icon;
+            self.window.set_cursor(icon);
+        }
+    }
+
+    fn schedule_next_frame(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(vsync) = &self.vsync {
+            vsync.schedule();
+            return;
+        }
+        self.window.request_redraw();
+    }
+
+    fn cancel_next_frame(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(vsync) = &self.vsync {
+            vsync.cancel();
+        }
+    }
+
     fn frame(&mut self) {
         let now = Instant::now();
         let gap = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
-        // С вертикальной синхронизацией (Fifo) каждый кадр держится на экране целое число
-        // обновлений монитора — значит, и анимации шагаем целыми периодами. Часы между
-        // кадрами дрожат (ожидание vsync; после простоя второй кадр приходит через ~1 мс,
-        // третий — когда попало), и по ним движение шло рывками, особенно на старте.
-        // После простоя не «перепрыгиваем» анимацию — считаем как один кадр.
-        let periods = (gap / self.frame_dt).round();
-        let dt = self.frame_dt * if periods > 3.0 { 1.0 } else { periods.max(1.0) };
+        let dt = compute_frame_dt(gap, self.frame_dt);
         self.clock += dt as f64;
 
         self.check_load_timers();
+        let blurred_modal_active = self.settings.backdrop_blur > 0
+            && matches!(
+                self.overlay,
+                Some(
+                    OverlayKind::Settings
+                        | OverlayKind::History
+                        | OverlayKind::Downloads
+                        | OverlayKind::Extensions
+                        | OverlayKind::Passwords
+                        | OverlayKind::Cookies
+                )
+            );
+        self.browser.freeze_ambient = blurred_modal_active;
         let had_strip_motion = self.browser.strip_busy();
         self.busy = self.browser.step(dt);
         self.browser.sync_field_label(&mut self.fonts);
@@ -1301,7 +1344,9 @@ impl State {
             self.window.set_visible(true);
         }
         if self.busy {
-            self.window.request_redraw();
+            self.schedule_next_frame();
+        } else {
+            self.cancel_next_frame();
         }
         // Список меню мог прокрутиться или вкладки съехать под неподвижным курсором
         if self.overlay_open() || had_strip_motion || self.browser.strip_busy() {
@@ -1315,12 +1360,17 @@ impl State {
         if m != self.monitor {
             self.frame_dt = refresh_period(m.as_ref());
             self.monitor = m;
+            #[cfg(target_os = "windows")]
+            if let Some(vsync) = &self.vsync {
+                vsync.set_frame_dt(self.frame_dt);
+            }
         }
     }
 
     fn try_reveal(&mut self) {
         if self.reveal_at.is_some_and(|t| Instant::now() >= t) {
             self.reveal_at = None;
+            self.check_monitor();
             // Окно проявляется из полной прозрачности
             set_alpha(&self.window, Some(0));
             set_cloak(&self.window, false);
@@ -2192,9 +2242,21 @@ impl State {
         if self.browser.field.focused {
             self.browser.field.blur();
         }
-        self.browser.pressed = None;
-        self.browser.middle_pressed = None;
-        self.browser.hover = Hit::Nothing;
+        let is_blurred_modal = self.settings.backdrop_blur > 0
+            && !matches!(
+                kind,
+                OverlayKind::PageInfo
+                    | OverlayKind::IncognitoInfo
+                    | OverlayKind::ContextMenu
+                    | OverlayKind::UpdatePopup
+            );
+        if is_blurred_modal && self.overlay.is_none() {
+            self.browser.snap_transient_hover();
+        } else {
+            self.browser.pressed = None;
+            self.browser.middle_pressed = None;
+            self.browser.hover = Hit::Nothing;
+        }
 
         // Если уже показано (или закрывается) другое меню — забираем его прозрачность,
         // чтобы размытие фона не моргнуло при прямом переключении (Ctrl+, ↔ Ctrl+. ↔ Ctrl+/ ↔ Ctrl+;)
@@ -2350,7 +2412,7 @@ impl State {
                 }
             }
         }
-        self.window.set_cursor(CursorIcon::Default);
+        self.set_cursor(CursorIcon::Default);
         self.update_hover();
         // Появление начнётся со следующего кадра — от нуля, с того самого снимка
         self.window.request_redraw();
@@ -8085,7 +8147,7 @@ impl State {
                         h if h.clickable() => CursorIcon::Pointer,
                         _ => CursorIcon::Default,
                     };
-                    self.window.set_cursor(icon);
+                    self.set_cursor(icon);
                     self.window.request_redraw();
                 }
                 return;
@@ -8101,7 +8163,7 @@ impl State {
                     } else {
                         CursorIcon::Default
                     };
-                    self.window.set_cursor(icon);
+                    self.set_cursor(icon);
                     self.window.request_redraw();
                 }
                 return;
@@ -8117,7 +8179,7 @@ impl State {
                     } else {
                         CursorIcon::Default
                     };
-                    self.window.set_cursor(icon);
+                    self.set_cursor(icon);
                     self.window.request_redraw();
                 }
                 return;
@@ -8131,7 +8193,7 @@ impl State {
                         h if h.clickable() => CursorIcon::Pointer,
                         _ => CursorIcon::Default,
                     };
-                    self.window.set_cursor(icon);
+                    self.set_cursor(icon);
                     self.window.request_redraw();
                 }
                 return;
@@ -8147,7 +8209,7 @@ impl State {
                     } else {
                         CursorIcon::Default
                     };
-                    self.window.set_cursor(icon);
+                    self.set_cursor(icon);
                     self.window.request_redraw();
                 }
                 return;
@@ -8163,7 +8225,7 @@ impl State {
                     } else {
                         CursorIcon::Default
                     };
-                    self.window.set_cursor(icon);
+                    self.set_cursor(icon);
                     self.window.request_redraw();
                 }
                 return;
@@ -8173,7 +8235,7 @@ impl State {
                 if hit != self.page_info_ui.hover() {
                     self.page_info_ui.set_hover(hit);
                     let icon = if hit.clickable() { CursorIcon::Pointer } else { CursorIcon::Default };
-                    self.window.set_cursor(icon);
+                    self.set_cursor(icon);
                     self.window.request_redraw();
                 }
                 return;
@@ -8183,7 +8245,7 @@ impl State {
                 if hit != self.incognito_ui.hover() {
                     self.incognito_ui.set_hover(hit);
                     let icon = if hit.clickable() { CursorIcon::Pointer } else { CursorIcon::Default };
-                    self.window.set_cursor(icon);
+                    self.set_cursor(icon);
                     self.window.request_redraw();
                 }
                 return;
@@ -8193,7 +8255,7 @@ impl State {
                 if hit != self.context_menu_ui.hover() {
                     self.context_menu_ui.set_hover(hit);
                     let icon = if hit.clickable() { CursorIcon::Pointer } else { CursorIcon::Default };
-                    self.window.set_cursor(icon);
+                    self.set_cursor(icon);
                     self.window.request_redraw();
                 }
                 return;
@@ -8203,7 +8265,7 @@ impl State {
                 if hit != self.update_ui.hover() {
                     self.update_ui.set_hover(hit);
                     let icon = if hit.clickable() { CursorIcon::Pointer } else { CursorIcon::Default };
-                    self.window.set_cursor(icon);
+                    self.set_cursor(icon);
                     self.window.request_redraw();
                 }
                 return;
@@ -8213,7 +8275,7 @@ impl State {
         if let Some(drag_id) = self.browser.dragging_tab_id() {
             if self.browser.hover != Hit::Tab(drag_id) {
                 self.browser.hover = Hit::Tab(drag_id);
-                self.window.set_cursor(CursorIcon::Default);
+                self.set_cursor(CursorIcon::Default);
                 self.window.request_redraw();
             }
             return;
@@ -8237,7 +8299,7 @@ impl State {
                 }
                 _ => CursorIcon::Default,
             };
-            self.window.set_cursor(icon);
+            self.set_cursor(icon);
             self.window.request_redraw();
         }
     }
@@ -9469,6 +9531,207 @@ fn refresh_period(m: Option<&MonitorHandle>) -> f32 {
     1.0 / if (24.0..=1000.0).contains(&hz) { hz } else { 60.0 }
 }
 
+/// Шаг времени `dt` для очередного кадра анимаций.
+/// - После простоя (`gap > 3 * frame_dt`) начинаем с одного периода монитора, без рывка.
+/// - При внеочередной перерисовке внутри одного кадра (`gap < 0.5 * frame_dt`, например клик
+///   или движение курсора сразу после VSync) берём реальный `gap`, чтобы анимация не прыгала вперёд.
+/// - В установившемся VSync-ритме сглаживаем дрожание часов до целого числа периодов монитора.
+fn compute_frame_dt(gap: f32, frame_dt: f32) -> f32 {
+    if !gap.is_finite() || gap <= 0.0 {
+        return 0.0;
+    }
+    if gap > frame_dt * 3.0 {
+        frame_dt
+    } else if gap < frame_dt * 0.5 {
+        gap
+    } else {
+        frame_dt * (gap / frame_dt).round().max(1.0)
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct VsyncShared {
+    armed: bool,
+    stop: bool,
+    frame_ns: u64,
+    monitor_gen: u64,
+}
+
+/// Фоновый VSync-таймер для `PresentMode::Mailbox` на Windows.
+/// В покое спит на `Condvar` (0% CPU). Во время анимаций будит окно в такт композитору (`DwmFlush`)
+/// или высокоточному таймеру Windows (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`), если DWM недоступен
+/// либо идёт медленнее текущего монитора (разногерцовые мониторы). Главный Win32/WebView2-поток
+/// при этом не блокируется на ожидании VSync.
+#[cfg(target_os = "windows")]
+struct VsyncPacer {
+    shared: Arc<(std::sync::Mutex<VsyncShared>, std::sync::Condvar)>,
+}
+
+#[cfg(target_os = "windows")]
+impl VsyncPacer {
+    fn new(window: Arc<Window>, frame_dt: f32) -> Self {
+        let frame_ns = ((frame_dt.clamp(0.001, 0.1) as f64) * 1_000_000_000.0).round() as u64;
+        let shared = Arc::new((
+            std::sync::Mutex::new(VsyncShared {
+                armed: false,
+                stop: false,
+                frame_ns,
+                monitor_gen: 0,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let bg = Arc::clone(&shared);
+        let _ = std::thread::Builder::new().name("violet-vsync".into()).spawn(move || {
+            vsync_thread_main(window, bg);
+        });
+        Self { shared }
+    }
+
+    fn schedule(&self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut st) = lock.lock()
+            && !st.armed
+        {
+            st.armed = true;
+            cvar.notify_one();
+        }
+    }
+
+    fn cancel(&self) {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.armed = false;
+        }
+    }
+
+    fn set_frame_dt(&self, frame_dt: f32) {
+        let frame_ns = ((frame_dt.clamp(0.001, 0.1) as f64) * 1_000_000_000.0).round() as u64;
+        let (lock, _) = &*self.shared;
+        if let Ok(mut st) = lock.lock()
+            && st.frame_ns != frame_ns
+        {
+            st.frame_ns = frame_ns;
+            st.monitor_gen = st.monitor_gen.wrapping_add(1);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for VsyncPacer {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.stop = true;
+            st.armed = false;
+            cvar.notify_one();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn vsync_thread_main(
+    window: Arc<Window>,
+    shared: Arc<(std::sync::Mutex<VsyncShared>, std::sync::Condvar)>,
+) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    use windows::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimerEx,
+        TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+
+    let timer: Option<HANDLE> = unsafe {
+        CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok()
+    };
+    let sleep_ns = |ns: u64| {
+        if let Some(h) = timer {
+            let due_100ns = -((ns / 100).max(1) as i64);
+            let ok = unsafe { SetWaitableTimerEx(h, &due_100ns, 0, None, None, None, 0).is_ok() };
+            if ok {
+                unsafe {
+                    let _ = WaitForSingleObject(h, INFINITE);
+                }
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_nanos(ns));
+    };
+
+    let (lock, cvar) = &*shared;
+    let mut use_timer = false;
+    let mut last_mon_gen = 0u64;
+    let mut fast_streak = 0u8;
+    let mut slow_streak = 0u8;
+
+    loop {
+        let (target_ns, mon_gen) = {
+            let Ok(mut st) = lock.lock() else { break };
+            while !st.armed && !st.stop {
+                let Ok(next) = cvar.wait(st) else { return };
+                st = next;
+            }
+            if st.stop {
+                break;
+            }
+            (st.frame_ns, st.monitor_gen)
+        };
+
+        if mon_gen != last_mon_gen {
+            last_mon_gen = mon_gen;
+            use_timer = false;
+            fast_streak = 0;
+            slow_streak = 0;
+        }
+
+        if !use_timer {
+            let t0 = Instant::now();
+            let dwm_ok = unsafe { DwmFlush().is_ok() };
+            let elapsed_ns = t0.elapsed().as_nanos() as u64;
+            if !dwm_ok {
+                use_timer = true;
+                sleep_ns(target_ns);
+            } else if elapsed_ns < 2_000_000 {
+                fast_streak = fast_streak.saturating_add(1);
+                slow_streak = 0;
+                if fast_streak >= 2 {
+                    use_timer = true;
+                    sleep_ns(target_ns.saturating_sub(elapsed_ns).max(1_000_000));
+                }
+            } else if elapsed_ns > target_ns.saturating_mul(135) / 100 {
+                slow_streak = slow_streak.saturating_add(1);
+                fast_streak = 0;
+                if slow_streak >= 2 {
+                    use_timer = true;
+                }
+            } else {
+                fast_streak = 0;
+                slow_streak = 0;
+            }
+        } else {
+            sleep_ns(target_ns);
+        }
+
+        let fire = {
+            let Ok(mut st) = lock.lock() else { break };
+            if st.stop {
+                break;
+            }
+            let was = st.armed;
+            st.armed = false;
+            was
+        };
+        if fire {
+            window.request_redraw();
+        }
+    }
+
+    if let Some(h) = timer {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
 /// Длительность появления и исчезания окна, с (делится на «Скорость анимаций»)
 const FADE_IN: f32 = 0.18;
 const FADE_OUT: f32 = 0.14;
@@ -9978,5 +10241,23 @@ mod tests {
         );
         assert_eq!(to_url("view-source:violet://home", Search::Google), "view-source:violet://home");
         assert_eq!(to_url("example.com", Search::Google), "https://example.com");
+    }
+
+    #[test]
+    fn compute_frame_dt_handles_idle_vsync_and_midframe_redraws() {
+        let f60 = 1.0 / 60.0;
+        // После простоя — ровно один период, без скачка
+        assert!((compute_frame_dt(1.5, f60) - f60).abs() < 1e-6);
+        // Дрожание около одного периода VSync сглаживается до 1 * frame_dt
+        assert!((compute_frame_dt(f60 * 0.92, f60) - f60).abs() < 1e-6);
+        assert!((compute_frame_dt(f60 * 1.08, f60) - f60).abs() < 1e-6);
+        // Пропуск одного кадра — 2 * frame_dt
+        assert!((compute_frame_dt(f60 * 2.05, f60) - 2.0 * f60).abs() < 1e-6);
+        // Внеочередная перерисовка внутри кадра (клик/наведение сразу после VSync) — реальный gap
+        assert!((compute_frame_dt(0.0015, f60) - 0.0015).abs() < 1e-6);
+        // Граничные значения
+        assert_eq!(compute_frame_dt(0.0, f60), 0.0);
+        assert_eq!(compute_frame_dt(-0.01, f60), 0.0);
+        assert_eq!(compute_frame_dt(f32::NAN, f60), 0.0);
     }
 }

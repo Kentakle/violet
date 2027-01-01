@@ -3,6 +3,7 @@
 //! разделами и переходом в другие меню, прокручиваемый список и раскладка с привязкой
 //! к физическим пикселям.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use glyphon::FontSystem;
@@ -288,11 +289,63 @@ impl<H> Lay<H> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Font {
     Normal,
     Bold,
     Icon,
+}
+
+/// Кэш отрендеренных однострочных подписей с поиском за O(1) без выделения `String` при попадании.
+#[derive(Default)]
+pub struct LabelCache {
+    items: Vec<Label>,
+    index: HashMap<(u32, Font), HashMap<String, usize>>,
+}
+
+impl LabelCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_or_insert(
+        &mut self,
+        fs: &mut FontSystem,
+        text: &str,
+        size: f32,
+        font: Font,
+        scale: f32,
+    ) -> usize {
+        let key = (size.to_bits(), font);
+        let i = if let Some(&i) = self.index.get(&key).and_then(|m| m.get(text)) {
+            i
+        } else {
+            let l = match font {
+                Font::Normal => Label::new(fs, size),
+                Font::Bold => Label::bold(fs, size),
+                Font::Icon => Label::icon(fs, size, text, scale),
+            };
+            let idx = self.items.len();
+            self.items.push(l);
+            self.index.entry(key).or_default().insert(text.to_string(), idx);
+            idx
+        };
+        self.items[i].set(fs, text, scale);
+        i
+    }
+
+    pub fn get(&self, idx: usize) -> &Label {
+        &self.items[idx]
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.index.clear();
+    }
 }
 
 /// Описание «обвязки» панели (заголовок, поиск, разделы, переход в другие меню, подсказка)
@@ -411,9 +464,10 @@ pub struct Panel<H> {
     closed_at: Option<Instant>,
     pub hover: H,
     pub pressed: Option<H>,
-    labels: Vec<(String, f32, Font, Label)>,
-    anims: Vec<(u64, Anim)>,
+    labels: LabelCache,
+    anims: HashMap<u64, Anim>,
     els: Vec<El<H>>,
+    hits: Vec<(R, H)>,
     anchors: Vec<Anchor>,
     pub busy: bool,
     pub scale: f32,
@@ -442,9 +496,10 @@ impl<H: Copy + PartialEq> Panel<H> {
             closed_at: None,
             hover: none,
             pressed: None,
-            labels: Vec::new(),
-            anims: Vec::new(),
+            labels: LabelCache::new(),
+            anims: HashMap::new(),
             els: Vec::new(),
+            hits: Vec::new(),
             anchors: Vec::new(),
             busy: false,
             scale: 1.0,
@@ -630,32 +685,15 @@ impl<H: Copy + PartialEq> Panel<H> {
         if !self.open {
             return none;
         }
-        self.els
+        self.hits
             .iter()
             .rev()
-            .find_map(|e| match e {
-                El::Hit { r, hit } if contains(*r, p) => Some(*hit),
-                _ => None,
-            })
+            .find_map(|&(r, hit)| contains(r, p).then_some(hit))
             .unwrap_or(none)
     }
 
     pub fn label_of(&mut self, fs: &mut FontSystem, text: &str, size: f32, font: Font) -> usize {
-        let scale = self.scale;
-        let i = match self.labels.iter().position(|(t, s, f, _)| t == text && *s == size && *f == font) {
-            Some(i) => i,
-            None => {
-                let l = match font {
-                    Font::Normal => Label::new(fs, size),
-                    Font::Bold => Label::bold(fs, size),
-                    Font::Icon => Label::icon(fs, size, text, scale),
-                };
-                self.labels.push((text.to_string(), size, font, l));
-                self.labels.len() - 1
-            }
-        };
-        self.labels[i].3.set(fs, text, scale);
-        i
+        self.labels.get_or_insert(fs, text, size, font, self.scale)
     }
 
     pub fn label(&mut self, fs: &mut FontSystem, text: &str, size: f32, bold: bool) -> usize {
@@ -664,33 +702,25 @@ impl<H: Copy + PartialEq> Panel<H> {
 
     /// Ширина надписи в логических пикселях
     pub fn text_w(&self, label: usize) -> f32 {
-        self.labels[label].3.width() / self.scale
+        self.labels.get(label).width() / self.scale
     }
 
     /// Текущее значение анимации по ключу, если она уже заведена.
     pub fn anim_value(&self, id: u64) -> Option<f32> {
-        self.anims.iter().find(|(k, _)| *k == id).map(|(_, a)| a.value)
+        self.anims.get(&id).map(|a| a.value)
     }
 
     /// Мгновенно выставляет существующую анимацию в `value` (или создаёт её с этим значением).
     pub fn snap_anim(&mut self, id: u64, value: f32) {
-        if let Some((_, a)) = self.anims.iter_mut().find(|(k, _)| *k == id) {
-            a.snap(value);
-        } else {
-            self.anims.push((id, Anim::new(value, NORMAL)));
-        }
+        self.anims
+            .entry(id)
+            .and_modify(|a| a.snap(value))
+            .or_insert_with(|| Anim::new(value, NORMAL));
     }
 
     /// Анимация, привязанная к элементу. Новая начинает сразу с цели (без «влёта»).
     pub fn anim(&mut self, id: u64, target: f32, rate: f32, dt: f32) -> f32 {
-        let i = match self.anims.iter().position(|(k, _)| *k == id) {
-            Some(i) => i,
-            None => {
-                self.anims.push((id, Anim::new(target, rate)));
-                self.anims.len() - 1
-            }
-        };
-        let a = &mut self.anims[i].1;
+        let a = self.anims.entry(id).or_insert_with(|| Anim::new(target, rate));
         a.set(target);
         self.busy |= a.step(dt);
         a.value
@@ -711,6 +741,7 @@ impl<H: Copy + PartialEq> Panel<H> {
         self.busy |= self.content.step(dt);
         if !self.visible() {
             self.els.clear();
+            self.hits.clear();
             self.anchors.clear();
             self.side_rect = [0.0; 4];
             self.content_rect = [0.0; 4];
@@ -799,7 +830,7 @@ impl<H: Copy + PartialEq> Panel<H> {
                 l.text(ph, f, (tx, fmid), 0.0, text_clip, theme::TEXT_FAINT);
             }
             let ql = self.label(fs, &self.query.clone(), 12.5, false);
-            let qw = if self.query.is_empty() { 0.0 } else { self.labels[ql].3.width() };
+            let qw = if self.query.is_empty() { 0.0 } else { self.labels.get(ql).width() };
             let caret = if tx + qw / scale <= text_end {
                 let qa = l.pin(f, f, tx, fmid);
                 if !self.query.is_empty() {
@@ -1124,6 +1155,12 @@ impl<H: Copy + PartialEq> Panel<H> {
     }
 
     pub fn finish_frame(&mut self, l: Lay<H>) -> bool {
+        self.hits.clear();
+        for e in &l.els {
+            if let El::Hit { r, hit } = *e {
+                self.hits.push((r, hit));
+            }
+        }
         self.els = l.els;
         self.anchors = l.an;
         self.busy
@@ -1194,7 +1231,7 @@ impl<H: Copy + PartialEq> Panel<H> {
                     bg.push(quad);
                 }
                 El::Text { label, at, p, ax, clip, c } => {
-                    let l = &self.labels[*label].3;
+                    let l = self.labels.get(*label);
                     let (a, pa) = (an[*at], ph[*at]);
                     let x = pa.0 + ((p.0 - a.x) * ks).round() - (ax * l.width()).round();
                     let cy = pa.1 + ((p.1 - a.y) * ks).round();
@@ -1398,5 +1435,21 @@ mod tests {
         assert!(panel.scroll_at(right_pos, 140.0));
         assert!(panel.scroll.target > 0.0);
         assert_eq!(panel.side_scroll.target, left_target);
+    }
+
+    #[test]
+    fn label_cache_reuses_entries_by_text_size_and_font() {
+        let mut fs = gfx::make_font_system();
+        let mut cache = LabelCache::new();
+        let a = cache.get_or_insert(&mut fs, "Адрес", 13.0, Font::Normal, 1.0);
+        let b = cache.get_or_insert(&mut fs, "Адрес", 13.0, Font::Normal, 1.0);
+        let c = cache.get_or_insert(&mut fs, "Адрес", 13.0, Font::Bold, 1.0);
+        let d = cache.get_or_insert(&mut fs, "Адрес", 15.0, Font::Normal, 1.0);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert_eq!(cache.len(), 3);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
     }
 }

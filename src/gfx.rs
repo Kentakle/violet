@@ -3,6 +3,7 @@
 //! Рисуем только когда что-то изменилось или идёт анимация; в покое GPU не трогаем.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use glyphon::{
     Attrs, Buffer, Cache, Color, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping,
@@ -357,6 +358,8 @@ fn icon_family(fs: &FontSystem) -> &'static str {
     }
 }
 
+static NEXT_LABEL_GEN: AtomicU64 = AtomicU64::new(1);
+
 /// Однострочная надпись. Перешейпливается только при изменении текста или масштаба.
 pub struct Label {
     pub buf: Buffer,
@@ -365,13 +368,24 @@ pub struct Label {
     scale: f32,
     icon: bool,
     semibold: bool,
+    cached_width: f32,
+    version: u64,
 }
 
 impl Label {
     pub fn new(fs: &mut FontSystem, size: f32) -> Self {
         let mut buf = Buffer::new(fs, Metrics::new(size, size * 1.35));
         buf.set_wrap(Wrap::None);
-        Self { buf, text: String::new(), size, scale: 0.0, icon: false, semibold: false }
+        Self {
+            buf,
+            text: String::new(),
+            size,
+            scale: 0.0,
+            icon: false,
+            semibold: false,
+            cached_width: 0.0,
+            version: NEXT_LABEL_GEN.fetch_add(1, Ordering::Relaxed),
+        }
     }
 
     /// Полужирная надпись (заголовки)
@@ -404,15 +418,21 @@ impl Label {
         }
         self.buf.set_text(text, &attrs, Shaping::Advanced, None);
         self.buf.shape_until_scroll(fs, false);
+        self.cached_width = self.buf.layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
+        self.version = NEXT_LABEL_GEN.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn text(&self) -> &str {
         &self.text
     }
 
+    pub fn generation(&self) -> u64 {
+        self.version
+    }
+
     /// Ширина текста, физ. пиксели
     pub fn width(&self) -> f32 {
-        self.buf.layout_runs().map(|r| r.line_w).fold(0.0, f32::max)
+        self.cached_width
     }
 
     /// Высота строки, физ. пиксели
@@ -500,6 +520,7 @@ pub struct Gfx {
     capacity: usize,
     swash: SwashCache,
     viewport: Viewport,
+    viewport_size: (u32, u32),
     atlas: TextAtlas,
     text: TextRenderer,
     /// Текст поверх базового слоя (перетаскиваемая вкладка в полосе)
@@ -507,6 +528,17 @@ pub struct Gfx {
     /// Текст слоя параметров (рисуется в его текстуру, у неё свой размер)
     text_over: TextRenderer,
     viewport_over: Viewport,
+    viewport_over_size: (u32, u32),
+    /// Кэш подписей подготовленного текста — на кадрах без изменений текста (наведение и т.п.)
+    /// не пересобираем вершинный буфер glyphon и не трогаем атлас глифов
+    base_text_sig: Option<u64>,
+    float_text_sig: Option<u64>,
+    over_text_sig: Option<u64>,
+    base_has_text: bool,
+    over_has_text: bool,
+    trim_after_base_prepare: bool,
+    globals_size: (u32, u32),
+    globals_layer_val: [u32; 4],
     /// Текстура слоя параметров; есть, пока параметры на экране
     layer: Option<LayerTex>,
     image_pipeline: wgpu::RenderPipeline,
@@ -546,13 +578,28 @@ impl Gfx {
         let instance = wgpu::Instance::new(desc);
         let surface = instance.create_surface(window.clone()).expect("surface");
 
+        #[cfg(target_os = "windows")]
+        let power_preference = wgpu::PowerPreference::None;
+        #[cfg(not(target_os = "windows"))]
+        let power_preference = wgpu::PowerPreference::LowPower;
+
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            // Для пары сотен прямоугольников хватает встроенной графики — не будим дискретную
-            power_preference: wgpu::PowerPreference::LowPower,
+            // На Windows берём адаптер ОС по умолчанию (основной дисплей — тот же GPU, что и у DWM/WebView2):
+            // на ноутбуках с Optimus это встроенная графика, а на ПК с монитором в дискретной карте
+            // избегаем копирования кадра по PCIe между iGPU и dGPU при каждом наведении/анимации.
+            power_preference,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
             apply_limit_buckets: false,
         }))
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::None,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: true,
+                apply_limit_buckets: false,
+            }))
+        })
         .expect("GPU adapter");
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -570,17 +617,28 @@ impl Gfx {
             .find(|f| caps.formats.contains(f))
             .unwrap_or(caps.formats[0]);
 
+        // На Windows предпочитаем Mailbox (flip-discard без тиринга под DWM и без блокировки
+        // главного Win32/WebView2-потока на ожидании VSync); частоту кадров держит отдельный
+        // VSync-поток (DwmFlush). Если драйвер не поддерживает Mailbox — откатываемся на Fifo.
+        #[cfg(target_os = "windows")]
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        #[cfg(not(target_os = "windows"))]
+        let present_mode = wgpu::PresentMode::Fifo;
+
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            // Fifo = вертикальная синхронизация: ровно по кадру монитора (160 Гц), без разрывов
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             alpha_mode: wgpu::CompositeAlphaMode::Opaque,
             view_formats: vec![],
-            // 1 кадр в очереди — минимальная задержка отклика
-            desired_maximum_frame_latency: 1,
+            // 2 кадра в очереди: CPU и GPU перекрываются без просадки до половины частоты экрана
+            desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&device, &config);
@@ -806,11 +864,21 @@ impl Gfx {
             capacity,
             swash: SwashCache::new(),
             viewport,
+            viewport_size: (0, 0),
             atlas,
             text,
             text_float,
             text_over,
             viewport_over,
+            viewport_over_size: (0, 0),
+            base_text_sig: None,
+            float_text_sig: None,
+            over_text_sig: None,
+            base_has_text: false,
+            over_has_text: false,
+            trim_after_base_prepare: false,
+            globals_size: (0, 0),
+            globals_layer_val: [0; 4],
             layer: None,
             image_pipeline,
             image_bgl,
@@ -834,6 +902,13 @@ impl Gfx {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
+    }
+
+    /// true, если `present()` не блокирует UI-поток на VSync (`PresentMode::Mailbox`)
+    /// и анимации нужно синхронизировать внешним VSync-таймером.
+    #[cfg(target_os = "windows")]
+    pub fn needs_vsync_pacing(&self) -> bool {
+        self.config.present_mode != wgpu::PresentMode::Fifo
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -977,6 +1052,14 @@ impl Gfx {
         self.page_backdrop = None;
         self.blur_cache = None;
         self.layer = None;
+        self.viewport_over_size = (0, 0);
+        self.globals_layer_val = [0; 4];
+        self.over_text_sig = None;
+        self.over_has_text = false;
+        self.base_text_sig = None;
+        self.float_text_sig = None;
+        self.atlas.trim();
+        self.trim_after_base_prepare = true;
     }
 
     /// Текстура слоя параметров не меньше `w`×`h`. Меньшую область рисуем в её угол,
@@ -1095,10 +1178,17 @@ impl Gfx {
             ranges[i] = at as u32..(at + p.len()) as u32;
             at += p.len();
         }
-        self.queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&[w as f32, h as f32, 0.0, 0.0]));
+        if self.globals_size != (w, h) {
+            self.queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&[w as f32, h as f32, 0.0, 0.0]));
+            self.globals_size = (w, h);
+        }
         if layered {
-            let g = [layer_size.0 as f32, layer_size.1 as f32, lx as f32, ly as f32];
-            self.queue.write_buffer(&self.globals_layer, 0, bytemuck::cast_slice(&g));
+            let key = [layer_size.0, layer_size.1, lx, ly];
+            if self.globals_layer_val != key {
+                let g = [layer_size.0 as f32, layer_size.1 as f32, lx as f32, ly as f32];
+                self.queue.write_buffer(&self.globals_layer, 0, bytemuck::cast_slice(&g));
+                self.globals_layer_val = key;
+            }
         }
 
         // Картинки: снимок страницы, два соседних уровня размытия (если blur > 0) и слой параметров
@@ -1134,12 +1224,40 @@ impl Gfx {
             self.queue.write_buffer(&self.image_inst, 0, bytemuck::cast_slice(&images));
         }
 
-        // Текст
-        let mut ok1 = true;
-        let mut ok_float = true;
+        // Текст: пересобираем вершинные буферы glyphon только для изменившихся слоёв.
+        // При наведении на адресную строку / кнопки / вкладки без смены текста CPU и атлас не трогаем.
         if render_base {
-            self.viewport.update(&self.queue, Resolution { width: w, height: h });
-            ok1 = self
+            if self.viewport_size != (w, h) {
+                self.viewport.update(&self.queue, Resolution { width: w, height: h });
+                self.viewport_size = (w, h);
+                self.base_text_sig = None;
+                self.float_text_sig = None;
+            }
+            self.base_has_text = !base_gpu.texts.is_empty();
+        }
+        if layered {
+            if self.viewport_over_size != layer_size {
+                self.viewport_over.update(&self.queue, Resolution { width: layer_size.0, height: layer_size.1 });
+                self.viewport_over_size = layer_size;
+                self.over_text_sig = None;
+            }
+            self.over_has_text = !over.texts.is_empty();
+        } else {
+            self.over_has_text = false;
+        }
+
+        let base_sig = (render_base && self.base_has_text)
+            .then(|| text_layer_signature((w, h), (0.0, 0.0), base_gpu.texts));
+        let float_sig = (render_base && !float_gpu.texts.is_empty())
+            .then(|| text_layer_signature((w, h), (0.0, 0.0), float_gpu.texts));
+        let over_sig = (layered && self.over_has_text)
+            .then(|| text_layer_signature(layer_size, (lx as f32, ly as f32), over.texts));
+
+        let mut ok = true;
+        if let Some(sig) = base_sig
+            && self.base_text_sig != Some(sig)
+        {
+            if self
                 .text
                 .prepare(
                     &self.device,
@@ -1150,38 +1268,125 @@ impl Gfx {
                     text_areas(base_gpu.texts, (0.0, 0.0)),
                     &mut self.swash,
                 )
-                .is_ok();
-            if !float_gpu.texts.is_empty() {
-                ok_float = self
-                    .text_float
-                    .prepare(
-                        &self.device,
-                        &self.queue,
-                        fonts,
-                        &mut self.atlas,
-                        &self.viewport,
-                        text_areas(float_gpu.texts, (0.0, 0.0)),
-                        &mut self.swash,
-                    )
-                    .is_ok();
+                .is_ok()
+            {
+                self.base_text_sig = Some(sig);
+            } else {
+                ok = false;
             }
         }
-        self.viewport_over.update(&self.queue, Resolution { width: layer_size.0, height: layer_size.1 });
-        let ok2 = self
-            .text_over
-            .prepare(
-                &self.device,
-                &self.queue,
-                fonts,
-                &mut self.atlas,
-                &self.viewport_over,
-                text_areas(over.texts, (lx as f32, ly as f32)),
-                &mut self.swash,
-            )
-            .is_ok();
-        if !(ok1 && ok_float && ok2) {
-            // Атлас переполнен — очистим и попробуем в следующем кадре
-            self.atlas.trim();
+        if let Some(sig) = float_sig
+            && self.float_text_sig != Some(sig)
+        {
+            if self
+                .text_float
+                .prepare(
+                    &self.device,
+                    &self.queue,
+                    fonts,
+                    &mut self.atlas,
+                    &self.viewport,
+                    text_areas(float_gpu.texts, (0.0, 0.0)),
+                    &mut self.swash,
+                )
+                .is_ok()
+            {
+                self.float_text_sig = Some(sig);
+            } else {
+                ok = false;
+            }
+        }
+        if let Some(sig) = over_sig
+            && self.over_text_sig != Some(sig)
+        {
+            if self
+                .text_over
+                .prepare(
+                    &self.device,
+                    &self.queue,
+                    fonts,
+                    &mut self.atlas,
+                    &self.viewport_over,
+                    text_areas(over.texts, (lx as f32, ly as f32)),
+                    &mut self.swash,
+                )
+                .is_ok()
+            {
+                self.over_text_sig = Some(sig);
+            } else {
+                ok = false;
+            }
+        }
+        if !ok {
+            // Атлас переполнен: сбрасываем пометки неиспользуемых глифов и переподготавливаем
+            // актуальные слои прямо в этом кадре (до двух проходов trim, чтобы вытеснить старые глифы).
+            for _ in 0..2 {
+                self.atlas.trim();
+                self.base_text_sig = None;
+                self.float_text_sig = None;
+                self.over_text_sig = None;
+                let mut retry_ok = true;
+                if let Some(sig) = base_sig {
+                    if self
+                        .text
+                        .prepare(
+                            &self.device,
+                            &self.queue,
+                            fonts,
+                            &mut self.atlas,
+                            &self.viewport,
+                            text_areas(base_gpu.texts, (0.0, 0.0)),
+                            &mut self.swash,
+                        )
+                        .is_ok()
+                    {
+                        self.base_text_sig = Some(sig);
+                    } else {
+                        retry_ok = false;
+                    }
+                }
+                if let Some(sig) = float_sig {
+                    if self
+                        .text_float
+                        .prepare(
+                            &self.device,
+                            &self.queue,
+                            fonts,
+                            &mut self.atlas,
+                            &self.viewport,
+                            text_areas(float_gpu.texts, (0.0, 0.0)),
+                            &mut self.swash,
+                        )
+                        .is_ok()
+                    {
+                        self.float_text_sig = Some(sig);
+                    } else {
+                        retry_ok = false;
+                    }
+                }
+                if let Some(sig) = over_sig {
+                    if self
+                        .text_over
+                        .prepare(
+                            &self.device,
+                            &self.queue,
+                            fonts,
+                            &mut self.atlas,
+                            &self.viewport_over,
+                            text_areas(over.texts, (lx as f32, ly as f32)),
+                            &mut self.swash,
+                        )
+                        .is_ok()
+                    {
+                        self.over_text_sig = Some(sig);
+                    } else {
+                        retry_ok = false;
+                    }
+                }
+                if retry_ok {
+                    break;
+                }
+            }
         }
 
         let frame = match self.surface.get_current_texture() {
@@ -1244,7 +1449,9 @@ impl Gfx {
                         multiview_mask: None,
                     });
                     quads(&mut pass, &self.globals_bg, &ranges[0]);
-                    let _ = self.text.render(&self.atlas, &self.viewport, &mut pass);
+                    if self.base_has_text {
+                        let _ = self.text.render(&self.atlas, &self.viewport, &mut pass);
+                    }
                     quads(&mut pass, &self.globals_bg, &ranges[1]);
                     quads(&mut pass, &self.globals_bg, &ranges[2]);
                     if !float_gpu.texts.is_empty() {
@@ -1284,7 +1491,9 @@ impl Gfx {
                 multiview_mask: None,
             });
             quads(&mut pass, &self.globals_layer_bg, &ranges[4]);
-            let _ = self.text_over.render(&self.atlas, &self.viewport_over, &mut pass);
+            if self.over_has_text {
+                let _ = self.text_over.render(&self.atlas, &self.viewport_over, &mut pass);
+            }
             quads(&mut pass, &self.globals_layer_bg, &ranges[5]);
         }
         {
@@ -1313,7 +1522,9 @@ impl Gfx {
             } else {
                 // Живой интерфейс браузера (и снимок страницы под меню при blur == 0 или как заплатка)
                 quads(&mut pass, &self.globals_bg, &ranges[0]);
-                let _ = self.text.render(&self.atlas, &self.viewport, &mut pass);
+                if self.base_has_text {
+                    let _ = self.text.render(&self.atlas, &self.viewport, &mut pass);
+                }
                 quads(&mut pass, &self.globals_bg, &ranges[1]);
                 quads(&mut pass, &self.globals_bg, &ranges[2]);
                 if !float_gpu.texts.is_empty() {
@@ -1333,9 +1544,47 @@ impl Gfx {
         self.queue.submit(Some(enc.finish()));
         self.window.pre_present_notify();
         self.queue.present(frame);
-        self.atlas.trim();
+        if self.trim_after_base_prepare && render_base && !has_overlay {
+            // После закрытия модального меню однократно чистим атлас от его глифов,
+            // сохраняя глифы основного интерфейса (только что отмеченные как используемые).
+            self.atlas.trim();
+            self.trim_after_base_prepare = false;
+        }
         true
     }
+}
+
+/// Быстрая подпись текстового слоя для кэширования `TextRenderer::prepare`.
+fn text_layer_signature(res: (u32, u32), origin: (f32, f32), texts: &[Text]) -> u64 {
+    let mut acc: u64 = 0xcbf29ce484222325;
+    let mix = |acc: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *acc ^= b as u64;
+            *acc = acc.wrapping_mul(0x100000001b3);
+        }
+    };
+    let (ox, oy) = origin;
+    mix(&mut acc, &res.0.to_le_bytes());
+    mix(&mut acc, &res.1.to_le_bytes());
+    mix(&mut acc, &(texts.len() as u64).to_le_bytes());
+    for t in texts {
+        let left = (t.x - ox).round();
+        let top = (t.y - oy).round();
+        let b_l = (t.clip[0] - ox) as i32;
+        let b_t = (t.clip[1] - oy) as i32;
+        let b_r = (t.clip[2] - ox) as i32;
+        let b_b = (t.clip[3] - oy) as i32;
+        let c = to_color(t.color);
+        mix(&mut acc, &t.label.generation().to_le_bytes());
+        mix(&mut acc, &left.to_bits().to_le_bytes());
+        mix(&mut acc, &top.to_bits().to_le_bytes());
+        mix(&mut acc, &b_l.to_le_bytes());
+        mix(&mut acc, &b_t.to_le_bytes());
+        mix(&mut acc, &b_r.to_le_bytes());
+        mix(&mut acc, &b_b.to_le_bytes());
+        mix(&mut acc, &[c.r(), c.g(), c.b(), c.a()]);
+    }
+    acc
 }
 
 /// Быстрая подпись кадра фона (интерфейс + поколение снимка страницы) для кэширования пирамиды размытия.
@@ -1366,10 +1615,7 @@ fn scene_signature(
             mix(acc, &t.y.to_bits().to_le_bytes());
             mix(acc, bytemuck::cast_slice(&t.clip));
             mix(acc, bytemuck::cast_slice(&t.color));
-            mix(acc, &t.label.width().to_bits().to_le_bytes());
-            mix(acc, &t.label.line_h().to_bits().to_le_bytes());
-            mix(acc, t.label.text().as_bytes());
-            mix(acc, &[0xff]);
+            mix(acc, &t.label.generation().to_le_bytes());
         }
     };
     mix(&mut acc, &w.to_le_bytes());
@@ -1414,6 +1660,35 @@ mod tests {
         assert_ne!(s0, scene_signature(1280, 800, [0.1; 4], &base1, &base1, pr, 1));
         assert_ne!(s0, scene_signature(1280, 800, [0.1; 4], &base1, &empty, pr, 2));
         assert_ne!(s0, scene_signature(1280, 800, [0.1; 4], &base1, &empty, Some([0.0, 82.0, 1280.0, 718.0]), 1));
+    }
+
+    #[test]
+    fn text_layer_signature_caches_unchanged_text_and_detects_mutations() {
+        let mut fs = make_font_system();
+        let mut lab = Label::new(&mut fs, 13.5);
+        lab.set(&mut fs, "example.com/path", 1.0);
+        let gen0 = lab.generation();
+        assert!(lab.width() > 0.0);
+        // Повторный вызов с тем же текстом и масштабом не меняет поколение
+        lab.set(&mut fs, "example.com/path", 1.0);
+        assert_eq!(lab.generation(), gen0);
+
+        let t0 = [Text { label: &lab, x: 20.0, y: 50.0, clip: [10.0, 40.0, 400.0, 80.0], color: [0.9, 0.9, 1.0, 1.0] }];
+        let sig0 = text_layer_signature((1280, 800), (0.0, 0.0), &t0);
+        assert_eq!(sig0, text_layer_signature((1280, 800), (0.0, 0.0), &t0));
+        assert_ne!(sig0, text_layer_signature((1920, 1080), (0.0, 0.0), &t0));
+        assert_ne!(sig0, text_layer_signature((1280, 800), (5.0, 0.0), &t0));
+
+        let t_moved = [Text { label: &lab, x: 21.0, y: 50.0, clip: [10.0, 40.0, 400.0, 80.0], color: [0.9, 0.9, 1.0, 1.0] }];
+        assert_ne!(sig0, text_layer_signature((1280, 800), (0.0, 0.0), &t_moved));
+
+        let t_color = [Text { label: &lab, x: 20.0, y: 50.0, clip: [10.0, 40.0, 400.0, 80.0], color: [0.5, 0.5, 0.5, 1.0] }];
+        assert_ne!(sig0, text_layer_signature((1280, 800), (0.0, 0.0), &t_color));
+
+        lab.set(&mut fs, "example.com/other", 1.0);
+        assert_ne!(lab.generation(), gen0);
+        let t_updated = [Text { label: &lab, x: 20.0, y: 50.0, clip: [10.0, 40.0, 400.0, 80.0], color: [0.9, 0.9, 1.0, 1.0] }];
+        assert_ne!(sig0, text_layer_signature((1280, 800), (0.0, 0.0), &t_updated));
     }
 
     #[test]

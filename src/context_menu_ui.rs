@@ -5,14 +5,19 @@
 //! пользовательской плотности, скругления, иконок, горячих клавиш, разделителей,
 //! подменю 1-го уровня и полной клавиатурной навигации.
 
+use std::collections::HashMap;
+
 use glyphon::FontSystem;
 
 use crate::anim::{Anim, FAST, NORMAL, Spring};
 use crate::context_menu::{
     ContextMenuScope, ContextMenuStyle, RuntimeMenuAction, RuntimeMenuEntry,
 };
-use crate::gfx::{Label, Quad, Text};
-use crate::panel::{Anchor, BR, El, Font, HIDDEN, Lay, Place, Q, R, Rule, SHOW_OMEGA, TL, anim_id, contains, vcut};
+use crate::gfx::{Quad, Text};
+use crate::panel::{
+    Anchor, BR, El, Font, HIDDEN, LabelCache, Lay, Place, Q, R, Rule, SHOW_OMEGA, TL, anim_id,
+    contains, vcut,
+};
 use crate::theme::{self, Rgba, mix, with_alpha};
 
 const MENU_MIN_W: f32 = 196.0;
@@ -59,8 +64,8 @@ pub struct ContextMenuUi {
     scroll: Anim,
     scroll_max: f32,
     scroll_rect: R,
-    labels: Vec<(String, f32, Font, Label)>,
-    anims: Vec<(u64, Anim)>,
+    labels: LabelCache,
+    anims: HashMap<u64, Anim>,
     els: Vec<El<ContextMenuHit>>,
     anchors: Vec<Anchor>,
     /// Границы всех нарисованных панелей (основная + подменю) в логических px
@@ -88,8 +93,8 @@ impl ContextMenuUi {
             scroll: Anim::new(0.0, NORMAL),
             scroll_max: 0.0,
             scroll_rect: [0.0; 4],
-            labels: Vec::new(),
-            anims: Vec::new(),
+            labels: LabelCache::new(),
+            anims: HashMap::new(),
             els: Vec::new(),
             anchors: Vec::new(),
             content_bounds: [0.0; 4],
@@ -380,30 +385,11 @@ impl ContextMenuUi {
     // ─────────── Кэш подписей и анимаций ───────────
 
     fn label_of(&mut self, fs: &mut FontSystem, text: &str, size: f32, font: Font) -> usize {
-        let scale = self.scale;
-        let i = match self
-            .labels
-            .iter()
-            .position(|(t, sz, f, _)| t == text && (*sz - size).abs() < 0.01 && *f == font)
-        {
-            Some(i) => i,
-            None => {
-                let mut l = match font {
-                    Font::Normal => Label::new(fs, size),
-                    Font::Bold => Label::bold(fs, size),
-                    Font::Icon => Label::icon(fs, size, text, scale),
-                };
-                l.set(fs, text, scale);
-                self.labels.push((text.to_string(), size, font, l));
-                self.labels.len() - 1
-            }
-        };
-        self.labels[i].3.set(fs, text, scale);
-        i
+        self.labels.get_or_insert(fs, text, size, font, self.scale)
     }
 
     fn text_w(&self, label: usize) -> f32 {
-        self.labels[label].3.width() / self.scale
+        self.labels.get(label).width() / self.scale
     }
 
     fn fit_label(&mut self, fs: &mut FontSystem, text: &str, size: f32, max_w: f32) -> usize {
@@ -431,14 +417,7 @@ impl ContextMenuUi {
     }
 
     fn anim(&mut self, id: u64, target: f32, rate: f32, dt: f32) -> f32 {
-        let i = match self.anims.iter().position(|(k, _)| *k == id) {
-            Some(i) => i,
-            None => {
-                self.anims.push((id, Anim::new(target, rate)));
-                self.anims.len() - 1
-            }
-        };
-        let a = &mut self.anims[i].1;
+        let a = self.anims.entry(id).or_insert_with(|| Anim::new(target, rate));
         a.set(target);
         self.busy |= a.step(dt);
         a.value
@@ -866,7 +845,7 @@ impl ContextMenuUi {
                     bg.push(quad);
                 }
                 El::Text { label, at, p, ax, clip, c } => {
-                    let l = &self.labels[*label].3;
+                    let l = self.labels.get(*label);
                     let (a, pa) = (an[*at], ph[*at]);
                     let x = pa.0 + ((p.0 - a.x) * s).round() - (ax * l.width()).round();
                     let cy = pa.1 + ((p.1 - a.y) * s).round();
