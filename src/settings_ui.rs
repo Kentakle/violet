@@ -513,6 +513,9 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                         Ctl::Toggle(Field::RestoreTabs, s.restore_tabs),
                     ),
                     Row::new(
+                        #[cfg(target_os = "macos")]
+                        lang.pick("Запускать вместе с macOS", "Launch with macOS"),
+                        #[cfg(not(target_os = "macos"))]
                         lang.pick("Запускать вместе с Windows", "Launch with Windows"),
                         Some(
                             lang.pick(
@@ -522,7 +525,8 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                             .into(),
                         ),
                         Ctl::Toggle(Field::Autostart, s.autostart),
-                    ),
+                    )
+                    .with_keywords("автозапуск запуск старт система windows macos startup autostart login"),
                 ],
             ),
             Group::new(
@@ -1214,6 +1218,13 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                     Row::new(
                         lang.pick("Режим меню страницы", "Page menu style"),
                         Some(
+                            #[cfg(target_os = "macos")]
+                            lang.pick(
+                                "Фирменное меню Violet или системное WebKit",
+                                "Custom Violet menu or native WebKit menu",
+                            )
+                            .into(),
+                            #[cfg(not(target_os = "macos"))]
                             lang.pick(
                                 "Фирменное меню Violet или системное WebView2",
                                 "Custom Violet menu or native WebView2 menu",
@@ -4760,7 +4771,11 @@ fn draw_context_menu_preview(
             let note = if st.page_menu_items.is_empty() {
                 Some(lang.pick("Все пункты скрыты — меню не откроется", "All items hidden — menu disabled"))
             } else if st.page_menu_mode == PageMenuMode::System {
-                Some(lang.pick("Системное меню WebView2", "Native WebView2 menu"))
+                if cfg!(target_os = "macos") {
+                    Some(lang.pick("Системное меню WebKit", "Native WebKit menu"))
+                } else {
+                    Some(lang.pick("Системное меню WebView2", "Native WebView2 menu"))
+                }
             } else {
                 None
             };

@@ -516,7 +516,11 @@ impl KeyCombo {
     fn format_with(self, sep: &str) -> String {
         let mut parts: Vec<&'static str> = Vec::with_capacity(4);
         if self.ctrl {
-            parts.push("Ctrl");
+            #[cfg(target_os = "macos")]
+            let m = if self.code == KeyCode::Tab { "Ctrl" } else { primary_mod_label() };
+            #[cfg(not(target_os = "macos"))]
+            let m = primary_mod_label();
+            parts.push(m);
         }
         if self.shift {
             parts.push("Shift");
@@ -530,11 +534,11 @@ impl KeyCombo {
         parts.join(sep)
     }
 
-    /// Предпросмотр зажатых модификаторов во время записи (`Ctrl + Shift + …`).
+    /// Предпросмотр зажатых модификаторов во время записи (`Ctrl + Shift + …` / `Cmd + Shift + …`).
     pub fn format_modifiers_preview(ctrl: bool, shift: bool, alt: bool) -> Option<String> {
         let mut parts: Vec<&'static str> = Vec::with_capacity(4);
         if ctrl {
-            parts.push("Ctrl");
+            parts.push(primary_mod_label());
         }
         if shift {
             parts.push("Shift");
@@ -583,7 +587,12 @@ impl KeyCombo {
             if part.is_empty() {
                 return None;
             }
-            if part.eq_ignore_ascii_case("ctrl") || part.eq_ignore_ascii_case("control") {
+            if part.eq_ignore_ascii_case("ctrl")
+                || part.eq_ignore_ascii_case("control")
+                || part.eq_ignore_ascii_case("cmd")
+                || part.eq_ignore_ascii_case("command")
+                || part.eq_ignore_ascii_case("meta")
+            {
                 ctrl = true;
             } else if part.eq_ignore_ascii_case("shift") {
                 shift = true;
@@ -857,6 +866,70 @@ pub fn by_code(code: KeyCode, ctrl: bool, shift: bool, alt: bool) -> Option<Hotk
     with_active(|b| b.by_code(code, ctrl, shift, alt))
 }
 
+/// Подпись основного модификатора для UI (`Ctrl` на Windows, `Cmd` на macOS).
+pub const fn primary_mod_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Cmd"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Ctrl"
+    }
+}
+
+/// Ищет активное сочетание по строковому `KeyboardEvent.code` браузера (используется в JS-мосте macOS).
+#[cfg(not(target_os = "windows"))]
+pub fn by_js_code(js_code: &str, ctrl: bool, shift: bool, alt: bool) -> Option<HotkeyMatch> {
+    let info = KEYS.iter().find(|k| {
+        k.id.eq_ignore_ascii_case(js_code)
+            || (js_code.len() == 4
+                && js_code.starts_with("Key")
+                && k.id.eq_ignore_ascii_case(&js_code[3..]))
+            || (js_code.len() == 6
+                && js_code.starts_with("Digit")
+                && k.id.eq_ignore_ascii_case(&js_code[5..]))
+    })?;
+    by_code(info.code, ctrl, shift, alt)
+}
+
+/// Сериализует активные сочетания в JSON-массив `[[js_code, ctrl, shift, alt], ...]`
+/// для синхронного перехвата в JS-мосте macOS (`WKWebView`).
+#[cfg(not(target_os = "windows"))]
+pub fn js_bindings_json(bindings: &HotkeyBindings) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for action in Action::ALL {
+        for combo in bindings.get(action) {
+            let Some(info) = KEYS.iter().find(|k| k.code == combo.code) else {
+                continue;
+            };
+            let js_code = if info.id.len() == 1 && info.id.as_bytes()[0].is_ascii_uppercase() {
+                format!("Key{}", info.id)
+            } else if info.id.len() == 1 && info.id.as_bytes()[0].is_ascii_digit() {
+                format!("Digit{}", info.id)
+            } else {
+                info.id.to_string()
+            };
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            use std::fmt::Write as _;
+            let _ = write!(
+                out,
+                "[\"{}\",{},{},{}]",
+                js_code,
+                u8::from(combo.ctrl),
+                u8::from(combo.shift),
+                u8::from(combo.alt)
+            );
+        }
+    }
+    out.push(']');
+    out
+}
+
 pub fn by_vk(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<HotkeyMatch> {
     with_active(|b| b.by_vk(vk, ctrl, shift, alt))
 }
@@ -973,26 +1046,27 @@ mod tests {
     #[test]
     fn default_formatting_and_lookup_match_expected_labels() {
         let b = HotkeyBindings::defaults();
-        assert_eq!(b.primary(Action::Settings).unwrap().format(), "Ctrl + ,");
-        assert_eq!(b.primary(Action::History).unwrap().format(), "Ctrl + H");
-        assert_eq!(b.primary(Action::Downloads).unwrap().format(), "Ctrl + J");
-        assert_eq!(b.primary(Action::Extensions).unwrap().format(), "Ctrl + .");
-        assert_eq!(b.primary(Action::Passwords).unwrap().format(), "Ctrl + /");
-        assert_eq!(b.primary(Action::Cookies).unwrap().format(), "Ctrl + ;");
-        assert_eq!(b.primary(Action::NewTab).unwrap().format(), "Ctrl + T");
-        assert_eq!(b.primary(Action::ReopenTab).unwrap().format(), "Ctrl + Shift + T");
+        let m = primary_mod_label();
+        assert_eq!(b.primary(Action::Settings).unwrap().format(), format!("{m} + ,"));
+        assert_eq!(b.primary(Action::History).unwrap().format(), format!("{m} + H"));
+        assert_eq!(b.primary(Action::Downloads).unwrap().format(), format!("{m} + J"));
+        assert_eq!(b.primary(Action::Extensions).unwrap().format(), format!("{m} + ."));
+        assert_eq!(b.primary(Action::Passwords).unwrap().format(), format!("{m} + /"));
+        assert_eq!(b.primary(Action::Cookies).unwrap().format(), format!("{m} + ;"));
+        assert_eq!(b.primary(Action::NewTab).unwrap().format(), format!("{m} + T"));
+        assert_eq!(b.primary(Action::ReopenTab).unwrap().format(), format!("{m} + Shift + T"));
         assert_eq!(b.primary(Action::PrevTab).unwrap().format(), "Ctrl + Shift + Tab");
         assert_eq!(b.primary(Action::Back).unwrap().format(), "Alt + ←");
         assert_eq!(b.primary(Action::Forward).unwrap().format(), "Alt + →");
         assert_eq!(b.combos(Action::Reload).len(), 2);
-        assert_eq!(b.combos(Action::Reload)[0].format(), "Ctrl + R");
+        assert_eq!(b.combos(Action::Reload)[0].format(), format!("{m} + R"));
         assert_eq!(b.combos(Action::Reload)[1].format(), "F5");
         assert_eq!(b.combos(Action::DevTools).len(), 2);
         assert_eq!(b.combos(Action::DevTools)[0].format(), "F12");
-        assert_eq!(b.combos(Action::DevTools)[1].format(), "Ctrl + Shift + I");
-        assert_eq!(b.primary(Action::InspectElement).unwrap().format(), "Ctrl + Shift + C");
-        assert_eq!(b.primary(Action::DevToolsConsole).unwrap().format(), "Ctrl + Shift + J");
-        assert_eq!(b.primary(Action::ViewSource).unwrap().format(), "Ctrl + U");
+        assert_eq!(b.combos(Action::DevTools)[1].format(), format!("{m} + Shift + I"));
+        assert_eq!(b.primary(Action::InspectElement).unwrap().format(), format!("{m} + Shift + C"));
+        assert_eq!(b.primary(Action::DevToolsConsole).unwrap().format(), format!("{m} + Shift + J"));
+        assert_eq!(b.primary(Action::ViewSource).unwrap().format(), format!("{m} + U"));
 
         // Нативные ускорители DevTools WebView2 распознаются точно
         assert!(is_native_webview_devtools_combo(Action::DevTools, 0x7B, false, false, false));

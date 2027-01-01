@@ -8,36 +8,47 @@
 //! чтобы показывать версию и описание из `manifest.json` (сам WebView2 отдаёт только id и имя).
 
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "windows")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "windows")]
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, ICoreWebView2_2, ICoreWebView2_13,
     ICoreWebView2BrowserExtension, ICoreWebView2DownloadOperation,
     ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Profile7,
 };
+#[cfg(target_os = "windows")]
 use webview2_com::{
     BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
     ProfileAddBrowserExtensionCompletedHandler,
     ProfileGetBrowserExtensionsCompletedHandler, StateChangedEventHandler, take_pwstr,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
     SIGDN_FILESYSPATH,
 };
+#[cfg(target_os = "windows")]
 use windows_core::{BOOL, Interface, PCWSTR, PWSTR};
-use wry::{WebView, WebViewExtWindows};
+use wry::WebView;
+#[cfg(target_os = "windows")]
+use wry::WebViewExtWindows;
 
 use crate::ext_store::{self, StoreKind, UnpackedExt};
 use crate::i18n::{self, Lang};
 
+#[cfg(target_os = "windows")]
 static DL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Встроенные системные компоненты WebView2/Edge — скрываем из списка пользователя
@@ -290,112 +301,503 @@ pub enum ExtEvent {
     FolderPicked(Option<PathBuf>),
 }
 
-// ─────────── WebView2 COM ───────────
+// ─────────── WebView2 COM (Windows) / статус WebKit (macOS) ───────────
 
-fn profile7(webview: &WebView, lang: Lang) -> Result<ICoreWebView2Profile7, String> {
-    let unsupported_msg =
-        lang.pick("Расширения требуют WebView2 Runtime 120 или новее", "Extensions require WebView2 Runtime 120 or newer");
-    let wv13: ICoreWebView2_13 = webview.webview().cast().map_err(|_| unsupported_msg.to_string())?;
-    let profile = unsafe { wv13.Profile() }.map_err(|e| match lang {
-        Lang::Ru => format!("Не удалось открыть профиль WebView2 ({:#x})", e.code().0 as u32),
-        Lang::En => format!("Failed to open WebView2 profile ({:#x})", e.code().0 as u32),
-    })?;
-    profile.cast().map_err(|_| unsupported_msg.to_string())
-}
+#[cfg(target_os = "windows")]
+mod backend {
+    use super::*;
 
-unsafe fn read_ext(ext: &ICoreWebView2BrowserExtension) -> Option<RawExtension> {
-    let mut id_pw = PWSTR::null();
-    unsafe { ext.Id(&mut id_pw) }.ok()?;
-    let id = take_pwstr(id_pw);
-    let mut name_pw = PWSTR::null();
-    unsafe { ext.Name(&mut name_pw) }.ok()?;
-    let name = take_pwstr(name_pw);
-    let mut enabled = BOOL::default();
-    unsafe { ext.IsEnabled(&mut enabled) }.ok()?;
-    let name = if name.trim().is_empty() { id.clone() } else { name };
-    Some(RawExtension { id, name, enabled: enabled.as_bool() })
-}
-
-fn hr_error(action: &str, code: i32, lang: Lang) -> String {
-    let u = code as u32;
-    match (u, lang) {
-        (0x8007_0057, Lang::Ru) => format!("{action}: неверная папка или повреждённый manifest.json"),
-        (0x8007_0057, Lang::En) => format!("{action}: invalid folder or corrupted manifest.json"),
-        (0x8007_0002 | 0x8007_0003, Lang::Ru) => format!("{action}: папка или manifest.json не найдены"),
-        (0x8007_0002 | 0x8007_0003, Lang::En) => format!("{action}: folder or manifest.json not found"),
-        (0x8007_0005, Lang::Ru) => format!("{action}: нет доступа к выбранной папке"),
-        (0x8007_0005, Lang::En) => format!("{action}: access denied to the selected folder"),
-        (0x8000_4001 | 0x8007_0032, Lang::Ru) => "Расширения не поддерживаются в этом профиле WebView2".into(),
-        (0x8000_4001 | 0x8007_0032, Lang::En) => "Extensions are not supported in this WebView2 profile".into(),
-        (_, Lang::Ru) => format!("{action} (код {u:#010x})"),
-        (_, Lang::En) => format!("{action} (code {u:#010x})"),
+    fn profile7(webview: &WebView, lang: Lang) -> Result<ICoreWebView2Profile7, String> {
+        let unsupported_msg =
+            lang.pick("Расширения требуют WebView2 Runtime 120 или новее", "Extensions require WebView2 Runtime 120 or newer");
+        let wv13: ICoreWebView2_13 = webview.webview().cast().map_err(|_| unsupported_msg.to_string())?;
+        let profile = unsafe { wv13.Profile() }.map_err(|e| match lang {
+            Lang::Ru => format!("Не удалось открыть профиль WebView2 ({:#x})", e.code().0 as u32),
+            Lang::En => format!("Failed to open WebView2 profile ({:#x})", e.code().0 as u32),
+        })?;
+        profile.cast().map_err(|_| unsupported_msg.to_string())
     }
-}
 
-/// Запросить актуальный список расширений из профиля WebView2
-pub fn fetch_list(webview: &WebView, lang: Lang, emit: impl Fn(ExtEvent) + Clone + 'static) {
-    let p7 = match profile7(webview, lang) {
-        Ok(p) => p,
-        Err(msg) => {
-            emit(ExtEvent::Loaded(Err(msg)));
+    unsafe fn read_ext(ext: &ICoreWebView2BrowserExtension) -> Option<RawExtension> {
+        let mut id_pw = PWSTR::null();
+        unsafe { ext.Id(&mut id_pw) }.ok()?;
+        let id = take_pwstr(id_pw);
+        let mut name_pw = PWSTR::null();
+        unsafe { ext.Name(&mut name_pw) }.ok()?;
+        let name = take_pwstr(name_pw);
+        let mut enabled = BOOL::default();
+        unsafe { ext.IsEnabled(&mut enabled) }.ok()?;
+        let name = if name.trim().is_empty() { id.clone() } else { name };
+        Some(RawExtension { id, name, enabled: enabled.as_bool() })
+    }
+
+    fn hr_error(action: &str, code: i32, lang: Lang) -> String {
+        let u = code as u32;
+        match (u, lang) {
+            (0x8007_0057, Lang::Ru) => format!("{action}: неверная папка или повреждённый manifest.json"),
+            (0x8007_0057, Lang::En) => format!("{action}: invalid folder or corrupted manifest.json"),
+            (0x8007_0002 | 0x8007_0003, Lang::Ru) => format!("{action}: папка или manifest.json не найдены"),
+            (0x8007_0002 | 0x8007_0003, Lang::En) => format!("{action}: folder or manifest.json not found"),
+            (0x8007_0005, Lang::Ru) => format!("{action}: нет доступа к выбранной папке"),
+            (0x8007_0005, Lang::En) => format!("{action}: access denied to the selected folder"),
+            (0x8000_4001 | 0x8007_0032, Lang::Ru) => "Расширения не поддерживаются в этом профиле WebView2".into(),
+            (0x8000_4001 | 0x8007_0032, Lang::En) => "Extensions are not supported in this WebView2 profile".into(),
+            (_, Lang::Ru) => format!("{action} (код {u:#010x})"),
+            (_, Lang::En) => format!("{action} (code {u:#010x})"),
+        }
+    }
+
+    pub fn fetch_list(webview: &WebView, lang: Lang, emit: impl Fn(ExtEvent) + Clone + 'static) {
+        let p7 = match profile7(webview, lang) {
+            Ok(p) => p,
+            Err(msg) => {
+                emit(ExtEvent::Loaded(Err(msg)));
+                return;
+            }
+        };
+        let load_err = lang.pick("Не удалось загрузить список расширений", "Failed to load extensions");
+        let emit_cb = emit.clone();
+        let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+            let res = if let Err(e) = hr {
+                Err(hr_error(load_err, e.code().0, lang))
+            } else if let Some(list) = list {
+                let mut out = Vec::new();
+                let mut count = 0u32;
+                if unsafe { list.Count(&mut count) }.is_ok() {
+                    for i in 0..count {
+                        if let Ok(ext) = unsafe { list.GetValueAtIndex(i) }
+                            && let Some(item) = unsafe { read_ext(&ext) }
+                        {
+                            if is_builtin(&item.id) {
+                                if !item.enabled {
+                                    let noop = BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())));
+                                    let _ = unsafe { ext.Enable(true, &noop) };
+                                }
+                                continue;
+                            }
+                            out.push(item);
+                        }
+                    }
+                }
+                Ok(out)
+            } else {
+                Ok(Vec::new())
+            };
+            emit_cb(ExtEvent::Loaded(res));
+            Ok(())
+        }));
+        if let Err(e) = unsafe { p7.GetBrowserExtensions(&handler) } {
+            emit(ExtEvent::Loaded(Err(hr_error(load_err, e.code().0, lang))));
+        }
+    }
+
+    pub fn browser_version(webview: &WebView) -> String {
+        if let Ok(wv2) = webview.webview().cast::<ICoreWebView2_2>()
+            && let Ok(env) = unsafe { wv2.Environment() }
+        {
+            let mut pw = PWSTR::null();
+            if unsafe { env.BrowserVersionString(&mut pw) }.is_ok() {
+                let s = take_pwstr(pw);
+                let ver = s.split_whitespace().next().unwrap_or("");
+                if !ver.is_empty() {
+                    return ver.to_string();
+                }
+            }
+        }
+        "134.0.0.0".to_string()
+    }
+
+    pub unsafe fn handle_crx_download(
+        args: &ICoreWebView2DownloadStartingEventArgs,
+        op: &ICoreWebView2DownloadOperation,
+        emit: &(impl Fn(ExtEvent) + Clone + Send + 'static),
+    ) {
+        unsafe {
+            let Some(dl_dir) = ext_store::downloads_dir() else { return };
+            if std::fs::create_dir_all(&dl_dir).is_err() {
+                return;
+            }
+            let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let tmp_path = dl_dir.join(format!("dl-{ts}-{seq}.crx"));
+            let wide: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            if args.SetResultFilePath(PCWSTR(wide.as_ptr())).is_err() {
+                return;
+            }
+            let _ = args.SetHandled(true);
+
+            let emit_state = emit.clone();
+            let path_for_cb = tmp_path.clone();
+            let mut fired = false;
+            let state_handler = StateChangedEventHandler::create(Box::new(move |op_opt, _| {
+                if fired {
+                    return Ok(());
+                }
+                let Some(op) = op_opt else { return Ok(()) };
+                let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                if op.State(&mut state).is_err() {
+                    return Ok(());
+                }
+                if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                    fired = true;
+                    install_from_crx_file(
+                        path_for_cb.clone(),
+                        InstallSource::CrxDownload,
+                        i18n::current(),
+                        emit_state.clone(),
+                    );
+                } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                    fired = true;
+                    let _ = std::fs::remove_file(&path_for_cb);
+                    let lang = i18n::current();
+                    emit_state(ExtEvent::Unpacked {
+                        source: InstallSource::CrxDownload,
+                        result: Err(lang
+                            .pick(
+                                "Загрузка файла расширения .crx была прервана",
+                                "Extension .crx download was interrupted",
+                            )
+                            .into()),
+                    });
+                }
+                Ok(())
+            }));
+            let mut st_token = 0i64;
+            let _ = op.add_StateChanged(&state_handler, &mut st_token);
+        }
+    }
+
+    pub fn add_unpacked_with_source(
+        webview: &WebView,
+        folder: PathBuf,
+        source: InstallSource,
+        expected_id: Option<String>,
+        fallback_manifest: Option<String>,
+        lang: Lang,
+        emit: impl Fn(ExtEvent) + Clone + 'static,
+    ) {
+        if !folder.is_dir() {
+            emit(ExtEvent::Added {
+                source,
+                expected_id,
+                folder,
+                result: Err(lang.pick("Выбранная папка не существует", "Selected folder does not exist").into()),
+                fallback_manifest: None,
+            });
             return;
         }
-    };
-    let load_err = lang.pick("Не удалось загрузить список расширений", "Failed to load extensions");
-    let emit_cb = emit.clone();
-    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
-        let res = if let Err(e) = hr {
-            Err(hr_error(load_err, e.code().0, lang))
-        } else if let Some(list) = list {
-            let mut out = Vec::new();
+        if !folder.join("manifest.json").is_file() {
+            emit(ExtEvent::Added {
+                source,
+                expected_id,
+                folder,
+                result: Err(lang
+                    .pick(
+                        "В выбранной папке нет файла manifest.json",
+                        "Selected folder does not contain manifest.json",
+                    )
+                    .into()),
+                fallback_manifest: None,
+            });
+            return;
+        }
+        let p7 = match profile7(webview, lang) {
+            Ok(p) => p,
+            Err(msg) => {
+                emit(ExtEvent::Added {
+                    source,
+                    expected_id,
+                    folder,
+                    result: Err(msg),
+                    fallback_manifest: None,
+                });
+                return;
+            }
+        };
+        let add_err = lang.pick("Не удалось добавить расширение", "Failed to add extension");
+        let read_err = lang.pick(
+            "Расширение добавлено, но не удалось прочитать его данные",
+            "Extension added, but failed to read its info",
+        );
+        let wide: Vec<u16> = folder.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let emit_cb = emit.clone();
+        let mut folder_slot = Some(folder.clone());
+        let mut source_slot = Some(source.clone());
+        let mut exp_slot = expected_id.clone();
+        let mut fb_slot = fallback_manifest;
+        let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
+            let source = source_slot.take().unwrap_or(InstallSource::Folder);
+            let expected_id = exp_slot.take();
+            let folder = folder_slot.take().unwrap_or_default();
+            let fb_raw = fb_slot.take();
+            let (res, fallback_manifest) = if let Err(e) = hr {
+                (Err(hr_error(add_err, e.code().0, lang)), fb_raw)
+            } else if let Some(ext) = ext {
+                match unsafe { read_ext(&ext) } {
+                    Some(raw) => (Ok(raw), None),
+                    None => (Err(read_err.into()), None),
+                }
+            } else {
+                (Err(add_err.into()), None)
+            };
+            emit_cb(ExtEvent::Added { source, expected_id, folder, result: res, fallback_manifest });
+            Ok(())
+        }));
+        if let Err(e) = unsafe { p7.AddBrowserExtension(PCWSTR(wide.as_ptr()), &handler) } {
+            emit(ExtEvent::Added {
+                source,
+                expected_id,
+                folder,
+                result: Err(hr_error(add_err, e.code().0, lang)),
+                fallback_manifest: None,
+            });
+        }
+    }
+
+    pub fn set_enabled(
+        webview: &WebView,
+        id: String,
+        enabled: bool,
+        reply: Option<(u64, u64)>,
+        lang: Lang,
+        emit: impl Fn(ExtEvent) + Clone + 'static,
+    ) {
+        let p7 = match profile7(webview, lang) {
+            Ok(p) => p,
+            Err(msg) => {
+                emit(ExtEvent::Toggled { reply, result: Err(msg) });
+                return;
+            }
+        };
+        let state_err = lang.pick("Не удалось изменить состояние", "Failed to change extension state");
+        let not_found_err = lang.pick("Расширение не найдено", "Extension not found");
+        let read_list_err = lang.pick("Не удалось прочитать список расширений", "Failed to read extensions list");
+        let toggle_err = lang.pick("Не удалось переключить расширение", "Failed to toggle extension");
+        let emit_cb = emit.clone();
+        let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+            if let Err(e) = hr {
+                emit_cb(ExtEvent::Toggled {
+                    reply,
+                    result: Err(hr_error(state_err, e.code().0, lang)),
+                });
+                return Ok(());
+            }
+            let Some(list) = list else {
+                emit_cb(ExtEvent::Toggled { reply, result: Err(not_found_err.into()) });
+                return Ok(());
+            };
             let mut count = 0u32;
-            if unsafe { list.Count(&mut count) }.is_ok() {
-                for i in 0..count {
-                    if let Ok(ext) = unsafe { list.GetValueAtIndex(i) }
-                        && let Some(item) = unsafe { read_ext(&ext) }
-                    {
-                        if is_builtin(&item.id) {
-                            // Если встроенный компонент успели выключить до скрытия — включаем обратно
-                            if !item.enabled {
-                                let noop = BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())));
-                                let _ = unsafe { ext.Enable(true, &noop) };
-                            }
-                            continue;
+            if unsafe { list.Count(&mut count) }.is_err() {
+                emit_cb(ExtEvent::Toggled { reply, result: Err(read_list_err.into()) });
+                return Ok(());
+            }
+            for i in 0..count {
+                if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
+                    let mut id_pw = PWSTR::null();
+                    if unsafe { ext.Id(&mut id_pw) }.is_ok() && take_pwstr(id_pw) == id {
+                        let emit_done = emit_cb.clone();
+                        let eh = BrowserExtensionEnableCompletedHandler::create(Box::new(move |hr| {
+                            let res = hr.map_err(|e| hr_error(toggle_err, e.code().0, lang));
+                            emit_done(ExtEvent::Toggled { reply, result: res });
+                            Ok(())
+                        }));
+                        if let Err(e) = unsafe { ext.Enable(enabled, &eh) } {
+                            emit_cb(ExtEvent::Toggled {
+                                reply,
+                                result: Err(hr_error(toggle_err, e.code().0, lang)),
+                            });
                         }
-                        out.push(item);
+                        return Ok(());
                     }
                 }
             }
-            Ok(out)
-        } else {
-            Ok(Vec::new())
-        };
-        emit_cb(ExtEvent::Loaded(res));
-        Ok(())
-    }));
-    if let Err(e) = unsafe { p7.GetBrowserExtensions(&handler) } {
-        emit(ExtEvent::Loaded(Err(hr_error(load_err, e.code().0, lang))));
-    }
-}
-
-/// Возвращает версию Chromium/Edge из среды WebView2 (для параметра `prodversion` при загрузке CRX).
-pub fn browser_version(webview: &WebView) -> String {
-    if let Ok(wv2) = webview.webview().cast::<ICoreWebView2_2>()
-        && let Ok(env) = unsafe { wv2.Environment() }
-    {
-        let mut pw = PWSTR::null();
-        if unsafe { env.BrowserVersionString(&mut pw) }.is_ok() {
-            let s = take_pwstr(pw);
-            let ver = s.split_whitespace().next().unwrap_or("");
-            if !ver.is_empty() {
-                return ver.to_string();
-            }
+            emit_cb(ExtEvent::Toggled { reply, result: Err(not_found_err.into()) });
+            Ok(())
+        }));
+        if let Err(e) = unsafe { p7.GetBrowserExtensions(&handler) } {
+            emit(ExtEvent::Toggled {
+                reply,
+                result: Err(hr_error(state_err, e.code().0, lang)),
+            });
         }
     }
-    "134.0.0.0".to_string()
+
+    pub fn remove(
+        webview: &WebView,
+        id: String,
+        reply: Option<(u64, u64)>,
+        lang: Lang,
+        emit: impl Fn(ExtEvent) + Clone + 'static,
+    ) {
+        let p7 = match profile7(webview, lang) {
+            Ok(p) => p,
+            Err(msg) => {
+                emit(ExtEvent::Removed { reply, result: Err(msg) });
+                return;
+            }
+        };
+        let remove_err = lang.pick("Не удалось удалить расширение", "Failed to remove extension");
+        let not_found_err = lang.pick("Расширение не найдено", "Extension not found");
+        let read_list_err = lang.pick("Не удалось прочитать список расширений", "Failed to read extensions list");
+        let emit_cb = emit.clone();
+        let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+            if let Err(e) = hr {
+                emit_cb(ExtEvent::Removed {
+                    reply,
+                    result: Err(hr_error(remove_err, e.code().0, lang)),
+                });
+                return Ok(());
+            }
+            let Some(list) = list else {
+                emit_cb(ExtEvent::Removed { reply, result: Err(not_found_err.into()) });
+                return Ok(());
+            };
+            let mut count = 0u32;
+            if unsafe { list.Count(&mut count) }.is_err() {
+                emit_cb(ExtEvent::Removed { reply, result: Err(read_list_err.into()) });
+                return Ok(());
+            }
+            for i in 0..count {
+                if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
+                    let mut id_pw = PWSTR::null();
+                    if unsafe { ext.Id(&mut id_pw) }.is_ok() && take_pwstr(id_pw) == id {
+                        let id_done = id.clone();
+                        let emit_done = emit_cb.clone();
+                        let rh = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |hr| {
+                            let res = hr
+                                .map(|_| id_done.clone())
+                                .map_err(|e| hr_error(remove_err, e.code().0, lang));
+                            emit_done(ExtEvent::Removed { reply, result: res });
+                            Ok(())
+                        }));
+                        if let Err(e) = unsafe { ext.Remove(&rh) } {
+                            emit_cb(ExtEvent::Removed {
+                                reply,
+                                result: Err(hr_error(remove_err, e.code().0, lang)),
+                            });
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            emit_cb(ExtEvent::Removed { reply, result: Err(not_found_err.into()) });
+            Ok(())
+        }));
+        if let Err(e) = unsafe { p7.GetBrowserExtensions(&handler) } {
+            emit(ExtEvent::Removed {
+                reply,
+                result: Err(hr_error(remove_err, e.code().0, lang)),
+            });
+        }
+    }
+
+    pub fn pick_folder_blocking(lang: Lang) -> Option<PathBuf> {
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+            let res = (|| -> windows_core::Result<PathBuf> {
+                let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+                let opts = dialog.GetOptions()?;
+                dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+                let title_str = lang.pick(
+                    "Выберите папку с расширением (manifest.json)\0",
+                    "Select extension folder (manifest.json)\0",
+                );
+                let title: Vec<u16> = title_str.encode_utf16().collect();
+                let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+                dialog.Show(None)?;
+                let item = dialog.GetResult()?;
+                let pw = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let text = pw.to_string()?;
+                CoTaskMemFree(Some(pw.0 as *const _));
+                Ok(PathBuf::from(text))
+            })();
+            if com_ok {
+                CoUninitialize();
+            }
+            res.ok()
+        }
+    }
 }
 
-/// Скачать и распаковать расширение из магазина в фоновом потоке.
+#[cfg(not(target_os = "windows"))]
+mod backend {
+    use super::*;
+
+    fn unsupported_msg(lang: Lang) -> String {
+        lang.pick(
+            "Расширения Chrome/Edge (.crx) доступны в версии для Windows (на macOS используется системный движок WebKit)",
+            "Chrome/Edge extensions (.crx) are available on Windows (macOS uses the native WebKit engine)",
+        )
+        .to_string()
+    }
+
+    pub fn fetch_list(_webview: &WebView, lang: Lang, emit: impl Fn(ExtEvent) + Clone + 'static) {
+        emit(ExtEvent::Loaded(Err(unsupported_msg(lang))));
+    }
+
+    pub fn browser_version(_webview: &WebView) -> String {
+        "134.0.0.0".to_string()
+    }
+
+    pub fn add_unpacked_with_source(
+        _webview: &WebView,
+        folder: PathBuf,
+        source: InstallSource,
+        expected_id: Option<String>,
+        _fallback_manifest: Option<String>,
+        lang: Lang,
+        emit: impl Fn(ExtEvent) + Clone + 'static,
+    ) {
+        emit(ExtEvent::Added {
+            source,
+            expected_id,
+            folder,
+            result: Err(unsupported_msg(lang)),
+            fallback_manifest: None,
+        });
+    }
+
+    pub fn set_enabled(
+        _webview: &WebView,
+        _id: String,
+        _enabled: bool,
+        reply: Option<(u64, u64)>,
+        lang: Lang,
+        emit: impl Fn(ExtEvent) + Clone + 'static,
+    ) {
+        emit(ExtEvent::Toggled { reply, result: Err(unsupported_msg(lang)) });
+    }
+
+    pub fn remove(
+        _webview: &WebView,
+        _id: String,
+        reply: Option<(u64, u64)>,
+        lang: Lang,
+        emit: impl Fn(ExtEvent) + Clone + 'static,
+    ) {
+        emit(ExtEvent::Removed { reply, result: Err(unsupported_msg(lang)) });
+    }
+
+    pub fn pick_folder_blocking(lang: Lang) -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::platform::mac::pick_folder(
+                lang.pick("Выберите папку с расширением (manifest.json)", "Select extension folder (manifest.json)"),
+                None,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = lang;
+            None
+        }
+    }
+}
+
+pub use backend::{add_unpacked_with_source, browser_version, fetch_list, remove, set_enabled};
+#[cfg(target_os = "windows")]
+pub use backend::handle_crx_download;
+
 pub fn install_from_store(
     store: StoreKind,
     ext_id: String,
@@ -410,7 +812,6 @@ pub fn install_from_store(
     });
 }
 
-/// Распаковать локальный `.crx` в фоновом потоке и удалить временный файл.
 pub fn install_from_crx_file(
     crx_path: PathBuf,
     source: InstallSource,
@@ -424,7 +825,6 @@ pub fn install_from_crx_file(
     });
 }
 
-/// Определяет, является ли перехваченная загрузка файлом расширения `.crx`.
 pub fn is_crx_download(mime: &str, uri: &str, result_path: &str) -> bool {
     let uri_path = uri.split(['?', '#']).next().unwrap_or("");
     mime.eq_ignore_ascii_case("application/x-chrome-extension")
@@ -432,342 +832,21 @@ pub fn is_crx_download(mime: &str, uri: &str, result_path: &str) -> bool {
         || uri_path.to_ascii_lowercase().ends_with(".crx")
 }
 
-/// Обрабатывает перехваченную загрузку `.crx` внутри общего обработчика `DownloadStarting`:
-/// сохраняет во временный файл и автоматически устанавливает расширение в Violet.
-pub unsafe fn handle_crx_download(
-    args: &ICoreWebView2DownloadStartingEventArgs,
-    op: &ICoreWebView2DownloadOperation,
-    emit: &(impl Fn(ExtEvent) + Clone + Send + 'static),
-) {
-    unsafe {
-        let Some(dl_dir) = ext_store::downloads_dir() else { return };
-        if std::fs::create_dir_all(&dl_dir).is_err() {
-            return;
-        }
-        let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let tmp_path = dl_dir.join(format!("dl-{ts}-{seq}.crx"));
-        let wide: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        if args.SetResultFilePath(PCWSTR(wide.as_ptr())).is_err() {
-            return;
-        }
-        let _ = args.SetHandled(true);
-
-        let emit_state = emit.clone();
-        let path_for_cb = tmp_path.clone();
-        let mut fired = false;
-        let state_handler = StateChangedEventHandler::create(Box::new(move |op_opt, _| {
-            if fired {
-                return Ok(());
-            }
-            let Some(op) = op_opt else { return Ok(()) };
-            let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
-            if op.State(&mut state).is_err() {
-                return Ok(());
-            }
-            if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                fired = true;
-                install_from_crx_file(
-                    path_for_cb.clone(),
-                    InstallSource::CrxDownload,
-                    i18n::current(),
-                    emit_state.clone(),
-                );
-            } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                fired = true;
-                let _ = std::fs::remove_file(&path_for_cb);
-                let lang = i18n::current();
-                emit_state(ExtEvent::Unpacked {
-                    source: InstallSource::CrxDownload,
-                    result: Err(lang
-                        .pick(
-                            "Загрузка файла расширения .crx была прервана",
-                            "Extension .crx download was interrupted",
-                        )
-                        .into()),
-                });
-            }
-            Ok(())
-        }));
-        let mut st_token = 0i64;
-        let _ = op.add_StateChanged(&state_handler, &mut st_token);
-    }
-}
-
-/// Добавить распакованное расширение из папки (должна содержать `manifest.json`)
 pub fn add_unpacked(webview: &WebView, folder: PathBuf, lang: Lang, emit: impl Fn(ExtEvent) + Clone + 'static) {
     add_unpacked_with_source(webview, folder, InstallSource::Folder, None, None, lang, emit);
 }
 
-/// Добавить распакованное расширение с привязкой к источнику (папка, магазин или `.crx`).
-pub fn add_unpacked_with_source(
-    webview: &WebView,
-    folder: PathBuf,
-    source: InstallSource,
-    expected_id: Option<String>,
-    fallback_manifest: Option<String>,
-    lang: Lang,
-    emit: impl Fn(ExtEvent) + Clone + 'static,
-) {
-    if !folder.is_dir() {
-        emit(ExtEvent::Added {
-            source,
-            expected_id,
-            folder,
-            result: Err(lang.pick("Выбранная папка не существует", "Selected folder does not exist").into()),
-            fallback_manifest: None,
-        });
-        return;
-    }
-    if !folder.join("manifest.json").is_file() {
-        emit(ExtEvent::Added {
-            source,
-            expected_id,
-            folder,
-            result: Err(lang
-                .pick(
-                    "В выбранной папке нет файла manifest.json",
-                    "Selected folder does not contain manifest.json",
-                )
-                .into()),
-            fallback_manifest: None,
-        });
-        return;
-    }
-    let p7 = match profile7(webview, lang) {
-        Ok(p) => p,
-        Err(msg) => {
-            emit(ExtEvent::Added {
-                source,
-                expected_id,
-                folder,
-                result: Err(msg),
-                fallback_manifest: None,
-            });
-            return;
-        }
-    };
-    let add_err = lang.pick("Не удалось добавить расширение", "Failed to add extension");
-    let read_err = lang.pick(
-        "Расширение добавлено, но не удалось прочитать его данные",
-        "Extension added, but failed to read its info",
-    );
-    let wide: Vec<u16> = folder.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let emit_cb = emit.clone();
-    let mut folder_slot = Some(folder.clone());
-    let mut source_slot = Some(source.clone());
-    let mut exp_slot = expected_id.clone();
-    let mut fb_slot = fallback_manifest;
-    let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
-        let source = source_slot.take().unwrap_or(InstallSource::Folder);
-        let expected_id = exp_slot.take();
-        let folder = folder_slot.take().unwrap_or_default();
-        let fb_raw = fb_slot.take();
-        let (res, fallback_manifest) = if let Err(e) = hr {
-            (Err(hr_error(add_err, e.code().0, lang)), fb_raw)
-        } else if let Some(ext) = ext {
-            match unsafe { read_ext(&ext) } {
-                Some(raw) => (Ok(raw), None),
-                None => (Err(read_err.into()), None),
-            }
-        } else {
-            (Err(add_err.into()), None)
-        };
-        emit_cb(ExtEvent::Added { source, expected_id, folder, result: res, fallback_manifest });
-        Ok(())
-    }));
-    if let Err(e) = unsafe { p7.AddBrowserExtension(PCWSTR(wide.as_ptr()), &handler) } {
-        emit(ExtEvent::Added {
-            source,
-            expected_id,
-            folder,
-            result: Err(hr_error(add_err, e.code().0, lang)),
-            fallback_manifest: None,
-        });
-    }
-}
-
-/// Включить или отключить расширение по его ID
-pub fn set_enabled(
-    webview: &WebView,
-    id: String,
-    enabled: bool,
-    reply: Option<(u64, u64)>,
-    lang: Lang,
-    emit: impl Fn(ExtEvent) + Clone + 'static,
-) {
-    let p7 = match profile7(webview, lang) {
-        Ok(p) => p,
-        Err(msg) => {
-            emit(ExtEvent::Toggled { reply, result: Err(msg) });
-            return;
-        }
-    };
-    let state_err = lang.pick("Не удалось изменить состояние", "Failed to change extension state");
-    let not_found_err = lang.pick("Расширение не найдено", "Extension not found");
-    let read_list_err = lang.pick("Не удалось прочитать список расширений", "Failed to read extensions list");
-    let toggle_err = lang.pick("Не удалось переключить расширение", "Failed to toggle extension");
-    let emit_cb = emit.clone();
-    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
-        if let Err(e) = hr {
-            emit_cb(ExtEvent::Toggled {
-                reply,
-                result: Err(hr_error(state_err, e.code().0, lang)),
-            });
-            return Ok(());
-        }
-        let Some(list) = list else {
-            emit_cb(ExtEvent::Toggled { reply, result: Err(not_found_err.into()) });
-            return Ok(());
-        };
-        let mut count = 0u32;
-        if unsafe { list.Count(&mut count) }.is_err() {
-            emit_cb(ExtEvent::Toggled { reply, result: Err(read_list_err.into()) });
-            return Ok(());
-        }
-        for i in 0..count {
-            if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
-                let mut id_pw = PWSTR::null();
-                if unsafe { ext.Id(&mut id_pw) }.is_ok() && take_pwstr(id_pw) == id {
-                    let emit_done = emit_cb.clone();
-                    let eh = BrowserExtensionEnableCompletedHandler::create(Box::new(move |hr| {
-                        let res = hr.map_err(|e| hr_error(toggle_err, e.code().0, lang));
-                        emit_done(ExtEvent::Toggled { reply, result: res });
-                        Ok(())
-                    }));
-                    if let Err(e) = unsafe { ext.Enable(enabled, &eh) } {
-                        emit_cb(ExtEvent::Toggled {
-                            reply,
-                            result: Err(hr_error(toggle_err, e.code().0, lang)),
-                        });
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        emit_cb(ExtEvent::Toggled { reply, result: Err(not_found_err.into()) });
-        Ok(())
-    }));
-    if let Err(e) = unsafe { p7.GetBrowserExtensions(&handler) } {
-        emit(ExtEvent::Toggled {
-            reply,
-            result: Err(hr_error(state_err, e.code().0, lang)),
-        });
-    }
-}
-
-/// Удалить расширение из профиля по его ID
-pub fn remove(
-    webview: &WebView,
-    id: String,
-    reply: Option<(u64, u64)>,
-    lang: Lang,
-    emit: impl Fn(ExtEvent) + Clone + 'static,
-) {
-    let p7 = match profile7(webview, lang) {
-        Ok(p) => p,
-        Err(msg) => {
-            emit(ExtEvent::Removed { reply, result: Err(msg) });
-            return;
-        }
-    };
-    let remove_err = lang.pick("Не удалось удалить расширение", "Failed to remove extension");
-    let not_found_err = lang.pick("Расширение не найдено", "Extension not found");
-    let read_list_err = lang.pick("Не удалось прочитать список расширений", "Failed to read extensions list");
-    let emit_cb = emit.clone();
-    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
-        if let Err(e) = hr {
-            emit_cb(ExtEvent::Removed {
-                reply,
-                result: Err(hr_error(remove_err, e.code().0, lang)),
-            });
-            return Ok(());
-        }
-        let Some(list) = list else {
-            emit_cb(ExtEvent::Removed { reply, result: Err(not_found_err.into()) });
-            return Ok(());
-        };
-        let mut count = 0u32;
-        if unsafe { list.Count(&mut count) }.is_err() {
-            emit_cb(ExtEvent::Removed { reply, result: Err(read_list_err.into()) });
-            return Ok(());
-        }
-        for i in 0..count {
-            if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
-                let mut id_pw = PWSTR::null();
-                if unsafe { ext.Id(&mut id_pw) }.is_ok() && take_pwstr(id_pw) == id {
-                    let id_done = id.clone();
-                    let emit_done = emit_cb.clone();
-                    let rh = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |hr| {
-                        let res = hr
-                            .map(|_| id_done.clone())
-                            .map_err(|e| hr_error(remove_err, e.code().0, lang));
-                        emit_done(ExtEvent::Removed { reply, result: res });
-                        Ok(())
-                    }));
-                    if let Err(e) = unsafe { ext.Remove(&rh) } {
-                        emit_cb(ExtEvent::Removed {
-                            reply,
-                            result: Err(hr_error(remove_err, e.code().0, lang)),
-                        });
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        emit_cb(ExtEvent::Removed { reply, result: Err(not_found_err.into()) });
-        Ok(())
-    }));
-    if let Err(e) = unsafe { p7.GetBrowserExtensions(&handler) } {
-        emit(ExtEvent::Removed {
-            reply,
-            result: Err(hr_error(remove_err, e.code().0, lang)),
-        });
-    }
-}
-
-// ─────────── Системный диалог выбора папки ───────────
-
-/// Открывает стандартный диалог Windows для выбора папки расширения в отдельном потоке,
-/// чтобы не блокировать и не реентерабельно вызывать цикл сообщений winit.
 pub fn pick_folder(lang: Lang, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
     let _ = std::thread::Builder::new().name("ext-folder-picker".into()).spawn(move || {
-        let picked = pick_folder_blocking(lang);
+        let picked = backend::pick_folder_blocking(lang);
         done(picked);
     });
-}
-
-fn pick_folder_blocking(lang: Lang) -> Option<PathBuf> {
-    unsafe {
-        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
-        let res = (|| -> windows_core::Result<PathBuf> {
-            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            let opts = dialog.GetOptions()?;
-            dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
-            let title_str = lang.pick(
-                "Выберите папку с расширением (manifest.json)\0",
-                "Select extension folder (manifest.json)\0",
-            );
-            let title: Vec<u16> = title_str.encode_utf16().collect();
-            let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
-            dialog.Show(None)?;
-            let item = dialog.GetResult()?;
-            let pw = item.GetDisplayName(SIGDN_FILESYSPATH)?;
-            let text = pw.to_string()?;
-            CoTaskMemFree(Some(pw.0 as *const _));
-            Ok(PathBuf::from(text))
-        })();
-        if com_ok {
-            CoUninitialize();
-        }
-        res.ok()
-    }
 }
 
 // ─────────── Хранение путей и чтение manifest.json ───────────
 
 fn paths_file() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA").ok().map(|p| PathBuf::from(p).join("Violet").join("extensions.ini"))
+    crate::platform::data_file("extensions.ini")
 }
 
 fn load_store_meta() -> (HashMap<String, PathBuf>, HashMap<String, String>) {

@@ -1120,9 +1120,23 @@ impl PasswordsUi {
         // ── Вариант А: ПИН-код Windows настроен → мастер-пароль создавать не нужно ──
         if !self.setup_use_password && store.win_hello.is_available() {
             let btn1_txt = if store.busy {
-                lang.pick("Подтверждение Windows Hello…", "Verifying Windows Hello…")
+                #[cfg(target_os = "macos")]
+                {
+                    lang.pick("Подтверждение Touch ID…", "Verifying Touch ID…")
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    lang.pick("Подтверждение Windows Hello…", "Verifying Windows Hello…")
+                }
             } else {
-                lang.pick("Открыть с ПИН-кодом Windows", "Continue with Windows PIN")
+                #[cfg(target_os = "macos")]
+                {
+                    lang.pick("Открыть с Touch ID / macOS", "Continue with Touch ID")
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    lang.pick("Открыть с ПИН-кодом Windows", "Continue with Windows PIN")
+                }
             };
             let btn2_txt = lang.pick("Задать мастер-пароль", "Use master password");
             let l1 = self.p.label(fs, btn1_txt, 12.5, true);
@@ -1147,6 +1161,9 @@ impl PasswordsUi {
             l.text(kic, ca, (ix, y0 + 26.0), 0.0, lg.clip, fa(theme::ACCENT));
             let h1 = self.p.label(
                 fs,
+                #[cfg(target_os = "macos")]
+                lang.pick("Вход через Touch ID / macOS", "Sign in with Touch ID"),
+                #[cfg(not(target_os = "macos"))]
                 lang.pick("Вход по ПИН-коду Windows", "Sign in with Windows PIN"),
                 15.0,
                 true,
@@ -1154,6 +1171,12 @@ impl PasswordsUi {
             l.text(h1, ca, (ix + 24.0, y0 + 26.0), 0.0, lg.clip, fa(theme::TEXT));
             let sub = self.p.label(
                 fs,
+                #[cfg(target_os = "macos")]
+                lang.pick(
+                    "На Mac доступна системная проверка — отдельный пароль не нужен",
+                    "Touch ID / macOS login is available — no separate master password needed",
+                ),
+                #[cfg(not(target_os = "macos"))]
                 lang.pick(
                     "На ПК настроен ПИН-код Windows — создавать отдельный пароль не нужно",
                     "Windows PIN is configured — no separate master password needed",
@@ -1197,6 +1220,12 @@ impl PasswordsUi {
             let tip_y = if two_rows { y0 + 186.0 } else { y0 + 146.0 };
             let tip1 = self.p.label(
                 fs,
+                #[cfg(target_os = "macos")]
+                lang.pick(
+                    "Ключ хранилища (AES-256-GCM) защищён через Связку ключей macOS и Touch ID.",
+                    "Vault key (AES-256-GCM) is protected via macOS Keychain and Touch ID.",
+                ),
+                #[cfg(not(target_os = "macos"))]
                 lang.pick(
                     "Ключ хранилища (AES-256-GCM) защищён через Windows DPAPI и ПИН-код Windows Hello.",
                     "Vault key (AES-256-GCM) is protected via Windows DPAPI and your Windows Hello PIN.",
@@ -1569,6 +1598,12 @@ impl PasswordsUi {
             l.text(h1, ca, (ix + 24.0, y0 + 28.0), 0.0, lg.clip, fa(theme::TEXT));
             let sub = self.p.label(
                 fs,
+                #[cfg(target_os = "macos")]
+                lang.pick(
+                    "Подтвердите вход через Touch ID или пароль macOS",
+                    "Verify with Touch ID or your macOS password",
+                ),
+                #[cfg(not(target_os = "macos"))]
                 lang.pick(
                     "Подтвердите вход ПИН-кодом или биометрией Windows Hello",
                     "Verify with your Windows PIN or Windows Hello biometrics",
@@ -1579,11 +1614,32 @@ impl PasswordsUi {
             l.text(sub, ca, (ix, y0 + 52.0), 0.0, lg.clip, fa(theme::TEXT_DIM));
 
             let btn_txt = if store.busy {
-                lang.pick("Подтверждение Windows Hello…", "Verifying Windows Hello…")
+                #[cfg(target_os = "macos")]
+                {
+                    lang.pick("Подтверждение Touch ID…", "Verifying Touch ID…")
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    lang.pick("Подтверждение Windows Hello…", "Verifying Windows Hello…")
+                }
             } else if store.win_hello == HelloAvailability::Unknown {
-                lang.pick("Проверка Windows Hello…", "Checking Windows Hello…")
+                #[cfg(target_os = "macos")]
+                {
+                    lang.pick("Проверка Touch ID…", "Checking Touch ID…")
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    lang.pick("Проверка Windows Hello…", "Checking Windows Hello…")
+                }
             } else {
-                lang.pick("Войти по ПИН-коду Windows", "Unlock with Windows PIN")
+                #[cfg(target_os = "macos")]
+                {
+                    lang.pick("Войти через Touch ID", "Unlock with Touch ID")
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    lang.pick("Войти по ПИН-коду Windows", "Unlock with Windows PIN")
+                }
             };
             let bl = self.p.label(fs, btn_txt, 12.5, true);
             let bw = (self.p.text_w(bl) + 36.0).clamp(210.0, iw);
@@ -2258,14 +2314,38 @@ impl PasswordsUi {
         l.text(stl, ca, (ix, y0 + 74.0), 0.0, lg.clip, fa(theme::TEXT));
 
         let crypto_desc = match store.vault_auth {
-            VaultAuth::WindowsHello => lang.pick(
-                "Защита: ПИН-код Windows (Windows Hello) · DPAPI + AES-256-GCM · без истории Win+V",
-                "Protection: Windows PIN (Windows Hello) · DPAPI + AES-256-GCM · hidden from Win+V",
-            ),
-            VaultAuth::MasterPassword => lang.pick(
-                "Защита: Argon2id (64 МБ, t=3) · AES-256-GCM (CNG) · без истории Win+V",
-                "Protection: Argon2id (64 MiB, t=3) · AES-256-GCM (CNG) · hidden from Win+V",
-            ),
+            VaultAuth::WindowsHello => {
+                #[cfg(target_os = "macos")]
+                {
+                    lang.pick(
+                        "Защита: Touch ID / macOS · Keychain + AES-256-GCM · скрытый буфер",
+                        "Protection: Touch ID / macOS · Keychain + AES-256-GCM · concealed clipboard",
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    lang.pick(
+                        "Защита: ПИН-код Windows (Windows Hello) · DPAPI + AES-256-GCM · без истории Win+V",
+                        "Protection: Windows PIN (Windows Hello) · DPAPI + AES-256-GCM · hidden from Win+V",
+                    )
+                }
+            }
+            VaultAuth::MasterPassword => {
+                #[cfg(target_os = "macos")]
+                {
+                    lang.pick(
+                        "Защита: Argon2id (64 МБ, t=3) · AES-256-GCM · скрытый буфер macOS",
+                        "Protection: Argon2id (64 MiB, t=3) · AES-256-GCM · concealed clipboard",
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    lang.pick(
+                        "Защита: Argon2id (64 МБ, t=3) · AES-256-GCM (CNG) · без истории Win+V",
+                        "Protection: Argon2id (64 MiB, t=3) · AES-256-GCM (CNG) · hidden from Win+V",
+                    )
+                }
+            }
         };
         let crypto_info = self.p.label(fs, crypto_desc, 11.5, false);
         l.text(crypto_info, ca, (ix, y0 + 102.0), 0.0, lg.clip, fa(theme::TEXT_FAINT));
@@ -2278,6 +2358,9 @@ impl PasswordsUi {
 
         let (m_title, m_sub) = match store.vault_auth {
             VaultAuth::WindowsHello => (
+                #[cfg(target_os = "macos")]
+                lang.pick("Вход через Touch ID / macOS", "Touch ID / macOS protection"),
+                #[cfg(not(target_os = "macos"))]
                 lang.pick("Вход по ПИН-коду Windows", "Windows PIN protection"),
                 lang.pick(
                     "Отдельный мастер-пароль не нужен · можно переключиться на мастер-пароль",
@@ -2286,6 +2369,12 @@ impl PasswordsUi {
             ),
             VaultAuth::MasterPassword if store.win_hello.is_available() => (
                 lang.pick("Мастер-пароль", "Master password"),
+                #[cfg(target_os = "macos")]
+                lang.pick(
+                    "Можно сменить пароль или перейти на вход через Touch ID",
+                    "Change your password or switch to unlocking with Touch ID",
+                ),
+                #[cfg(not(target_os = "macos"))]
                 lang.pick(
                     "Можно сменить пароль или перейти на вход по ПИН-коду Windows",
                     "Change your password or switch to unlocking with your Windows PIN",
@@ -2324,6 +2413,9 @@ impl PasswordsUi {
                     );
                 }
                 VaultAuth::MasterPassword if store.win_hello.is_available() => {
+                    #[cfg(target_os = "macos")]
+                    let b1_txt = lang.pick("Перейти на Touch ID", "Switch to Touch ID");
+                    #[cfg(not(target_os = "macos"))]
                     let b1_txt = lang.pick("Перейти на ПИН-код Windows", "Switch to Windows PIN");
                     let b2_txt = lang.pick("Сменить пароль", "Change password");
                     let l1 = self.p.label(fs, b1_txt, 12.5, true);
@@ -3153,9 +3245,10 @@ mod tests {
             let hits = scan_hits(&ui);
             assert!(hits.contains(&PmHit::ToggleChangeMaster), "missing set master password button ({lang:?})");
 
-            // Проверяем, что подписи экранов Windows PIN умещаются в ширину карточки (514 px)
+            // Проверяем, что подписи экранов системной аутентификации умещаются в ширину карточки (514 px)
             let max_w = 820.0 - SIDE - 56.0 - 36.0;
-            for (txt, size) in [
+            #[cfg(not(target_os = "macos"))]
+            let samples = [
                 (
                     lang.pick(
                         "На ПК настроен ПИН-код Windows — создавать отдельный пароль не нужно",
@@ -3184,7 +3277,39 @@ mod tests {
                     ),
                     11.5,
                 ),
-            ] {
+            ];
+            #[cfg(target_os = "macos")]
+            let samples = [
+                (
+                    lang.pick(
+                        "На Mac настроены Touch ID / пароль — отдельный пароль не нужен",
+                        "Touch ID / macOS password is ready — no separate password needed",
+                    ),
+                    12.0,
+                ),
+                (
+                    lang.pick(
+                        "Ключ хранилища (AES-256-GCM) защищён через Связку ключей macOS и Touch ID.",
+                        "Vault key (AES-256-GCM) is protected via macOS Keychain and Touch ID.",
+                    ),
+                    11.5,
+                ),
+                (
+                    lang.pick(
+                        "Переключиться на мастер-пароль можно в любой момент в разделе «Безопасность».",
+                        "You can switch to a master password anytime in the \"Security\" section.",
+                    ),
+                    11.5,
+                ),
+                (
+                    lang.pick(
+                        "Защита: Touch ID / пароль macOS · Keychain + AES-256-GCM · скрытый буфер",
+                        "Protection: Touch ID / macOS password · Keychain + AES-256-GCM · concealed clipboard",
+                    ),
+                    11.5,
+                ),
+            ];
+            for (txt, size) in samples {
                 let lab = ui.p.label(&mut fs, txt, size, false);
                 let w = ui.p.text_w(lab);
                 assert!(w <= max_w, "label {txt:?} ({lang:?}) overflows card: {w:.1} > {max_w:.1}");

@@ -17,15 +17,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
     FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
 };
+#[cfg(target_os = "windows")]
 use windows_core::PCWSTR;
 
 use crate::crypto::{
@@ -615,7 +619,7 @@ impl PasswordStore {
 // ─────────── Фоновые операции (Argon2id + I/O вне UI-потока) ───────────
 
 pub fn vault_path() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA").ok().map(|p| PathBuf::from(p).join("Violet").join("vault.vlt"))
+    crate::platform::data_file("vault.vlt")
 }
 
 /// Определяет способ защиты существующего `vault.vlt` по первым 8 байтам файла.
@@ -1398,6 +1402,7 @@ if(p&&pw)fill(pw,p);
 
 // ─────────── Системные диалоги Windows (Экспорт .vpm / Импорт .vpm + .csv) ───────────
 
+#[cfg(target_os = "windows")]
 fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -1408,6 +1413,7 @@ pub fn pick_export_file(lang: Lang, done: impl FnOnce(Option<PathBuf>) + Send + 
     });
 }
 
+#[cfg(target_os = "windows")]
 fn pick_export_file_blocking(lang: Lang) -> Option<PathBuf> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
@@ -1445,12 +1451,25 @@ fn pick_export_file_blocking(lang: Lang) -> Option<PathBuf> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn pick_export_file_blocking(lang: Lang) -> Option<PathBuf> {
+    crate::platform::mac::pick_save_file(
+        lang.pick(
+            "Экспорт зашифрованного хранилища Violet",
+            "Export encrypted Violet password vault",
+        ),
+        "violet-passwords.vpm",
+        None,
+    )
+}
+
 pub fn pick_import_file(lang: Lang, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
     let _ = std::thread::Builder::new().name("pm-import-dialog".into()).spawn(move || {
         done(pick_import_file_blocking(lang));
     });
 }
 
+#[cfg(target_os = "windows")]
 fn pick_import_file_blocking(lang: Lang) -> Option<PathBuf> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
@@ -1491,6 +1510,17 @@ fn pick_import_file_blocking(lang: Lang) -> Option<PathBuf> {
         }
         res.ok()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn pick_import_file_blocking(lang: Lang) -> Option<PathBuf> {
+    crate::platform::mac::pick_open_file(
+        lang.pick(
+            "Импорт паролей (.vpm с паролем или .csv из браузера)",
+            "Import passwords (encrypted .vpm or browser .csv)",
+        ),
+        &["vpm", "csv", "vlt"],
+    )
 }
 
 // ─────────── Атомарная запись и JSON-сериализация хранилища ───────────

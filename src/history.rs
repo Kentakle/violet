@@ -9,12 +9,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "windows")]
 use webview2_com::ClearBrowsingDataCompletedHandler;
+#[cfg(target_os = "windows")]
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY, ICoreWebView2_13, ICoreWebView2Profile2,
 };
+#[cfg(target_os = "windows")]
 use windows_core::Interface;
-use wry::{WebView, WebViewExtWindows};
+use wry::WebView;
+#[cfg(target_os = "windows")]
+use wry::WebViewExtWindows;
 
 use crate::browser;
 use crate::i18n::{self, Lang};
@@ -973,15 +978,11 @@ pub fn now_unix_secs() -> i64 {
 }
 
 fn storage_path() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA")
-        .ok()
-        .map(|p| PathBuf::from(p).join("Violet").join("history.tsv"))
+    crate::platform::data_file("history.tsv")
 }
 
 fn exclusions_path() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA")
-        .ok()
-        .map(|p| PathBuf::from(p).join("Violet").join("history_exclusions.ini"))
+    crate::platform::data_file("history_exclusions.ini")
 }
 
 fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
@@ -1029,7 +1030,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Переводит Unix-время (секунды UTC) в локальную дату и время с учётом системного часового пояса Windows.
+/// Переводит Unix-время (секунды UTC) в локальную дату и время с учётом системного часового пояса.
 pub fn unix_to_local_datetime(unix_secs: i64) -> LocalDateTime {
     let utc = unix_to_datetime_with_offset(unix_secs, 0);
     #[cfg(windows)]
@@ -1054,6 +1055,24 @@ pub fn unix_to_local_datetime(unix_secs: i64) -> LocalDateTime {
                     day: st_local.day as u32,
                     hour: st_local.hour as u32,
                     minute: st_local.minute as u32,
+                };
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let t = unix_secs as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            let month = (tm.tm_mon + 1) as u32;
+            let day = tm.tm_mday as u32;
+            if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                return LocalDateTime {
+                    year: tm.tm_year + 1900,
+                    month,
+                    day,
+                    hour: tm.tm_hour.clamp(0, 23) as u32,
+                    minute: tm.tm_min.clamp(0, 59) as u32,
                 };
             }
         }
@@ -1212,8 +1231,8 @@ pub fn format_pages_count(n: usize, lang: Lang) -> String {
 
 // ─────────── Синхронизация очистки с WebView2 Profile ───────────
 
-/// Асинхронно очищает встроенную историю переходов профиля WebView2 за выбранный период
-/// (чтобы очищались и внутренние `:visited`-ссылки движка).
+/// Асинхронно очищает встроенную историю переходов движка за выбранный период.
+#[cfg(target_os = "windows")]
 pub fn clear_webview_history(webview: &WebView, range: ClearRange) {
     let Ok(wv13) = webview.webview().cast::<ICoreWebView2_13>() else { return };
     let Ok(profile) = (unsafe { wv13.Profile() }) else { return };
@@ -1236,6 +1255,13 @@ pub fn clear_webview_history(webview: &WebView, range: ClearRange) {
                 );
             }
         }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn clear_webview_history(webview: &WebView, range: ClearRange) {
+    if matches!(range, ClearRange::AllTime) {
+        let _ = webview.clear_all_browsing_data();
     }
 }
 

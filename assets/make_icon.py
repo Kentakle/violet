@@ -1,7 +1,7 @@
-"""Генератор логотипа Violet: рисует иконку (SDF + сглаживание) и собирает violet.ico.
+"""Генератор логотипа Violet: рисует иконку (SDF + сглаживание) и собирает violet.ico / violet.icns.
 
 Без внешних зависимостей. Запуск:  python assets/make_icon.py
-Результат: assets/violet.ico (16…256 px) и assets/violet.png (превью 256 px).
+Результат: assets/violet.ico (16…256 px), assets/violet.icns (macOS Retina) и assets/violet.png (превью 256 px).
 """
 import math
 import os
@@ -131,15 +131,44 @@ def ico(images):
     return head + dir_ + data
 
 
+def icns(images_by_size):
+    """Собирает macOS .icns с современными PNG-слоями (включая @2x Retina)."""
+    # (OSType, размер PNG)
+    slots = [
+        (b"icp4", 16),
+        (b"icp5", 32),
+        (b"icp6", 64),
+        (b"ic07", 128),
+        (b"ic08", 256),
+        (b"ic09", 512),
+        (b"ic10", 1024),
+        (b"ic11", 32),
+        (b"ic12", 64),
+        (b"ic13", 256),
+        (b"ic14", 512),
+    ]
+    body = bytearray()
+    for tag, size in slots:
+        blob = images_by_size[size]
+        body += tag + struct.pack(">I", 8 + len(blob)) + blob
+    return b"icns" + struct.pack(">I", 8 + len(body)) + bytes(body)
+
+
 def main():
-    images = []
-    for size in (256, 64, 48, 40, 32, 24, 20, 16):
-        images.append((size, png(size, render(size))))
+    ico_sizes = (256, 64, 48, 40, 32, 24, 20, 16)
+    icns_extra = (128, 512, 1024)
+    all_sizes = sorted(set(ico_sizes) | set(icns_extra))
+    rendered = {}
+    for size in all_sizes:
+        rendered[size] = png(size, render(size))
+    ico_images = [(size, rendered[size]) for size in ico_sizes]
     with open(os.path.join(HERE, "violet.ico"), "wb") as f:
-        f.write(ico(images))
+        f.write(ico(ico_images))
+    with open(os.path.join(HERE, "violet.icns"), "wb") as f:
+        f.write(icns(rendered))
     with open(os.path.join(HERE, "violet.png"), "wb") as f:
-        f.write(images[0][1])
-    print("ok:", [s for s, _ in images])
+        f.write(rendered[256])
+    print("ok:", all_sizes)
 
 
 if __name__ == "__main__":

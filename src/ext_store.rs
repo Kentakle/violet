@@ -12,12 +12,14 @@
 //!    вписывает `"key"` в `manifest.json` для сохранения точного ID магазина и
 //!    сохраняет расширение в `%LOCALAPPDATA%\Violet\Extensions\<id>`.
 
+#[cfg(target_os = "windows")]
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "windows")]
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
     WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE,
@@ -27,6 +29,7 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
+#[cfg(target_os = "windows")]
 use windows_core::PCWSTR;
 
 use crate::extensions::{Extension, json_top_string};
@@ -129,7 +132,7 @@ pub fn parse_store_url(url: &str) -> Option<(StoreKind, String)> {
 /// Папка, куда Violet распаковывает расширения из магазинов и `.crx`:
 /// `%LOCALAPPDATA%\Violet\Extensions`.
 pub fn managed_root() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA").ok().map(|p| PathBuf::from(p).join("Violet").join("Extensions"))
+    crate::platform::data_dir().map(|p| p.join("Extensions"))
 }
 
 /// Папка для временных скачанных `.crx`-файлов.
@@ -258,8 +261,10 @@ fn looks_like_crx_or_zip(data: &[u8]) -> bool {
 
 // ─────────── WinHTTP GET ───────────
 
+#[cfg(target_os = "windows")]
 struct HInternet(*mut c_void);
 
+#[cfg(target_os = "windows")]
 impl Drop for HInternet {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -270,10 +275,12 @@ impl Drop for HInternet {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(target_os = "windows")]
 fn split_http_url(url: &str) -> Option<(bool, &str, u16, &str)> {
     let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
@@ -296,6 +303,7 @@ fn split_http_url(url: &str) -> Option<(bool, &str, u16, &str)> {
     Some((https, host, port, path))
 }
 
+#[cfg(target_os = "windows")]
 fn http_get(url: &str, user_agent: &str, lang: Lang) -> Result<Vec<u8>, String> {
     let (https, host, port, path) = split_http_url(url)
         .ok_or_else(|| lang.pick("Некорректный адрес загрузки расширения", "Invalid extension download URL").to_string())?;
@@ -451,10 +459,36 @@ fn http_get(url: &str, user_agent: &str, lang: Lang) -> Result<Vec<u8>, String> 
     }
 }
 
-/// Лёгкий WinHTTP GET для фоновой загрузки небольших ресурсов (например, фавиконок сайтов).
+#[cfg(target_os = "macos")]
+fn http_get(url: &str, user_agent: &str, lang: Lang) -> Result<Vec<u8>, String> {
+    let resp = crate::platform::mac::http_get(url, user_agent, &[("Accept", "*/*")], MAX_CRX_BYTES, 60_000, true)?;
+    if resp.status == 204 || resp.status == 404 {
+        return Err(lang
+            .pick(
+                "Расширение недоступно для скачивания из этого магазина",
+                "Extension is not available for download from this store",
+            )
+            .into());
+    }
+    if resp.status != 200 {
+        return Err(match lang {
+            Lang::Ru => format!("Магазин вернул ошибку HTTP {}", resp.status),
+            Lang::En => format!("Store returned HTTP error {}", resp.status),
+        });
+    }
+    if resp.body.is_empty() {
+        return Err(lang
+            .pick("Магазин вернул пустой файл расширения", "Store returned an empty extension file")
+            .into());
+    }
+    Ok(resp.body)
+}
+
+/// Лёгкий HTTP GET для фоновой загрузки небольших ресурсов (например, фавиконок сайтов).
+#[cfg(target_os = "windows")]
 pub(crate) fn http_get_bytes(url: &str, timeout_ms: i32, max_bytes: usize) -> Option<Vec<u8>> {
     let (https, host, port, path) = split_http_url(url)?;
-    let ua_w = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Violet/0.1");
+    let ua_w = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Violet/0.5");
     let host_w = to_wide(host);
     let path_w = to_wide(path);
     let method_w = to_wide("GET");
@@ -555,6 +589,20 @@ pub(crate) fn http_get_bytes(url: &str, timeout_ms: i32, max_bytes: usize) -> Op
         }
         (!out.is_empty()).then_some(out)
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn http_get_bytes(url: &str, timeout_ms: i32, max_bytes: usize) -> Option<Vec<u8>> {
+    let resp = crate::platform::mac::http_get(
+        url,
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Violet/0.5",
+        &[("Accept", "image/*,*/*;q=0.8")],
+        max_bytes,
+        timeout_ms.max(1000) as u64,
+        true,
+    )
+    .ok()?;
+    (resp.status == 200 && !resp.body.is_empty()).then_some(resp.body)
 }
 
 // ─────────── Разбор CRX2 / CRX3 и распаковка ZIP ───────────

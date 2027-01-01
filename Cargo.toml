@@ -1,31 +1,52 @@
 [package]
 name = "violet"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-description = "Violet — лёгкий браузер: интерфейс на Rust + GPU, страницы через WebView2"
+description = "Violet — лёгкий браузер: интерфейс на Rust + GPU, страницы через WebView2 (Windows) и WKWebView (macOS)"
 
 [dependencies]
 # Окно и события
 winit = "0.30"
-# Отрисовка интерфейса на GPU. Только DirectX 12 — без Vulkan/GL, меньше кода и памяти.
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
 # Текст на GPU (cosmic-text + атлас глифов)
 glyphon = "0.12"
-# Движок страниц — системный WebView2
-wry = "0.58"
-# DWM: прячем окно, пока не отрисован первый кадр (без белой вспышки); WinHTTP — скачивание CRX; Registry — автозапуск; CNG/DPAPI/WinRT Hello/Clipboard/Shell — менеджер паролей
-windows = { version = "0.62", features = ["Security_Credentials_UI", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
-# Прямой доступ к WebView2 (уже тянется через wry): перехват хоткеев, когда фокус в странице
-webview2-com = "0.39"
-windows-core = "0.62"
-windows-future = "0.3"
+# Движок страниц — системный WebView2 (Windows) / WKWebView (macOS)
+wry = { version = "0.58", features = ["devtools"] }
 # Уже в дереве зависимостей (через glyphon/swash): распаковка Deflate в CRX/ZIP
 yazi = "0.2"
 arboard = { version = "3", default-features = false }
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "1.0"
 
-[build-dependencies]
+[target.'cfg(target_os = "windows")'.dependencies]
+# Отрисовка интерфейса на GPU. Только DirectX 12 — без Vulkan/GL, меньше кода и памяти.
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+# DWM: прячем окно, пока не отрисован первый кадр (без белой вспышки); WinHTTP — скачивание CRX; Registry — автозапуск; CNG/DPAPI/WinRT Hello/Clipboard/Shell — менеджер паролей
+windows = { version = "0.62", features = ["Security_Credentials_UI", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+# Прямой доступ к WebView2 (уже тянется через wry): перехват хоткеев, когда фокус в странице
+webview2-com = "0.39"
+windows-core = "0.62"
+windows-future = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Отрисовка интерфейса на GPU через Apple Metal
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
+# Чистая Rust-реализация AES-256-GCM (NIST SP 800-38D), совместимая с форматом хранилища VLT1
+aes-gcm = "0.10"
+# HTTPS-клиент поверх системного Security.framework (автообновление, загрузки, view-source)
+ureq = { version = "2.12", default-features = false, features = ["native-tls", "gzip"] }
+# Cookie-структура, уже используемая внутри wry
+cookie = "0.18"
+libc = "0.2"
+# Нативные Cocoa/WebKit привязки (уже в дереве зависимостей через wry и winit)
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSDate", "NSDictionary", "NSError", "NSFileManager", "NSObject", "NSString", "NSURL", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSApplication", "NSBitmapImageRep", "NSColor", "NSDockTile", "NSGraphics", "NSImage", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSResponder", "NSSavePanel", "NSScreen", "NSView", "NSWindow"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKSnapshotConfiguration", "WKWebView"] }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3"
 
 [profile.release]

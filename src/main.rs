@@ -25,6 +25,7 @@ mod page_source;
 mod panel;
 mod passwords;
 mod passwords_ui;
+mod platform;
 mod session;
 mod settings;
 mod settings_ui;
@@ -86,11 +87,22 @@ use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartC
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::monitor::MonitorHandle;
+#[cfg(target_os = "macos")]
+use winit::platform::macos::WindowAttributesExtMacOS;
+#[cfg(target_os = "windows")]
 use winit::platform::windows::{CornerPreference, IconExtWindows, WindowAttributesExtWindows};
-use winit::window::{CursorIcon, Icon, ResizeDirection, Window, WindowId};
+#[cfg(target_os = "windows")]
+use winit::window::Icon;
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
+#[cfg(target_os = "windows")]
 use wry::{
     MemoryUsageLevel, NewWindowResponse, Rect, ScrollBarStyle, WebContext,
     WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
+};
+#[cfg(not(target_os = "windows"))]
+use wry::{
+    NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, Rect, WebContext,
+    WebViewBuilder,
 };
 
 /// События жизненного цикла навигации верхнего фрейма WebView2 (с `NavigationId`).
@@ -138,6 +150,9 @@ enum UserEvent {
     SitePerm(SitePermEvent),
     /// Запрос контекстного меню внутри страницы от WebView2
     PageContextMenu(PageContextMenuRequest),
+    /// Снимок ПКМ внутри `WKWebView` (macOS JS-мост → `PageContextMenuRequest`)
+    #[cfg(not(target_os = "windows"))]
+    MacContextMenu(u64, String),
     /// Асинхронные события проверки и загрузки обновлений из GitHub Releases
     Update(UpdateEvent),
     /// Асинхронно снятый и декодированный кадр активной страницы для живого фона меню
@@ -217,6 +232,10 @@ struct State {
     /// чтобы не переключаться на эту вкладку и не менять адресную строку.
     page_info_tab: Option<u64>,
     context_menu_ui: ContextMenuUi,
+    #[cfg(not(target_os = "windows"))]
+    last_mac_ctx_link: Option<String>,
+    #[cfg(not(target_os = "windows"))]
+    last_mac_ctx_source: Option<String>,
     update_state: UpdateState,
     update_ui: UpdateUi,
     update_cancel: Option<Arc<AtomicBool>>,
@@ -310,25 +329,44 @@ impl ApplicationHandler<UserEvent> for App {
         if self.st.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("Violet")
-            // Логотип из ресурсов exe (см. build.rs): заголовок, Alt+Tab и панель задач
-            .with_window_icon(Icon::from_resource(1, None).ok())
-            .with_taskbar_icon(Icon::from_resource(1, None).ok())
             .with_inner_size(LogicalSize::new(1280.0, 800.0))
             .with_min_inner_size(LogicalSize::new(560.0, 320.0))
             .with_decorations(false)
-            .with_undecorated_shadow(true)
-            .with_corner_preference(CornerPreference::Round)
             .with_theme(Some(winit::window::Theme::Dark))
             .with_visible(false); // покажем после первого кадра — без белой вспышки
+        #[cfg(target_os = "windows")]
+        {
+            // Логотип из ресурсов exe (см. build.rs): заголовок, Alt+Tab и панель задач
+            attrs = attrs
+                .with_window_icon(Icon::from_resource(1, None).ok())
+                .with_taskbar_icon(Icon::from_resource(1, None).ok())
+                .with_undecorated_shadow(true)
+                .with_corner_preference(CornerPreference::Round);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            attrs = attrs.with_has_shadow(true);
+        }
         let window = Arc::new(el.create_window(attrs).expect("window"));
         set_cloak(&window, true);
+        #[cfg(target_os = "windows")]
         if let Some(h) = hwnd_of(&window) {
             set_dark_background(h);
             // Возвращаем окно туда и таким, каким его закрыли (пока оно ещё скрыто)
             if let Some(ws) = window_state::WindowState::load() {
                 ws.apply_rect(h);
+                if ws.maximized {
+                    window.set_maximized(true);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            set_dark_background_window(&window);
+            if let Some(ws) = window_state::WindowState::load() {
+                ws.apply_to_window(&window);
                 if ws.maximized {
                     window.set_maximized(true);
                 }
@@ -353,9 +391,7 @@ impl ApplicationHandler<UserEvent> for App {
         browser.size = (size.width, size.height);
         browser.maximized = window.is_maximized();
 
-        let profile = std::env::var("LOCALAPPDATA")
-            .map(|p| std::path::PathBuf::from(p).join("Violet").join("Profile"))
-            .ok();
+        let profile = platform::data_dir().map(|p| p.join("Profile"));
         let monitor = window.current_monitor();
         let frame_dt = refresh_period(monitor.as_ref());
 
@@ -381,6 +417,10 @@ impl ApplicationHandler<UserEvent> for App {
             page_info_ui: PageInfoUi::new(),
             page_info_tab: None,
             context_menu_ui: ContextMenuUi::new(),
+            #[cfg(not(target_os = "windows"))]
+            last_mac_ctx_link: None,
+            #[cfg(not(target_os = "windows"))]
+            last_mac_ctx_source: None,
             update_state: UpdateState::default(),
             update_ui: UpdateUi::new(),
             update_cancel: None,
@@ -455,9 +495,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         if let Some(mut st) = self.st.take() {
-            if let Some(ws) = hwnd_of(&st.window).and_then(window_state::WindowState::capture) {
-                ws.save();
-            }
+            save_window_state(&st.window);
             st.save_session();
             if st.settings.clear_history_on_exit {
                 st.history.clear_all();
@@ -678,6 +716,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Cookies(ev) => st.handle_cookie_event(ev),
             UserEvent::SitePerm(ev) => st.handle_site_perm_event(ev),
             UserEvent::PageContextMenu(req) => st.handle_page_context_menu(req),
+            #[cfg(not(target_os = "windows"))]
+            UserEvent::MacContextMenu(tab_id, json) => st.handle_mac_context_menu(tab_id, &json),
             UserEvent::Update(ev) => st.handle_update_event(ev),
             UserEvent::PageCaptured { generation, tab_id, seq, frame } => {
                 st.handle_page_captured(generation, tab_id, seq, frame);
@@ -722,7 +762,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => {
                 st.mods = m.state();
                 if st.overlay == Some(OverlayKind::Settings) && st.ui.is_open() && st.ui.is_recording_hotkey() {
-                    st.ui.set_recording_mods(st.mods.control_key(), st.mods.shift_key(), st.mods.alt_key());
+                    st.ui.set_recording_mods(primary_mod_for_recording(st.mods), st.mods.shift_key(), st.mods.alt_key());
                     st.window.request_redraw();
                 }
             }
@@ -981,8 +1021,7 @@ impl State {
             if let Some(t) = self.browser.tab_mut(active_id) {
                 if t.reveal.ready {
                     if t.reveal.clipped {
-                        set_webview_clipped(t.webview.hwnd(), false);
-                        t.reveal.clipped = false;
+                        set_tab_clipped(t, false);
                     }
                     let _ = t.webview.set_bounds(bounds);
                     let _ = t.webview.set_visible(true);
@@ -1316,77 +1355,97 @@ impl State {
     /// (`Chrome_WidgetWin_1`, `Intermediate D3D Window`) приняли размер страницы (и «Главная» догрузилась).
     /// Если `Intermediate D3D Window` застрял в начальном половинном размере — пинает его 1px-толчком.
     fn try_reveal_active_tab(&mut self) {
-        if self.overlay.is_some() {
-            return;
-        }
-        let expected = self.page_size_px();
-        let bounds = self.page_bounds();
-        let nudged_bounds = self.page_bounds_sized((expected.0 - 1).max(1), expected.1);
-        let Some(t) = self.browser.tab_mut(self.browser.active) else { return };
-        if t.closing {
-            return;
-        }
-        let now = Instant::now();
-
-        // Возвращаем полную ширину после 1px-толчка (20 мс паузы не дают Chromium склеить два SetBounds)
-        if let Some(restore_at) = t.reveal.nudge_restore_at {
-            if now >= restore_at {
-                t.reveal.nudge_restore_at = None;
-                t.reveal.last_nudge = Some(now);
+        #[cfg(not(target_os = "windows"))]
+        {
+            if self.overlay.is_some() {
+                return;
+            }
+            let bounds = self.page_bounds();
+            if let Some(t) = self.browser.tab_mut(self.browser.active)
+                && !t.closing
+                && !t.reveal.ready
+            {
+                t.reveal.ready = true;
+                t.reveal.since = None;
                 let _ = t.webview.set_bounds(bounds);
+                let _ = t.webview.set_visible(true);
             }
             return;
         }
+        #[cfg(target_os = "windows")]
+        {
+            if self.overlay.is_some() {
+                return;
+            }
+            let expected = self.page_size_px();
+            let bounds = self.page_bounds();
+            let nudged_bounds = self.page_bounds_sized((expected.0 - 1).max(1), expected.1);
+            let Some(t) = self.browser.tab_mut(self.browser.active) else { return };
+            if t.closing {
+                return;
+            }
+            let now = Instant::now();
 
-        if !t.reveal.ready {
-            let since = *t.reveal.since.get_or_insert(now);
-            let elapsed = now.saturating_duration_since(since);
-            let st = inspect_webview_children(t.webview.hwnd(), expected);
-            match decide_tab_reveal(
-                st,
-                t.reveal.wait_load,
-                elapsed,
-                t.reveal.nudge_count,
-                t.reveal.last_nudge.map(|last| now.saturating_duration_since(last)),
-            ) {
-                RevealDecision::Wait => return,
-                RevealDecision::Nudge => {
+            // Возвращаем полную ширину после 1px-толчка (20 мс паузы не дают Chromium склеить два SetBounds)
+            if let Some(restore_at) = t.reveal.nudge_restore_at {
+                if now >= restore_at {
+                    t.reveal.nudge_restore_at = None;
+                    t.reveal.last_nudge = Some(now);
+                    let _ = t.webview.set_bounds(bounds);
+                }
+                return;
+            }
+
+            if !t.reveal.ready {
+                let since = *t.reveal.since.get_or_insert(now);
+                let elapsed = now.saturating_duration_since(since);
+                let st = inspect_webview_children(t.webview.hwnd(), expected);
+                match decide_tab_reveal(
+                    st,
+                    t.reveal.wait_load,
+                    elapsed,
+                    t.reveal.nudge_count,
+                    t.reveal.last_nudge.map(|last| now.saturating_duration_since(last)),
+                ) {
+                    RevealDecision::Wait => return,
+                    RevealDecision::Nudge => {
+                        t.reveal.nudge_count += 1;
+                        t.reveal.nudge_restore_at = Some(now + D3D_NUDGE_HOLD);
+                        let _ = t.webview.set_bounds(nudged_bounds);
+                        return;
+                    }
+                    RevealDecision::Unclip => {
+                        t.reveal.ready = true;
+                        t.reveal.since = None;
+                        if t.reveal.clipped {
+                            set_webview_clipped(t.webview.hwnd(), false);
+                            t.reveal.clipped = false;
+                        }
+                        if !st.d3d_ok {
+                            t.reveal.watch_d3d_until = Some(now + D3D_LATE_WATCH);
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Присмотр за поздним появлением `Intermediate D3D Window` (холодный старт GPU)
+            if let Some(until) = t.reveal.watch_d3d_until {
+                if now >= until {
+                    t.reveal.watch_d3d_until = None;
+                    return;
+                }
+                let st = inspect_webview_children(t.webview.hwnd(), expected);
+                if st.d3d_ok && !st.d3d_undersized {
+                    t.reveal.watch_d3d_until = None;
+                } else if st.d3d_undersized
+                    && t.reveal.nudge_count < D3D_NUDGE_MAX
+                    && t.reveal.last_nudge.is_none_or(|last| now.saturating_duration_since(last) >= D3D_NUDGE_RETRY)
+                {
                     t.reveal.nudge_count += 1;
                     t.reveal.nudge_restore_at = Some(now + D3D_NUDGE_HOLD);
                     let _ = t.webview.set_bounds(nudged_bounds);
-                    return;
                 }
-                RevealDecision::Unclip => {
-                    t.reveal.ready = true;
-                    t.reveal.since = None;
-                    if t.reveal.clipped {
-                        set_webview_clipped(t.webview.hwnd(), false);
-                        t.reveal.clipped = false;
-                    }
-                    if !st.d3d_ok {
-                        t.reveal.watch_d3d_until = Some(now + D3D_LATE_WATCH);
-                    }
-                }
-            }
-            return;
-        }
-
-        // Присмотр за поздним появлением `Intermediate D3D Window` (холодный старт GPU)
-        if let Some(until) = t.reveal.watch_d3d_until {
-            if now >= until {
-                t.reveal.watch_d3d_until = None;
-                return;
-            }
-            let st = inspect_webview_children(t.webview.hwnd(), expected);
-            if st.d3d_ok && !st.d3d_undersized {
-                t.reveal.watch_d3d_until = None;
-            } else if st.d3d_undersized
-                && t.reveal.nudge_count < D3D_NUDGE_MAX
-                && t.reveal.last_nudge.is_none_or(|last| now.saturating_duration_since(last) >= D3D_NUDGE_RETRY)
-            {
-                t.reveal.nudge_count += 1;
-                t.reveal.nudge_restore_at = Some(now + D3D_NUDGE_HOLD);
-                let _ = t.webview.set_bounds(nudged_bounds);
             }
         }
     }
@@ -1418,23 +1477,21 @@ impl State {
     ) -> Option<u64> {
         let id = self.browser.alloc_id();
         let bounds = self.page_bounds();
+        #[cfg(target_os = "windows")]
         let env = self.any_webview().map(|wv| wv.environment());
         let (p1, p4) = (self.proxy.clone(), self.proxy.clone());
         let is_view_source = url.is_some_and(page_source::is_view_source_url);
+        #[cfg(target_os = "windows")]
         let sync_store_script = lazy.is_none() && url.is_some_and(ext_store::is_trusted_store_url);
         let lang = self.settings.lang;
         let initial_home_html = (url.is_none() && lazy.is_none()).then(|| self.render_home_html(id));
+        #[cfg(not(target_os = "windows"))]
+        let mac_bridge_js = mac_page_bridge_script(&self.settings);
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_ctx)
             .with_devtools(true)
-            .with_browser_extensions_enabled(true)
             .with_bounds(bounds)
-            // Создаём скрытым: wry вызывает SetIsVisible(true) до SetBounds, из-за чего
-            // WebView2 успевает показать Chrome_WidgetWin_1 / Intermediate D3D Window
-            // с дефолтным размером (пол-экрана) и чёрной кистью (#000000).
             .with_visible(false)
             .with_background_color(theme::page_bg_u8())
-            .with_theme(wry::Theme::Dark)
-            .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
             .with_focused(false)
             .with_document_title_changed_handler(move |t| {
                 let _ = p1.send_event(UserEvent::Title(id, t));
@@ -1444,11 +1501,209 @@ impl State {
                 let _ = p4.send_event(UserEvent::OpenTab(url));
                 NewWindowResponse::Deny
             });
-        if sync_store_script {
-            builder = builder.with_initialization_script(ext_store::STORE_INIT_SCRIPT);
+        #[cfg(target_os = "windows")]
+        {
+            builder = builder
+                .with_browser_extensions_enabled(true)
+                .with_theme(wry::Theme::Dark)
+                .with_scroll_bar_style(ScrollBarStyle::FluentOverlay);
+            if sync_store_script {
+                builder = builder.with_initialization_script(ext_store::STORE_INIT_SCRIPT);
+            }
+            if let Some(env) = env {
+                builder = builder.with_environment(env);
+            }
         }
-        if let Some(env) = env {
-            builder = builder.with_environment(env);
+        #[cfg(not(target_os = "windows"))]
+        {
+            use std::sync::Mutex;
+            use std::sync::atomic::AtomicU64;
+
+            let nav_seq = Arc::new(AtomicU64::new(1));
+            let active_nav = Arc::new(AtomicU64::new(0));
+            let current_url = Arc::new(Mutex::new(url.unwrap_or("").to_string()));
+            let dl_ops: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+
+            let p_load = self.proxy.clone();
+            let cur_load = Arc::clone(&current_url);
+            let nav_seq_c = Arc::clone(&nav_seq);
+            let active_nav_c = Arc::clone(&active_nav);
+
+            let p_ipc = self.proxy.clone();
+            let cur_ipc = Arc::clone(&current_url);
+
+            let p_dl_start = self.proxy.clone();
+            let dl_ops_start = Arc::clone(&dl_ops);
+
+            let p_dl_done = self.proxy.clone();
+            let dl_ops_done = Arc::clone(&dl_ops);
+            let dl_lang = lang;
+
+            let cur_perm = Arc::clone(&current_url);
+
+            builder = builder
+                .with_back_forward_navigation_gestures(true)
+                .with_initialization_script(&mac_bridge_js)
+                .with_initialization_script(passwords::LOGIN_CAPTURE_INIT_SCRIPT)
+                .with_on_page_load_handler(move |ev, loaded_url| {
+                    if let Ok(mut g) = cur_load.lock() {
+                        *g = loaded_url.clone();
+                    }
+                    match ev {
+                        PageLoadEvent::Started => {
+                            let nav_id = nav_seq_c.fetch_add(1, Ordering::Relaxed);
+                            active_nav_c.store(nav_id, Ordering::Relaxed);
+                            let _ = p_load.send_event(UserEvent::Nav(
+                                id,
+                                NavEvent::Starting { nav_id, url: loaded_url },
+                            ));
+                        }
+                        PageLoadEvent::Finished => {
+                            let nav_id = active_nav_c.load(Ordering::Relaxed).max(1);
+                            let _ = p_load.send_event(UserEvent::Nav(
+                                id,
+                                NavEvent::Completed { nav_id, url: loaded_url },
+                            ));
+                        }
+                    }
+                })
+                .with_ipc_handler(move |req| {
+                    let src = req.uri().to_string();
+                    let body = req.into_body();
+                    if let Some(rest) = body.strip_prefix("VIOLET_MAC_KEY|") {
+                        let mut parts = rest.split('|');
+                        if let (Some(code), Some(c), Some(s), Some(a), Some(r)) = (
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                            parts.next(),
+                        ) {
+                            let ctrl = c == "1";
+                            let shift = s == "1";
+                            let alt = a == "1";
+                            let repeat = r == "1";
+                            if !repeat {
+                                hotkeys::release();
+                            }
+                            if let Some(hk) = hotkeys::by_js_code(code, ctrl, shift, alt) {
+                                hotkeys::hold(hk);
+                                let _ = p_ipc.send_event(UserEvent::Hotkey(hk.action, repeat));
+                            }
+                        }
+                        return;
+                    }
+                    if let Some(json) = body.strip_prefix("VIOLET_MAC_CTX|") {
+                        let _ = p_ipc.send_event(UserEvent::MacContextMenu(id, json.to_string()));
+                        return;
+                    }
+                    if let Some(new_url) = body.strip_prefix("VIOLET_MAC_URL|") {
+                        if let Ok(mut g) = cur_ipc.lock() {
+                            *g = new_url.to_string();
+                        }
+                        let _ = p_ipc.send_event(UserEvent::UrlChanged(id, new_url.to_string()));
+                        return;
+                    }
+                    if body.starts_with("VIOLET_SRC_SNAP|") {
+                        let _ = p_ipc.send_event(UserEvent::SourceSnap(id, body));
+                        return;
+                    }
+                    if body.contains("\"violet_pm\"")
+                        && passwords::parse_url_origin(&src).is_some_and(|(secure, _, _)| secure)
+                    {
+                        let _ = p_ipc.send_event(UserEvent::PmCapture(id, src.clone(), body.clone()));
+                    }
+                    let is_internal = src.is_empty()
+                        || src == "about:blank"
+                        || src.starts_with("data:")
+                        || src == "/";
+                    if is_internal && body.contains("\"violet_home\"") {
+                        let _ = p_ipc.send_event(UserEvent::HomeIpc(id, src.clone(), body.clone()));
+                    }
+                    if is_internal && body.contains("\"violet_source_ui\"") {
+                        let _ = p_ipc.send_event(UserEvent::SourceUiIpc(id, src, body));
+                    }
+                })
+                .with_download_started_handler(move |dl_url, dest_path| {
+                    let dir = downloads::current_download_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let suggested = downloads::choose_suggested_filename(
+                        &dest_path.to_string_lossy(),
+                        "",
+                        &dl_url,
+                    );
+                    let final_path = downloads::unique_download_path(&dir, &suggested);
+                    *dest_path = final_path.clone();
+                    let op_id = downloads::next_op_id();
+                    if let Ok(mut g) = dl_ops_start.lock() {
+                        g.insert(dl_url.clone(), op_id);
+                    }
+                    let _ = p_dl_start.send_event(UserEvent::Download(DownloadEvent::WebViewStarted {
+                        op_id,
+                        tab_id: id,
+                        url: dl_url,
+                        file_path: final_path,
+                        mime_type: String::new(),
+                        total_bytes: None,
+                    }));
+                    true
+                })
+                .with_download_completed_handler(move |dl_url, path_opt, success| {
+                    let op_id = dl_ops_done
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.remove(&dl_url))
+                        .unwrap_or_else(downloads::next_op_id);
+                    let file_size = path_opt
+                        .as_ref()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    let state = if success {
+                        downloads::DownloadState::Completed
+                    } else {
+                        downloads::DownloadState::Failed(
+                            dl_lang.pick("Загрузка не удалась", "Download failed").into(),
+                        )
+                    };
+                    let _ = p_dl_done.send_event(UserEvent::Download(DownloadEvent::WebViewState {
+                        op_id,
+                        state,
+                        can_resume: false,
+                        received: file_size,
+                        total: (file_size > 0).then_some(file_size),
+                        file_path: path_opt,
+                    }));
+                })
+                .with_permission_handler(move |kind| {
+                    let perm = match kind {
+                        PermissionKind::Camera => Some(SitePermission::Camera),
+                        PermissionKind::Microphone => Some(SitePermission::Microphone),
+                        PermissionKind::Geolocation => Some(SitePermission::Geolocation),
+                        PermissionKind::Notifications => Some(SitePermission::Notifications),
+                        PermissionKind::ClipboardRead => Some(SitePermission::ClipboardRead),
+                        PermissionKind::Midi => Some(SitePermission::Midi),
+                        PermissionKind::Sensors => Some(SitePermission::Sensors),
+                        PermissionKind::LocalFonts => Some(SitePermission::LocalFonts),
+                        PermissionKind::WindowManagement => Some(SitePermission::WindowManagement),
+                        PermissionKind::AutomaticDownloads => Some(SitePermission::MultipleDownloads),
+                        PermissionKind::FileSystemAccess => Some(SitePermission::FileReadWrite),
+                        PermissionKind::Autoplay => Some(SitePermission::Autoplay),
+                        _ => None,
+                    };
+                    let Some(perm) = perm else {
+                        return PermissionResponse::Default;
+                    };
+                    let cur = cur_perm.lock().map(|g| g.clone()).unwrap_or_default();
+                    let Some(origin) = site_permissions::extract_origin(&cur) else {
+                        return PermissionResponse::Default;
+                    };
+                    match site_permissions::lookup_cached_state(&origin, perm) {
+                        PermState::Allow => PermissionResponse::Allow,
+                        PermState::Deny => PermissionResponse::Deny,
+                        PermState::Default => PermissionResponse::Default,
+                    }
+                });
         }
         if lazy.is_some() {
             builder = builder.with_url("about:blank");
@@ -1456,46 +1711,49 @@ impl State {
         let webview = match builder.build_as_child(&*self.window) {
             Ok(w) => w,
             Err(e) => {
-                eprintln!("WebView2: {e}");
+                eprintln!("WebView: {e}");
                 return None;
             }
         };
-        // Подложка контейнера WebView2 и его внутреннего Chrome_WidgetWin_0 — цвет страницы, а не белая/чёрная
-        set_dark_background(webview.hwnd());
-        set_dark_background_children(webview.hwnd());
-        if !sync_store_script {
-            register_store_script_async(&webview);
+        #[cfg(target_os = "windows")]
+        {
+            // Подложка контейнера WebView2 и его внутреннего Chrome_WidgetWin_0 — цвет страницы, а не белая/чёрная
+            set_dark_background(webview.hwnd());
+            set_dark_background_children(webview.hwnd());
+            if !sync_store_script {
+                register_store_script_async(&webview);
+            }
+            disable_webview_password_autosave(&webview);
+            register_pm_capture_script_async(&webview);
+            hook_hotkeys(&webview, self.proxy.clone());
+            hook_navigation_events(&webview, id, self.proxy.clone());
+            hook_source_changed(&webview, id, self.proxy.clone());
+            hook_web_ipc(&webview, id, self.proxy.clone());
+            let p_dl = self.proxy.clone();
+            let p_ext = self.proxy.clone();
+            downloads::hook_downloads(
+                &webview,
+                id,
+                move |ev| {
+                    let _ = p_dl.send_event(UserEvent::Download(ev));
+                },
+                move |ev| {
+                    let _ = p_ext.send_event(UserEvent::Ext(ev));
+                },
+            );
+            let p_perm = self.proxy.clone();
+            site_permissions::hook_permission_requested(&webview, id, move |ev| {
+                let _ = p_perm.send_event(UserEvent::SitePerm(ev));
+            });
+            let p_cert = self.proxy.clone();
+            site_permissions::hook_server_cert_errors(&webview, id, move |ev| {
+                let _ = p_cert.send_event(UserEvent::SitePerm(ev));
+            });
+            let p_ctx = self.proxy.clone();
+            context_menu::hook_context_menu_requested(&webview, id, move |req| {
+                let _ = p_ctx.send_event(UserEvent::PageContextMenu(req));
+            });
         }
-        disable_webview_password_autosave(&webview);
-        register_pm_capture_script_async(&webview);
-        hook_hotkeys(&webview, self.proxy.clone());
-        hook_navigation_events(&webview, id, self.proxy.clone());
-        hook_source_changed(&webview, id, self.proxy.clone());
-        hook_web_ipc(&webview, id, self.proxy.clone());
-        let p_dl = self.proxy.clone();
-        let p_ext = self.proxy.clone();
-        downloads::hook_downloads(
-            &webview,
-            id,
-            move |ev| {
-                let _ = p_dl.send_event(UserEvent::Download(ev));
-            },
-            move |ev| {
-                let _ = p_ext.send_event(UserEvent::Ext(ev));
-            },
-        );
-        let p_perm = self.proxy.clone();
-        site_permissions::hook_permission_requested(&webview, id, move |ev| {
-            let _ = p_perm.send_event(UserEvent::SitePerm(ev));
-        });
-        let p_cert = self.proxy.clone();
-        site_permissions::hook_server_cert_errors(&webview, id, move |ev| {
-            let _ = p_cert.send_event(UserEvent::SitePerm(ev));
-        });
-        let p_ctx = self.proxy.clone();
-        context_menu::hook_context_menu_requested(&webview, id, move |req| {
-            let _ = p_ctx.send_event(UserEvent::PageContextMenu(req));
-        });
         if let Some(u) = url
             && self.site_perms.is_muted(u)
         {
@@ -1660,8 +1918,7 @@ impl State {
                 t.reveal.nudge_restore_at = None;
             } else if t.reveal.ready {
                 if t.reveal.clipped {
-                    set_webview_clipped(t.webview.hwnd(), false);
-                    t.reveal.clipped = false;
+                    set_tab_clipped(t, false);
                 }
                 let _ = t.webview.set_bounds(bounds);
                 let _ = t.webview.set_visible(true);
@@ -1741,13 +1998,16 @@ impl State {
 
     /// Скрытые вкладки отдают память системе (параметр «Экономия памяти»)
     fn apply_memory_levels(&self) {
-        let low = if self.settings.save_memory { MemoryUsageLevel::Low } else { MemoryUsageLevel::Normal };
-        for t in &self.browser.tabs {
-            if t.closing {
-                continue;
+        #[cfg(target_os = "windows")]
+        {
+            let low = if self.settings.save_memory { MemoryUsageLevel::Low } else { MemoryUsageLevel::Normal };
+            for t in &self.browser.tabs {
+                if t.closing {
+                    continue;
+                }
+                let level = if t.id == self.browser.active { MemoryUsageLevel::Normal } else { low };
+                let _ = t.webview.set_memory_usage_level(level);
             }
-            let level = if t.id == self.browser.active { MemoryUsageLevel::Normal } else { low };
-            let _ = t.webview.set_memory_usage_level(level);
         }
     }
 
@@ -1867,11 +2127,18 @@ impl State {
             self.end_patch();
             self.reset_page_capture_state();
             self.page_backdrop_stale = false;
-            if let Some(shot) = hwnd_of(&self.window).and_then(capture::capture) {
-                let pr = self.page_rect_u32();
-                self.gfx.set_page_backdrop_from_shot(&shot, pr);
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(shot) = hwnd_of(&self.window).and_then(capture::capture) {
+                    let pr = self.page_rect_u32();
+                    self.gfx.set_page_backdrop_from_shot(&shot, pr);
+                }
+                self.present_handoff();
             }
-            self.present_handoff();
+            #[cfg(not(target_os = "windows"))]
+            {
+                self.trigger_page_backdrop_capture_for_handoff();
+            }
         }
         (prev_show, handoff)
     }
@@ -1880,6 +2147,7 @@ impl State {
         self.overlay = Some(kind);
         self.browser.site_info_open = kind == OverlayKind::PageInfo
             && self.page_info_tab.is_none_or(|id| id == self.browser.active);
+        #[cfg(target_os = "windows")]
         let bounds = self.page_bounds();
         if handoff {
             // Под страницей уже показан её снимок — теперь прячем её от пользователя.
@@ -1890,28 +2158,36 @@ impl State {
             if let Some(t) = self.browser.tab_mut(active_id) {
                 t.reveal.since = None;
                 t.reveal.nudge_restore_at = None;
+                #[cfg(target_os = "windows")]
                 if (kind == OverlayKind::Settings && t.reveal.ready && browser::is_home(&t.url))
                     || (kind == OverlayKind::ContextMenu && t.reveal.ready)
                 {
-                    set_webview_clipped(t.webview.hwnd(), true);
-                    t.reveal.clipped = true;
+                    set_tab_clipped(t, true);
                     let _ = t.webview.focus_parent();
                     self.overlay_live_tab = Some(active_id);
                 } else {
                     let _ = t.webview.set_visible(false);
                     let _ = t.webview.focus_parent();
                 }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = t.webview.set_visible(false);
+                    let _ = t.webview.focus_parent();
+                }
             }
         } else if kind == OverlayKind::Settings {
-            // Переключились в «Параметры» из другого меню — держим «Главную» готовой к живому захвату
-            let active_id = self.browser.active;
-            if self.overlay_live_tab != Some(active_id)
-                && let Some(t) = self.browser.tab_mut(active_id)
-                && t.reveal.ready
-                && browser::is_home(&t.url)
+            #[cfg(target_os = "windows")]
             {
-                show_webview_clipped_noactivate(t, bounds);
-                self.overlay_live_tab = Some(active_id);
+                // Переключились в «Параметры» из другого меню — держим «Главную» готовой к живому захвату
+                let active_id = self.browser.active;
+                if self.overlay_live_tab != Some(active_id)
+                    && let Some(t) = self.browser.tab_mut(active_id)
+                    && t.reveal.ready
+                    && browser::is_home(&t.url)
+                {
+                    show_webview_clipped_noactivate(t, bounds);
+                    self.overlay_live_tab = Some(active_id);
+                }
             }
         }
         self.window.set_cursor(CursorIcon::Default);
@@ -2251,9 +2527,7 @@ impl State {
                     self.settings.skipped_update_version.clear();
                 }
                 self.settings.save();
-                if let Some(ws) = hwnd_of(&self.window).and_then(window_state::WindowState::capture) {
-                    ws.save();
-                }
+                save_window_state(&self.window);
                 self.save_session();
                 self.history.flush_if_dirty();
                 match updater::apply_staged_and_relaunch(&staged_exe, self.settings.lang) {
@@ -2288,6 +2562,33 @@ impl State {
             self.settings.page_menu_mode,
             &self.settings.page_menu_items,
         );
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mode = match self.settings.page_menu_mode {
+                PageMenuMode::Violet => "violet",
+                PageMenuMode::System => "system",
+            };
+            let empty = self.settings.page_menu_items.is_empty();
+            let js = format!("window.__violetPageMenu={{mode:\"{mode}\",empty:{empty}}};");
+            for t in &self.browser.tabs {
+                if !t.closing && t.pending.is_none() {
+                    let _ = t.webview.evaluate_script(&js);
+                }
+            }
+        }
+    }
+
+    fn sync_hotkeys_to_tabs(&self) {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let json = hotkeys::js_bindings_json(&self.settings.hotkeys);
+            let js = format!("window.__violetMacHotkeys={json};");
+            for t in &self.browser.tabs {
+                if !t.closing && t.pending.is_none() {
+                    let _ = t.webview.evaluate_script(&js);
+                }
+            }
+        }
     }
 
     fn close_context_menu(&mut self) {
@@ -2309,8 +2610,7 @@ impl State {
         let active_id = self.browser.active;
         if let Some(t) = self.browser.tab_mut(active_id) {
             if t.reveal.clipped {
-                set_webview_clipped(t.webview.hwnd(), false);
-                t.reveal.clipped = false;
+                set_tab_clipped(t, false);
             }
             let _ = t.webview.set_bounds(bounds);
             let _ = t.webview.set_visible(true);
@@ -2320,6 +2620,7 @@ impl State {
         self.window.request_redraw();
     }
 
+    #[cfg(target_os = "windows")]
     fn screen_to_client_logical(&self, screen_pt: (i32, i32)) -> Option<(f32, f32)> {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -2328,6 +2629,70 @@ impl State {
         let mut pt = POINT { x: screen_pt.0, y: screen_pt.1 };
         unsafe { ScreenToClient(hwnd, &mut pt).as_bool() }
             .then_some((pt.x as f32 / self.scale, pt.y as f32 / self.scale))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn screen_to_client_logical(&self, _screen_pt: (i32, i32)) -> Option<(f32, f32)> {
+        None
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn handle_mac_context_menu(&mut self, tab_id: u64, json: &str) {
+        if tab_id != self.browser.active
+            || context_menu::current_page_menu_mode() != PageMenuMode::Violet
+            || context_menu::current_page_menu_items_empty()
+        {
+            return;
+        }
+        let Ok(val) = speed_dial::JsonVal::parse(json) else { return };
+        let Some(obj) = val.as_obj() else { return };
+        let x = obj.get("x").and_then(speed_dial::JsonVal::as_u64).unwrap_or(0) as i32;
+        let y = obj.get("y").and_then(speed_dial::JsonVal::as_u64).unwrap_or(0) as i32;
+        let kind = match obj.get("kind").and_then(speed_dial::JsonVal::as_str) {
+            Some("image") => Some(context_menu::TargetKind::Image),
+            Some("video") => Some(context_menu::TargetKind::Video),
+            Some("audio") => Some(context_menu::TargetKind::Audio),
+            Some("selected_text") => Some(context_menu::TargetKind::SelectedText),
+            _ => Some(context_menu::TargetKind::Page),
+        };
+        let non_empty = |k: &str| {
+            obj.get(k)
+                .and_then(speed_dial::JsonVal::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let link_uri = non_empty("linkUri");
+        let source_uri = non_empty("sourceUri");
+        self.last_mac_ctx_link = link_uri.clone();
+        self.last_mac_ctx_source = source_uri.clone();
+        let target = context_menu::ContextMenuTargetInfo {
+            kind,
+            is_editable: obj.get("editable").and_then(speed_dial::JsonVal::as_bool).unwrap_or(false),
+            is_main_frame: obj.get("mainFrame").and_then(speed_dial::JsonVal::as_bool).unwrap_or(true),
+            page_uri: obj
+                .get("pageUri")
+                .and_then(speed_dial::JsonVal::as_str)
+                .unwrap_or("")
+                .to_string(),
+            frame_uri: String::new(),
+            link_uri,
+            link_text: non_empty("linkText"),
+            source_uri,
+            selection_text: non_empty("selection"),
+        };
+        let (can_back, can_fwd) = self
+            .browser
+            .tab(tab_id)
+            .map(|t| {
+                (
+                    t.webview.can_go_back().unwrap_or(false),
+                    t.webview.can_go_forward().unwrap_or(false),
+                )
+            })
+            .unwrap_or((false, false));
+        let req = context_menu::build_mac_page_request(tab_id, (x, y), target, can_back, can_fwd);
+        self.handle_page_context_menu(req);
     }
 
     fn handle_page_context_menu(&mut self, req: PageContextMenuRequest) {
@@ -2484,9 +2849,7 @@ impl State {
                 self.stop_loading();
             } else if let Some(t) = self.browser.tab_mut(tab_id) {
                 t.load.stop();
-                unsafe {
-                    let _ = t.webview.webview().Stop();
-                }
+                stop_webview_loading(&t.webview);
             }
             return;
         }
@@ -2534,7 +2897,13 @@ impl State {
             RuntimeMenuAction::WebViewCommand { req_id, command_id } => {
                 self.context_menu_ui.take_page_req_id();
                 self.restore_after_context_menu_for_webview();
+                #[cfg(target_os = "windows")]
                 context_menu::complete_page_menu(req_id, Some(command_id));
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = req_id;
+                    self.run_mac_webview_command(command_id);
+                }
             }
             RuntimeMenuAction::Page(act) => {
                 if let Some(req_id) = self.context_menu_ui.take_page_req_id() {
@@ -2777,16 +3146,89 @@ impl State {
     }
 
     fn ensure_overlay_live_webview(&mut self, tab_id: u64) {
-        if self.overlay_live_tab == Some(tab_id) {
+        #[cfg(target_os = "windows")]
+        {
+            if self.overlay_live_tab == Some(tab_id) {
+                return;
+            }
+            let bounds = self.page_bounds();
+            if let Some(t) = self.browser.tab_mut(tab_id)
+                && !t.closing
+                && t.pending.is_none()
+            {
+                show_webview_clipped_noactivate(t, bounds);
+                self.overlay_live_tab = Some(tab_id);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = tab_id;
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn trigger_page_backdrop_capture_for_handoff(&mut self) {
+        let active_id = self.browser.active;
+        let Some(t) = self.browser.tab(active_id) else { return };
+        if t.closing || t.pending.is_some() {
             return;
         }
-        let bounds = self.page_bounds();
-        if let Some(t) = self.browser.tab_mut(tab_id)
-            && !t.closing
-            && t.pending.is_none()
-        {
-            show_webview_clipped_noactivate(t, bounds);
-            self.overlay_live_tab = Some(tab_id);
+        let generation = self.page_capture_gen;
+        let seq = self.page_capture_seq;
+        let proxy = self.proxy.clone();
+        self.page_capture_in_flight = true;
+        self.page_capture_queued = false;
+        if !capture::capture_webview_preview(&t.webview, move |frame| {
+            let _ = proxy.send_event(UserEvent::PageCaptured { generation, tab_id: active_id, seq, frame });
+        }) {
+            self.page_capture_in_flight = false;
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn run_mac_webview_command(&mut self, command_id: i32) {
+        match command_id {
+            context_menu::MAC_CMD_BACK => {
+                if let Some(t) = self.browser.active_tab() {
+                    let _ = t.webview.go_back();
+                }
+            }
+            context_menu::MAC_CMD_FORWARD => {
+                if let Some(t) = self.browser.active_tab() {
+                    let _ = t.webview.go_forward();
+                }
+            }
+            context_menu::MAC_CMD_RELOAD => self.reload(),
+            context_menu::MAC_CMD_PRINT => {
+                if let Some(t) = self.browser.active_tab() {
+                    let _ = t.webview.print();
+                }
+            }
+            context_menu::MAC_CMD_COPY => self.nav("document.execCommand('copy')"),
+            context_menu::MAC_CMD_CUT => self.nav("document.execCommand('cut')"),
+            context_menu::MAC_CMD_SELECT_ALL => self.nav("document.execCommand('selectAll')"),
+            context_menu::MAC_CMD_UNDO => self.nav("document.execCommand('undo')"),
+            context_menu::MAC_CMD_REDO => self.nav("document.execCommand('redo')"),
+            context_menu::MAC_CMD_PASTE => {
+                if let Some(text) = self.clipboard().and_then(|cb| cb.get_text().ok()) {
+                    let quoted = passwords::json_quote(&text);
+                    let js = format!("document.execCommand('insertText',false,{quoted})");
+                    self.nav(&js);
+                }
+            }
+            context_menu::MAC_CMD_SAVE_LINK => {
+                if let Some(url) = self.last_mac_ctx_link.take() {
+                    let src = self.active_tab_url();
+                    self.start_url_download(url, src);
+                }
+            }
+            context_menu::MAC_CMD_SAVE_MEDIA => {
+                if let Some(url) = self.last_mac_ctx_source.take() {
+                    let src = self.active_tab_url();
+                    self.start_url_download(url, src);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3584,13 +4026,13 @@ impl State {
                 if same {
                     self.ui.cancel_recording();
                 } else {
-                    let mods = (self.mods.control_key(), self.mods.shift_key(), self.mods.alt_key());
+                    let mods = (primary_mod_for_recording(self.mods), self.mods.shift_key(), self.mods.alt_key());
                     self.ui.start_recording(action, slot, mods);
                 }
                 return;
             }
             UiHit::HotkeyAdd(action) => {
-                let mods = (self.mods.control_key(), self.mods.shift_key(), self.mods.alt_key());
+                let mods = (primary_mod_for_recording(self.mods), self.mods.shift_key(), self.mods.alt_key());
                 self.ui.start_recording(action, None, mods);
                 return;
             }
@@ -3598,6 +4040,7 @@ impl State {
                 self.ui.cancel_recording();
                 if s.hotkeys.remove(action, slot) {
                     hotkeys::set_active(&s.hotkeys);
+                    self.sync_hotkeys_to_tabs();
                     self.ui.clear_notice();
                 } else {
                     return;
@@ -3616,6 +4059,7 @@ impl State {
                 }
                 let affected = s.hotkeys.reset_action(action);
                 hotkeys::set_active(&s.hotkeys);
+                self.sync_hotkeys_to_tabs();
                 if affected.is_empty() {
                     self.ui.clear_notice();
                 } else {
@@ -3641,6 +4085,7 @@ impl State {
                 self.ui.set_confirm_reset_all(false);
                 s.hotkeys.reset_all();
                 hotkeys::set_active(&s.hotkeys);
+                self.sync_hotkeys_to_tabs();
                 self.ui.set_notice(
                     lang.pick("Горячие клавиши сброшены к умолчанию", "Shortcuts reset to defaults"),
                     false,
@@ -3677,6 +4122,7 @@ impl State {
                 && self.settings.hotkeys.remove(edit.action, slot)
             {
                 hotkeys::set_active(&self.settings.hotkeys);
+                self.sync_hotkeys_to_tabs();
                 self.settings.save();
                 self.ui.clear_notice();
             }
@@ -3691,6 +4137,7 @@ impl State {
                 self.ui.cancel_recording();
                 if outcome.changed {
                     hotkeys::set_active(&self.settings.hotkeys);
+                    self.sync_hotkeys_to_tabs();
                     self.settings.save();
                 }
                 if let Some(prev) = outcome.stolen_from {
@@ -4274,8 +4721,13 @@ impl State {
         let sum = self.downloads.summary();
         self.browser
             .set_downloads_indicator(&mut self.fonts, &sum, self.settings.lang);
+        #[cfg(target_os = "windows")]
         if let (Some(tb), Some(hwnd)) = (&mut self.taskbar, hwnd_of(&self.window)) {
             tb.update(hwnd, &sum);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(tb) = &mut self.taskbar {
+            tb.update_dock(&sum);
         }
     }
 
@@ -4733,10 +5185,20 @@ impl State {
         let lang = self.settings.lang;
         self.pending_auto_hello = false;
         self.passwords.busy = true;
-        self.passwords.busy_label = Some(
-            lang.pick("Подтвердите вход ПИН-кодом Windows…", "Verify with your Windows PIN…").into(),
-        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.passwords.busy_label = Some(
+                lang.pick("Подтвердите вход ПИН-кодом Windows…", "Verify with your Windows PIN…").into(),
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.passwords.busy_label = Some(
+                lang.pick("Подтвердите вход через Touch ID / пароль…", "Verify with Touch ID / password…").into(),
+            );
+        }
         self.passwords.clear_notice();
+        #[cfg(not(target_os = "macos"))]
         let prompt = match purpose {
             HelloPurpose::CreateVault => lang.pick(
                 "Подтвердите ПИН-код Windows, чтобы открыть менеджер паролей Violet",
@@ -4751,9 +5213,28 @@ impl State {
                 "Verify your Windows PIN to protect Violet password vault",
             ),
         };
+        #[cfg(target_os = "macos")]
+        let prompt = match purpose {
+            HelloPurpose::CreateVault => lang.pick(
+                "открыть менеджер паролей Violet",
+                "open Violet Password Manager",
+            ),
+            HelloPurpose::UnlockVault => lang.pick(
+                "разблокировать пароли Violet",
+                "unlock Violet passwords",
+            ),
+            HelloPurpose::SwitchToWinHello => lang.pick(
+                "защитить хранилище паролей Violet",
+                "protect Violet password vault",
+            ),
+        };
         let proxy = self.proxy.clone();
+        #[cfg(target_os = "windows")]
+        let parent_win = hwnd_of(&self.window);
+        #[cfg(not(target_os = "windows"))]
+        let parent_win = None;
         self.pending_hello_prompt =
-            win_hello::request_verification_for_window(hwnd_of(&self.window), prompt, move |outcome| {
+            win_hello::request_verification_for_window(parent_win, prompt, move |outcome| {
                 let _ = proxy.send_event(UserEvent::Vault(VaultEvent::WinHelloVerified(purpose, outcome)));
             });
     }
@@ -4828,46 +5309,62 @@ impl State {
                         {
                             self.pm_ui.focus = InputTarget::SetupPass;
                         }
-                        self.passwords.set_notice(
-                            lang.pick(
-                                "ПИН-код Windows не настроен — задайте мастер-пароль",
-                                "Windows PIN is not configured — set a master password",
-                            ),
-                            true,
+                        #[cfg(not(target_os = "macos"))]
+                        let msg = lang.pick(
+                            "ПИН-код Windows не настроен — задайте мастер-пароль",
+                            "Windows PIN is not configured — set a master password",
                         );
+                        #[cfg(target_os = "macos")]
+                        let msg = lang.pick(
+                            "Touch ID / пароль macOS недоступен — задайте мастер-пароль",
+                            "Touch ID / macOS password unavailable — set a master password",
+                        );
+                        self.passwords.set_notice(msg, true);
                     }
                     VerifyOutcome::Busy => {
                         self.passwords.busy = false;
                         self.passwords.busy_label = None;
-                        self.passwords.set_notice(
-                            lang.pick(
-                                "Windows Hello сейчас занят — попробуйте ещё раз",
-                                "Windows Hello is busy — please try again",
-                            ),
-                            true,
+                        #[cfg(not(target_os = "macos"))]
+                        let msg = lang.pick(
+                            "Windows Hello сейчас занят — попробуйте ещё раз",
+                            "Windows Hello is busy — please try again",
                         );
+                        #[cfg(target_os = "macos")]
+                        let msg = lang.pick(
+                            "Системная проверка занята — попробуйте ещё раз",
+                            "System authentication is busy — please try again",
+                        );
+                        self.passwords.set_notice(msg, true);
                     }
                     VerifyOutcome::RetriesExhausted => {
                         self.passwords.busy = false;
                         self.passwords.busy_label = None;
-                        self.passwords.set_notice(
-                            lang.pick(
-                                "Превышено число попыток ввода ПИН-кода Windows",
-                                "Too many Windows PIN attempts",
-                            ),
-                            true,
+                        #[cfg(not(target_os = "macos"))]
+                        let msg = lang.pick(
+                            "Превышено число попыток ввода ПИН-кода Windows",
+                            "Too many Windows PIN attempts",
                         );
+                        #[cfg(target_os = "macos")]
+                        let msg = lang.pick(
+                            "Превышено число попыток системной проверки",
+                            "Too many authentication attempts",
+                        );
+                        self.passwords.set_notice(msg, true);
                     }
                     VerifyOutcome::Failed => {
                         self.passwords.busy = false;
                         self.passwords.busy_label = None;
-                        self.passwords.set_notice(
-                            lang.pick(
-                                "Не удалось выполнить проверку Windows Hello",
-                                "Windows Hello verification failed",
-                            ),
-                            true,
+                        #[cfg(not(target_os = "macos"))]
+                        let msg = lang.pick(
+                            "Не удалось выполнить проверку Windows Hello",
+                            "Windows Hello verification failed",
                         );
+                        #[cfg(target_os = "macos")]
+                        let msg = lang.pick(
+                            "Не удалось выполнить проверку macOS",
+                            "macOS authentication failed",
+                        );
+                        self.passwords.set_notice(msg, true);
                     }
                 }
             }
@@ -4893,13 +5390,17 @@ impl State {
                 match res {
                     Ok((key, salt, wrapped_key)) => {
                         self.passwords.apply_unlocked_win_hello(Vec::new(), key, salt, wrapped_key);
-                        self.passwords.set_notice(
-                            lang.pick(
-                                "Хранилище защищено ПИН-кодом Windows",
-                                "Vault protected with Windows PIN",
-                            ),
-                            false,
+                        #[cfg(not(target_os = "macos"))]
+                        let msg = lang.pick(
+                            "Хранилище защищено ПИН-кодом Windows",
+                            "Vault protected with Windows PIN",
                         );
+                        #[cfg(target_os = "macos")]
+                        let msg = lang.pick(
+                            "Хранилище защищено через Touch ID / пароль macOS",
+                            "Vault protected with Touch ID / macOS password",
+                        );
+                        self.passwords.set_notice(msg, false);
                         self.pm_ui.focus = InputTarget::Search;
                         self.sync_password_indicators();
                     }
@@ -4977,13 +5478,17 @@ impl State {
                 match res {
                     Ok((key, salt, wrapped_key)) => {
                         self.passwords.apply_switched_to_win_hello(key, salt, wrapped_key);
-                        self.passwords.set_notice(
-                            lang.pick(
-                                "Хранилище переведено на ПИН-код Windows",
-                                "Vault switched to Windows PIN protection",
-                            ),
-                            false,
+                        #[cfg(not(target_os = "macos"))]
+                        let msg = lang.pick(
+                            "Хранилище переведено на ПИН-код Windows",
+                            "Vault switched to Windows PIN protection",
                         );
+                        #[cfg(target_os = "macos")]
+                        let msg = lang.pick(
+                            "Хранилище переведено на Touch ID / пароль macOS",
+                            "Vault switched to Touch ID / macOS password",
+                        );
+                        self.passwords.set_notice(msg, false);
                     }
                     Err(e) => self.passwords.set_notice(e, true),
                 }
@@ -5848,7 +6353,7 @@ impl State {
                 let removed = self.site_perms.reset_origin(&origin);
                 if let Some(wv) = self.any_webview() {
                     for perm in &removed {
-                        if perm.to_webview2().is_some() {
+                        if perm.is_engine_permission() {
                             let proxy = self.proxy.clone();
                             site_permissions::set_profile_permission(
                                 wv,
@@ -6066,9 +6571,7 @@ impl State {
         let mut fallback_title = None;
         if let Some(t) = self.browser.tab_mut(active_id) {
             t.load.stop();
-            unsafe {
-                let _ = t.webview.webview().Stop();
-            }
+            stop_webview_loading(&t.webview);
             if !browser::is_home(&t.url)
                 && Lang::ALL.iter().any(|&l| t.title == i18n::tab_loading(l))
             {
@@ -7867,13 +8370,14 @@ impl State {
     }
 
     fn key(&mut self, ev: &KeyEvent) {
-        let ctrl = self.mods.control_key();
+        let ctrl = primary_mod_down(self.mods);
         let shift = self.mods.shift_key();
         let alt = self.mods.alt_key();
         let focused = self.browser.field.focused;
 
         // Горячие клавиши — по физической клавише, чтобы работали в любой раскладке
         if let PhysicalKey::Code(code) = ev.physical_key {
+            let hk_ctrl = primary_mod_for_code(self.mods, code);
             if self.overlay.is_none() && self.browser.is_dragging_tab() && code == KeyCode::Escape {
                 self.end_tab_drag(true);
                 return;
@@ -7885,7 +8389,7 @@ impl State {
             // Запись нового сочетания в параметрах перехватывает нажатия до срабатывания текущих хоткеев
             if self.overlay == Some(OverlayKind::Settings) && self.ui.is_open() && self.ui.is_recording_hotkey() {
                 if !ev.repeat {
-                    self.handle_hotkey_recording(code, ctrl, shift, alt);
+                    self.handle_hotkey_recording(code, primary_mod_for_recording(self.mods), shift, alt);
                 }
                 self.window.request_redraw();
                 return;
@@ -7893,7 +8397,7 @@ impl State {
             if !ev.repeat {
                 hotkeys::release(); // новое нажатие: автоповтор прежней клавиши закончился
             }
-            if let Some(hk) = hotkeys::by_code(code, ctrl, shift, alt) {
+            if let Some(hk) = hotkeys::by_code(code, hk_ctrl, shift, alt) {
                 hotkeys::hold(hk);
                 if !ev.repeat || hk.action.repeats() {
                     self.run_action(hk.action);
@@ -8083,8 +8587,214 @@ impl State {
     }
 }
 
+fn primary_mod_down(mods: ModifiersState) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mods.super_key()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        mods.control_key()
+    }
+}
+
+fn primary_mod_for_code(mods: ModifiersState, code: KeyCode) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mods.super_key() || (code == KeyCode::Tab && mods.control_key())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = code;
+        mods.control_key()
+    }
+}
+
+fn primary_mod_for_recording(mods: ModifiersState) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mods.super_key() || mods.control_key()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        mods.control_key()
+    }
+}
+
+fn save_window_state(window: &Window) {
+    #[cfg(target_os = "windows")]
+    if let Some(ws) = hwnd_of(window).and_then(window_state::WindowState::capture) {
+        ws.save();
+    }
+    #[cfg(not(target_os = "windows"))]
+    if let Some(ws) = window_state::WindowState::capture_window(window) {
+        ws.save();
+    }
+}
+
+fn stop_webview_loading(webview: &wry::WebView) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let _ = webview.webview().Stop();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = webview.evaluate_script("window.stop()");
+    }
+}
+
+fn set_tab_clipped(t: &mut browser::Tab, clipped: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        set_webview_clipped(t.webview.hwnd(), clipped);
+        t.reveal.clipped = clipped;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = clipped;
+        t.reveal.clipped = false;
+    }
+}
+
+/// JS-мост для `WKWebView` на macOS:
+/// - эмулирует `window.chrome.webview` поверх `window.ipc.postMessage` (для «Главной», `view-source:` и захвата паролей);
+/// - перехватывает активные хоткеи Violet синхронно (не трогая Cmd+C/V/X/A/Z внутри форм);
+/// - перехватывает ПКМ для кастомного GPU-меню Violet (с учётом режима Violet / системное WebKit);
+/// - отслеживает SPA-переходы (`history.pushState` / `replaceState` / `popstate`).
+#[cfg(not(target_os = "windows"))]
+fn mac_page_bridge_script(settings: &Settings) -> String {
+    let hotkeys_json = hotkeys::js_bindings_json(&settings.hotkeys);
+    let mode = match settings.page_menu_mode {
+        PageMenuMode::Violet => "violet",
+        PageMenuMode::System => "system",
+    };
+    let empty = settings.page_menu_items.is_empty();
+    format!(
+        r#"(function(){{
+if (window.__violetMacBridgeInstalled) return;
+window.__violetMacBridgeInstalled = true;
+window.__violetMacHotkeys = {hotkeys_json};
+window.__violetPageMenu = {{mode:"{mode}",empty:{empty}}};
+var listeners = new Set();
+window.chrome = window.chrome || {{}};
+window.chrome.webview = window.chrome.webview || {{
+  postMessage: function(msg) {{
+    try {{
+      if (window.ipc && typeof window.ipc.postMessage === 'function') {{
+        window.ipc.postMessage(typeof msg === 'string' ? msg : JSON.stringify(msg));
+      }}
+    }} catch(_) {{}}
+  }},
+  addEventListener: function(type, fn) {{
+    if (type === 'message' && typeof fn === 'function') listeners.add(fn);
+  }},
+  removeEventListener: function(type, fn) {{
+    if (type === 'message') listeners.delete(fn);
+  }},
+  _dispatchFromHost: function(data) {{
+    var ev = {{ data: data }};
+    listeners.forEach(function(fn) {{
+      try {{ fn(ev); }} catch(_) {{}}
+    }});
+  }}
+}};
+document.addEventListener('keydown', function(e) {{
+  var list = window.__violetMacHotkeys;
+  if (!list || !list.length || !e.code) return;
+  var primary = (e.code === 'Tab') ? (e.ctrlKey || e.metaKey) : e.metaKey;
+  var c = primary ? 1 : 0, s = e.shiftKey ? 1 : 0, a = e.altKey ? 1 : 0;
+  for (var i = 0; i < list.length; i++) {{
+    var b = list[i];
+    if (b[0] === e.code && b[1] === c && b[2] === s && b[3] === a) {{
+      e.preventDefault();
+      e.stopPropagation();
+      try {{
+        if (window.ipc && window.ipc.postMessage) {{
+          window.ipc.postMessage('VIOLET_MAC_KEY|' + e.code + '|' + c + '|' + s + '|' + a + '|' + (e.repeat ? 1 : 0));
+        }}
+      }} catch(_) {{}}
+      return;
+    }}
+  }}
+}}, true);
+document.addEventListener('contextmenu', function(e) {{
+  var cfg = window.__violetPageMenu || {{mode:'violet',empty:false}};
+  if (cfg.mode === 'system') {{
+    if (cfg.empty) {{ e.preventDefault(); }}
+    return;
+  }}
+  e.preventDefault();
+  e.stopPropagation();
+  if (cfg.empty) return;
+  var el = e.target;
+  var tag = el && el.tagName ? el.tagName.toUpperCase() : '';
+  var editable = !!(el && (el.isContentEditable || tag === 'TEXTAREA' || (tag === 'INPUT' && !/^(button|submit|reset|checkbox|radio|file|image|color|range)$/i.test(el.type || ''))));
+  var link = el && el.closest ? el.closest('a[href]') : null;
+  var media = el && el.closest ? el.closest('img,video,audio') : null;
+  var kind = 'page';
+  var sourceUri = '';
+  if (media) {{
+    var mt = (media.tagName || '').toLowerCase();
+    if (mt === 'img') kind = 'image';
+    else if (mt === 'video') kind = 'video';
+    else if (mt === 'audio') kind = 'audio';
+    sourceUri = media.currentSrc || media.src || '';
+  }}
+  var sel = '';
+  try {{ sel = (window.getSelection ? String(window.getSelection()) : '').trim(); }} catch(_) {{}}
+  if (kind === 'page' && sel.length > 0) kind = 'selected_text';
+  var dpr = window.devicePixelRatio || 1;
+  var payload = {{
+    x: Math.max(0, Math.round(e.clientX * dpr)),
+    y: Math.max(0, Math.round(e.clientY * dpr)),
+    kind: kind,
+    editable: editable,
+    mainFrame: window === window.top,
+    pageUri: location.href || '',
+    linkUri: link ? (link.href || '') : '',
+    linkText: link ? (link.innerText || link.textContent || '').trim().slice(0, 200) : '',
+    sourceUri: sourceUri,
+    selection: sel.slice(0, 2000)
+  }};
+  try {{
+    if (window.ipc && window.ipc.postMessage) {{
+      window.ipc.postMessage('VIOLET_MAC_CTX|' + JSON.stringify(payload));
+    }}
+  }} catch(_) {{}}
+}}, true);
+if (window === window.top) {{
+  var lastHref = location.href;
+  var emitHref = function() {{
+    var h = location.href;
+    if (h && h !== lastHref) {{
+      lastHref = h;
+      try {{
+        if (window.ipc && window.ipc.postMessage) {{
+          window.ipc.postMessage('VIOLET_MAC_URL|' + h);
+        }}
+      }} catch(_) {{}}
+    }}
+  }};
+  ['pushState', 'replaceState'].forEach(function(m) {{
+    var orig = history[m];
+    if (typeof orig === 'function') {{
+      history[m] = function() {{
+        var r = orig.apply(this, arguments);
+        emitHref();
+        return r;
+      }};
+    }}
+  }});
+  window.addEventListener('popstate', emitHref);
+  window.addEventListener('hashchange', emitHref);
+}}
+}})();"#
+    )
+}
+
 /// Горячие клавиши, пока фокус внутри страницы: клавиатуру тогда получает WebView2,
 /// а не наше окно. Перехватываем сочетания из таблицы до того, как их увидит сайт.
+#[cfg(target_os = "windows")]
 fn hook_hotkeys(webview: &wry::WebView, proxy: EventLoopProxy<UserEvent>) {
     use webview2_com::AcceleratorKeyPressedEventHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -8150,6 +8860,7 @@ fn hook_hotkeys(webview: &wry::WebView, proxy: EventLoopProxy<UserEvent>) {
 
 /// Подписывается напрямую на события навигации WebView2 (`NavigationStarting`,
 /// `ContentLoading`, `DOMContentLoaded`, `NavigationCompleted`) с передачей `NavigationId`.
+#[cfg(target_os = "windows")]
 fn hook_navigation_events(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProxy<UserEvent>) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
     use webview2_com::{
@@ -8233,6 +8944,7 @@ fn hook_navigation_events(webview: &wry::WebView, tab_id: u64, proxy: EventLoopP
 
 /// Отслеживает смену адреса страницы, включая SPA-переходы (`history.pushState`)
 /// в Chrome Web Store, Microsoft Edge Add-ons и на обычных веб-приложениях.
+#[cfg(target_os = "windows")]
 fn hook_source_changed(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProxy<UserEvent>) {
     use webview2_com::{SourceChangedEventHandler, take_pwstr};
     use windows_core::PWSTR;
@@ -8259,6 +8971,7 @@ fn hook_source_changed(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProx
 /// Принимает IPC-сообщения напрямую от WebView2 (`add_WebMessageReceived`):
 /// - от доверенных магазинов расширений (`StoreIpc`);
 /// - от перехватчика отправки форм входа (`PmCapture`, origin проверяется через `args.Source()`).
+#[cfg(target_os = "windows")]
 fn hook_web_ipc(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProxy<UserEvent>) {
     use webview2_com::{WebMessageReceivedEventHandler, take_pwstr};
     use windows_core::PWSTR;
@@ -8304,6 +9017,7 @@ fn hook_web_ipc(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProxy<UserE
 }
 
 /// Отключает встроенный в Edge/WebView2 менеджер автосохранения паролей, чтобы работал только Violet.
+#[cfg(target_os = "windows")]
 fn disable_webview_password_autosave(webview: &wry::WebView) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings4;
     use windows_core::Interface;
@@ -8317,6 +9031,7 @@ fn disable_webview_password_autosave(webview: &wry::WebView) {
 }
 
 /// Регистрирует скрипт перехвата отправки форм входа асинхронно для каждой новой вкладки.
+#[cfg(target_os = "windows")]
 fn register_pm_capture_script_async(webview: &wry::WebView) {
     use webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler;
     use windows_core::HSTRING;
@@ -8327,6 +9042,7 @@ fn register_pm_capture_script_async(webview: &wry::WebView) {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn hwnd_of(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match window.window_handle().ok()?.as_raw() {
@@ -8335,44 +9051,88 @@ fn hwnd_of(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn nswindow_of(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::AppKit(h) => unsafe {
+            let view = h.ns_view.as_ptr() as *const objc2_app_kit::NSView;
+            view.as_ref()?.window()
+        },
+        _ => None,
+    }
+}
+
 fn capture_mouse(window: &Window) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, SetCapture};
-    let Some(hwnd) = hwnd_of(window) else { return false };
-    unsafe {
-        let _ = SetCapture(hwnd);
-        GetCapture() == hwnd
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, SetCapture};
+        let Some(hwnd) = hwnd_of(window) else { return false };
+        unsafe {
+            let _ = SetCapture(hwnd);
+            GetCapture() == hwnd
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        false
     }
 }
 
 fn release_mouse_capture(window: &Window) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
-    let Some(hwnd) = hwnd_of(window) else { return };
-    unsafe {
-        if GetCapture() == hwnd {
-            let _ = ReleaseCapture();
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+        let Some(hwnd) = hwnd_of(window) else { return };
+        unsafe {
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
         }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
     }
 }
 
 fn has_mouse_capture(window: &Window) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
-    let Some(hwnd) = hwnd_of(window) else { return false };
-    unsafe { GetCapture() == hwnd }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+        let Some(hwnd) = hwnd_of(window) else { return false };
+        unsafe { GetCapture() == hwnd }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        false
+    }
 }
 
-/// DWM-«плащ»: окно существует и рисуется, но на экране его не видно.
-/// Так WebView2 успевает отрисовать страницу до того, как окно появится.
+/// DWM-«плащ» (Windows) / прозрачность (macOS): окно существует и рисуется, но на экране
+/// его не видно, пока страница не отрисована — без белой вспышки.
 fn set_cloak(window: &Window, cloak: bool) {
-    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
-    let Some(hwnd) = hwnd_of(window) else { return };
-    let value: i32 = cloak as i32; // Win32 BOOL
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAK,
-            &value as *const i32 as *const _,
-            std::mem::size_of::<i32>() as u32,
-        );
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+        let Some(hwnd) = hwnd_of(window) else { return };
+        let value: i32 = cloak as i32; // Win32 BOOL
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                &value as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if cloak {
+            set_alpha(window, Some(0));
+        }
     }
 }
 
@@ -8447,23 +9207,35 @@ fn decide_tab_reveal(
     if ready { RevealDecision::Unclip } else { RevealDecision::Wait }
 }
 
-/// Включает невидимый режим прогрева вкладки: обрезаем `WRY_WEBVIEW` пустым регионом 0×0
-/// и делаем окно видимым (`WS_VISIBLE`), чтобы Chromium переразмерил и отрисовал D3D-окно
-/// без показа чёрного прямоугольника пользователю.
+/// Включает невидимый режим прогрева вкладки (Windows: обрезаем `WRY_WEBVIEW` пустым регионом 0×0,
+/// macOS: сразу выставляем границы и показываем `WKWebView`).
 fn begin_clipped_reveal(t: &mut browser::Tab, bounds: Rect) {
-    if !t.reveal.clipped {
-        set_webview_clipped(t.webview.hwnd(), true);
-        t.reveal.clipped = true;
+    #[cfg(target_os = "windows")]
+    {
+        if !t.reveal.clipped {
+            set_webview_clipped(t.webview.hwnd(), true);
+            t.reveal.clipped = true;
+        }
+        t.reveal.since = Some(Instant::now());
+        t.reveal.nudge_restore_at = None;
+        let _ = t.webview.set_bounds(bounds);
+        let _ = t.webview.set_visible(true);
     }
-    t.reveal.since = Some(Instant::now());
-    t.reveal.nudge_restore_at = None;
-    let _ = t.webview.set_bounds(bounds);
-    let _ = t.webview.set_visible(true);
+    #[cfg(not(target_os = "windows"))]
+    {
+        t.reveal.ready = true;
+        t.reveal.clipped = false;
+        t.reveal.since = None;
+        t.reveal.nudge_restore_at = None;
+        let _ = t.webview.set_bounds(bounds);
+        let _ = t.webview.set_visible(true);
+    }
 }
 
 /// Включает скрытый живой режим WebView2 без перехвата фокуса: контейнер обрезан пустым
 /// регионом 0×0 (`SetWindowRgn`), но `IsVisible = true`, чтобы Chromium отрисовывал изменения
 /// страницы за кадром для немедленного `CapturePreview`.
+#[cfg(target_os = "windows")]
 fn show_webview_clipped_noactivate(t: &mut browser::Tab, bounds: Rect) {
     use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
     let hwnd = t.webview.hwnd();
@@ -8480,6 +9252,7 @@ fn show_webview_clipped_noactivate(t: &mut browser::Tab, bounds: Rect) {
 
 /// Обрезает контейнер WebView2 (вместе со всеми дочерними окнами, включая DirectComposition
 /// `Intermediate D3D Window`) пустым регионом 0×0 или возвращает нормальную прямоугольную область.
+#[cfg(target_os = "windows")]
 fn set_webview_clipped(wv_hwnd: windows::Win32::Foundation::HWND, clipped: bool) {
     use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
     unsafe {
@@ -8497,17 +9270,25 @@ fn set_webview_clipped(wv_hwnd: windows::Win32::Foundation::HWND, clipped: bool)
 /// Глушит звук закрываемой вкладки сразу при закрытии (пока её WebView дожидается
 /// завершения анимации полосы вкладок перед уничтожением).
 fn mute_webview(webview: &wry::WebView) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
-    use windows_core::Interface;
-    if let Ok(wv8) = webview.webview().cast::<ICoreWebView2_8>() {
-        unsafe {
-            let _ = wv8.SetIsMuted(true);
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+        use windows_core::Interface;
+        if let Ok(wv8) = webview.webview().cast::<ICoreWebView2_8>() {
+            unsafe {
+                let _ = wv8.SetIsMuted(true);
+            }
         }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        site_permissions::set_tab_muted(webview, true);
     }
 }
 
 /// Регистрирует скрипт магазинов расширений асинхронно, чтобы не блокировать `build_as_child`
 /// до первичного `set_bounds` и ускорить открытие обычных вкладок.
+#[cfg(target_os = "windows")]
 fn register_store_script_async(webview: &wry::WebView) {
     use webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler;
     use windows_core::HSTRING;
@@ -8521,6 +9302,7 @@ fn register_store_script_async(webview: &wry::WebView) {
 /// Проверяет размеры внутренних окон WebView2 (`Chrome_WidgetWin_0`, `Chrome_WidgetWin_1`,
 /// `Chrome_RenderWidgetHostHWND` и `Intermediate D3D Window`), чтобы не показать вкладку,
 /// пока они стоят в начальном половинном размере с чёрной подложкой.
+#[cfg(target_os = "windows")]
 fn inspect_webview_children(wv_hwnd: windows::Win32::Foundation::HWND, expected: (i32, i32)) -> ChildStatus {
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW, GetWindowRect};
@@ -8587,6 +9369,7 @@ fn inspect_webview_children(wv_hwnd: windows::Win32::Foundation::HWND, expected:
 
 /// Красит в цвет страницы также прямые дочерние окна нашего процесса внутри контейнера
 /// (`Chrome_WidgetWin_0`), у которых по умолчанию чёрная кисть `#000000`.
+#[cfg(target_os = "windows")]
 fn set_dark_background_children(wv_hwnd: windows::Win32::Foundation::HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GetWindow, GetWindowThreadProcessId};
     let my_pid = std::process::id();
@@ -8608,32 +9391,42 @@ fn fade_k(t0: Instant, dur: f32) -> f32 {
 
 /// Прозрачность всего окна (вместе со страницей). None — обычное непрозрачное окно.
 fn set_alpha(window: &Window, alpha: Option<u8>) {
-    use windows::Win32::Foundation::COLORREF;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW,
-        WS_EX_LAYERED,
-    };
-    let Some(hwnd) = hwnd_of(window) else { return };
-    unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let layered = ex & WS_EX_LAYERED.0 as isize != 0;
-        match alpha {
-            Some(a) => {
-                if !layered {
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes,
+            SetWindowLongPtrW, WS_EX_LAYERED,
+        };
+        let Some(hwnd) = hwnd_of(window) else { return };
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let layered = ex & WS_EX_LAYERED.0 as isize != 0;
+            match alpha {
+                Some(a) => {
+                    if !layered {
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+                    }
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a, LWA_ALPHA);
                 }
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a, LWA_ALPHA);
+                None if layered => {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+                }
+                None => {}
             }
-            None if layered => {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
-            }
-            None => {}
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(w) = nswindow_of(window) {
+            w.setAlphaValue(alpha.map_or(1.0, |a| a as f64 / 255.0));
         }
     }
 }
 
 /// Красит «подложку» окна (то, что Windows показывает, пока нет кадра) в цвет темы.
 /// По умолчанию она белая — отсюда белые вспышки при запуске, новой вкладке и закрытии.
+#[cfg(target_os = "windows")]
 fn set_dark_background(hwnd: windows::Win32::Foundation::HWND) {
     use std::sync::OnceLock;
     use windows::Win32::Foundation::COLORREF;
@@ -8647,6 +9440,20 @@ fn set_dark_background(hwnd: windows::Win32::Foundation::HWND) {
     });
     unsafe {
         SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_dark_background_window(window: &Window) {
+    if let Some(w) = nswindow_of(window) {
+        let c = theme::PAGE_BG;
+        let color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
+            c[0] as f64,
+            c[1] as f64,
+            c[2] as f64,
+            1.0,
+        );
+        w.setBackgroundColor(Some(&color));
     }
 }
 

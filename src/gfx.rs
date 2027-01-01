@@ -290,14 +290,48 @@ struct BlurCache {
 
 // ───────────────────────────── Текст ─────────────────────────────
 
+/// Встроенный векторный шрифт иконок для macOS (покрывает все 67 иконок интерфейса Violet).
+#[cfg(not(target_os = "windows"))]
+const VIOLET_ICONS_TTF: &[u8] = include_bytes!("../assets/violet-icons.ttf");
+
 /// Шрифты грузим точечно (а не всю папку Fonts) — экономия памяти и времени старта.
 pub fn make_font_system_with_locale(locale: &str) -> FontSystem {
     let mut db = glyphon::fontdb::Database::new();
-    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
-    for f in ["segoeui.ttf", "seguisb.ttf", "SegoeIcons.ttf", "segmdl2.ttf"] {
-        let _ = db.load_font_file(format!("{dir}{f}"));
+    #[cfg(target_os = "windows")]
+    {
+        let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
+        for f in ["segoeui.ttf", "seguisb.ttf", "SegoeIcons.ttf", "segmdl2.ttf"] {
+            let _ = db.load_font_file(format!("{dir}{f}"));
+        }
+        db.set_sans_serif_family("Segoe UI");
     }
-    db.set_sans_serif_family("Segoe UI");
+    #[cfg(target_os = "macos")]
+    {
+        // Системные UI-шрифты macOS (с полной поддержкой латиницы и кириллицы) + встроенный шрифт иконок
+        for path in [
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/SFNSRounded.ttf",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        ] {
+            let _ = db.load_font_file(path);
+        }
+        db.load_font_data(VIOLET_ICONS_TTF.to_vec());
+        if db.faces().any(|f| f.families.iter().any(|(n, _)| n == ".SF NS")) {
+            db.set_sans_serif_family(".SF NS");
+        } else if db.faces().any(|f| f.families.iter().any(|(n, _)| n == "Helvetica Neue")) {
+            db.set_sans_serif_family("Helvetica Neue");
+        } else {
+            db.set_sans_serif_family("Helvetica");
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        db.load_system_fonts();
+        db.load_font_data(VIOLET_ICONS_TTF.to_vec());
+    }
     FontSystem::new_with_locale_and_db(locale.into(), db)
 }
 
@@ -306,12 +340,20 @@ pub fn make_font_system() -> FontSystem {
     make_font_system_with_locale("ru-RU")
 }
 
-/// Имя семейства иконок: Win11 — Segoe Fluent Icons, Win10 — Segoe MDL2 Assets.
+/// Имя семейства иконок: на Windows — Segoe Fluent Icons / Segoe MDL2 Assets, на macOS — Violet Icons.
 fn icon_family(fs: &FontSystem) -> &'static str {
-    if fs.db().faces().any(|f| f.families.iter().any(|(n, _)| n == "Segoe Fluent Icons")) {
-        "Segoe Fluent Icons"
-    } else {
-        "Segoe MDL2 Assets"
+    #[cfg(target_os = "windows")]
+    {
+        if fs.db().faces().any(|f| f.families.iter().any(|(n, _)| n == "Segoe Fluent Icons")) {
+            "Segoe Fluent Icons"
+        } else {
+            "Segoe MDL2 Assets"
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = fs;
+        "Violet Icons"
     }
 }
 
@@ -489,7 +531,18 @@ impl Gfx {
     pub fn new(window: Arc<Window>) -> Self {
         let size = window.inner_size();
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::DX12;
+        #[cfg(target_os = "windows")]
+        {
+            desc.backends = wgpu::Backends::DX12;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            desc.backends = wgpu::Backends::METAL;
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            desc.backends = wgpu::Backends::PRIMARY;
+        }
         let instance = wgpu::Instance::new(desc);
         let surface = instance.create_surface(window.clone()).expect("surface");
 
@@ -959,6 +1012,7 @@ impl Gfx {
             submission_index: None,
             timeout: Some(std::time::Duration::from_millis(250)),
         });
+        #[cfg(target_os = "windows")]
         unsafe {
             let _ = windows::Win32::Graphics::Dwm::DwmFlush();
         }
@@ -1360,5 +1414,23 @@ mod tests {
         assert_ne!(s0, scene_signature(1280, 800, [0.1; 4], &base1, &base1, pr, 1));
         assert_ne!(s0, scene_signature(1280, 800, [0.1; 4], &base1, &empty, pr, 2));
         assert_ne!(s0, scene_signature(1280, 800, [0.1; 4], &base1, &empty, Some([0.0, 82.0, 1280.0, 718.0]), 1));
+    }
+
+    #[test]
+    fn embedded_macos_icon_font_is_valid_and_covers_core_glyphs() {
+        let ttf = include_bytes!("../assets/violet-icons.ttf");
+        let mut db = glyphon::fontdb::Database::new();
+        db.load_font_data(ttf.to_vec());
+        let has_family = db.faces().any(|f| f.families.iter().any(|(n, _)| n == "Violet Icons"));
+        assert!(has_family, "Violet Icons font family missing from violet-icons.ttf");
+        let mut fs = FontSystem::new_with_locale_and_db("ru-RU".into(), db);
+        for glyph in ["\u{E72B}", "\u{E72A}", "\u{E72C}", "\u{E710}", "\u{E713}", "\u{E72E}", "\u{E81C}", "\u{E896}", "\u{E8D7}", "\u{EA18}", "\u{EA86}", "\u{F012}"] {
+            let mut buf = Buffer::new(&mut fs, Metrics::new(16.0, 20.0));
+            buf.set_text(glyph, &Attrs::new().family(Family::Name("Violet Icons")), Shaping::Basic, None);
+            buf.shape_until_scroll(&mut fs, false);
+            let run = buf.layout_runs().next().expect("shaped glyph run");
+            assert!(!run.glyphs.is_empty(), "empty glyph run for {glyph:?}");
+            assert_ne!(run.glyphs[0].glyph_id, 0, "missing .notdef glyph for {glyph:?}");
+        }
     }
 }

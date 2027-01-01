@@ -674,7 +674,7 @@ pub const TAB_TRACE_PRESETS: [u32; 8] = [
 ];
 
 fn path() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA").ok().map(|p| PathBuf::from(p).join("Violet").join("settings.ini"))
+    crate::platform::data_file("settings.ini")
 }
 
 impl Settings {

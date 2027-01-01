@@ -1,4 +1,4 @@
-name: Release Violet
+name: Release Violet (Windows + macOS)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.4.0; leave empty to use v<Cargo.toml version>)'
+        description: 'Release tag (e.g. v0.5.0; leave empty to use v<Cargo.toml version>)'
         required: false
         default: ''
 
@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   build-windows:
+    name: Build Windows (x86_64)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -33,40 +34,165 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Generate SHA256SUMS.txt
-        shell: pwsh
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: violet-windows
+          path: target/release/violet.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (Universal arm64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build Apple Silicon (aarch64) release
+        run: cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Build Intel (x86_64) release
+        run: cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Assemble Universal Violet.app, ZIP and DMG
+        shell: bash
         run: |
-          $hash = (Get-FileHash -Algorithm SHA256 target/release/violet.exe).Hash.ToLowerInvariant()
-          "$hash  violet.exe" | Out-File -FilePath SHA256SUMS.txt -Encoding ascii
-          Get-Content SHA256SUMS.txt
+          set -euo pipefail
+          VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$VER" ]; then
+            echo "Failed to read version from Cargo.toml" >&2
+            exit 1
+          fi
+          echo "Packaging Violet v${VER} for macOS Universal..."
+
+          rm -rf dist
+          mkdir -p dist/Violet.app/Contents/MacOS dist/Violet.app/Contents/Resources
+
+          lipo -create \
+            target/aarch64-apple-darwin/release/violet \
+            target/x86_64-apple-darwin/release/violet \
+            -output dist/Violet.app/Contents/MacOS/violet
+          chmod +x dist/Violet.app/Contents/MacOS/violet
+          lipo -info dist/Violet.app/Contents/MacOS/violet
+
+          sed "s/__VERSION__/${VER}/g" assets/macos/Info.plist > dist/Violet.app/Contents/Info.plist
+          cp assets/violet.icns dist/Violet.app/Contents/Resources/AppIcon.icns
+
+          codesign --force --deep --sign - dist/Violet.app
+          codesign --verify --deep --strict dist/Violet.app
+
+          # ZIP used both for direct download and built-in macOS auto-updater
+          ditto -c -k --sequesterRsrc --keepParent dist/Violet.app dist/Violet-macos-universal.zip
+
+          # DMG installer with Applications symlink
+          mkdir -p dist/dmg-root
+          cp -R dist/Violet.app dist/dmg-root/Violet.app
+          ln -s /Applications dist/dmg-root/Applications
+          hdiutil create \
+            -volname "Violet ${VER}" \
+            -srcfolder dist/dmg-root \
+            -ov \
+            -format UDZO \
+            dist/Violet-macos-universal.dmg
+
+          ls -lh dist/Violet-macos-universal.zip dist/Violet-macos-universal.dmg
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: violet-macos
+          path: |
+            dist/Violet-macos-universal.dmg
+            dist/Violet-macos-universal.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish synchronized GitHub Release
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: violet-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum violet.exe Violet-macos-universal.dmg Violet-macos-universal.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Determine release tag
         id: meta
-        shell: pwsh
+        shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $tag = $env:GITHUB_REF_NAME
-          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
-            $tag = $env:INPUT_TAG.Trim()
-          } else {
-            $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-            $tag = "v$ver"
-          }
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Release tag: $tag"
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="$(echo "${INPUT_TAG}" | xargs)"
+          else
+            VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Release tag: ${TAG}"
 
       - name: Publish GitHub Release
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          if (gh release view $env:RELEASE_TAG 2>$null) {
-            gh release upload $env:RELEASE_TAG target/release/violet.exe SHA256SUMS.txt --clobber
-          } else {
-            gh release create $env:RELEASE_TAG target/release/violet.exe SHA256SUMS.txt `
-              --title "Violet $env:RELEASE_TAG" `
+          set -euo pipefail
+          cat <<'EOF' > release-notes.md
+          ### Загрузки / Downloads
+
+          - **Windows (x64):** `violet.exe` — портативный исполняемый файл (DirectX 12 + WebView2).
+          - **macOS (Apple Silicon + Intel Universal):**
+            - `Violet-macos-universal.dmg` — образ диска (перетащите `Violet.app` в `Applications`).
+            - `Violet-macos-universal.zip` — архив с `Violet.app` (также используется встроенным автообновлением).
+          - **Проверка целостности:** `SHA256SUMS.txt` (единый файл контрольных сумм для обеих версий).
+
+          > **macOS (первый запуск):** сборка подписана ad-hoc (без Apple Developer ID). При первом открытии, если macOS покажет предупреждение Gatekeeper, нажмите правой кнопкой на `Violet.app` → **Открыть** (или выполните `xattr -dr com.apple.quarantine /Applications/Violet.app`).
+
+          ---
+          EOF
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              release-assets/violet.exe \
+              release-assets/Violet-macos-universal.dmg \
+              release-assets/Violet-macos-universal.zip \
+              release-assets/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "${RELEASE_TAG}" \
+              release-assets/violet.exe \
+              release-assets/Violet-macos-universal.dmg \
+              release-assets/Violet-macos-universal.zip \
+              release-assets/SHA256SUMS.txt \
+              --title "Violet ${RELEASE_TAG}" \
+              --notes-file release-notes.md \
               --generate-notes
-          }
+          fi

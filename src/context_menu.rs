@@ -7,10 +7,12 @@
 //! а любое новое действие ПКМ для верхних вкладок — в `TabMenuItem` (`ALL`).
 //! Тогда оно автоматически появляется в «Параметры → Контекстное меню» и проверяется автотестами.
 
+#[cfg(target_os = "windows")]
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
+#[cfg(target_os = "windows")]
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_CHECK_BOX,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_RADIO,
@@ -21,11 +23,17 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_11, ICoreWebView2ContextMenuItem, ICoreWebView2ContextMenuItemCollection,
     ICoreWebView2ContextMenuRequestedEventArgs, ICoreWebView2Deferral,
 };
+#[cfg(target_os = "windows")]
 use webview2_com::{ContextMenuRequestedEventHandler, take_pwstr};
+#[cfg(target_os = "windows")]
 use windows::Win32::Foundation::POINT;
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+#[cfg(target_os = "windows")]
 use windows_core::{Interface, PWSTR};
-use wry::{WebView, WebViewExtWindows};
+use wry::WebView;
+#[cfg(target_os = "windows")]
+use wry::WebViewExtWindows;
 
 use crate::browser;
 use crate::hotkeys::Action;
@@ -1981,7 +1989,7 @@ fn hook_config() -> &'static RwLock<HookConfig> {
     CFG.get_or_init(|| RwLock::new(HookConfig::default()))
 }
 
-/// Синхронизирует активные настройки контекстного меню страницы для перехватчика WebView2.
+/// Синхронизирует активные настройки контекстного меню страницы для перехватчика.
 pub fn sync_page_menu_hook_config(mode: PageMenuMode, items: &[PageMenuItem]) {
     if let Ok(mut cfg) = hook_config().write() {
         cfg.mode = mode;
@@ -1990,48 +1998,17 @@ pub fn sync_page_menu_hook_config(mode: PageMenuMode, items: &[PageMenuItem]) {
     }
 }
 
-struct PendingPageMenu {
-    id: u64,
-    args: ICoreWebView2ContextMenuRequestedEventArgs,
-    deferral: ICoreWebView2Deferral,
+#[cfg(not(target_os = "windows"))]
+pub fn current_page_menu_mode() -> PageMenuMode {
+    hook_config().read().map(|g| g.mode).unwrap_or_default()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn current_page_menu_items_empty() -> bool {
+    hook_config().read().map(|g| g.items.is_empty()).unwrap_or(false)
 }
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
-
-thread_local! {
-    static PENDING_PAGE_MENU: RefCell<Option<PendingPageMenu>> = const { RefCell::new(None) };
-}
-
-/// Завершает отложенный запрос контекстного меню WebView2 (вызывается в главном STA-потоке).
-/// Если `selected_command_id = Some(cmd)`, WebView2 выполнит соответствующую встроенную команду.
-pub fn complete_page_menu(req_id: u64, selected_command_id: Option<i32>) {
-    let pending = PENDING_PAGE_MENU.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.as_ref().is_some_and(|p| p.id == req_id) {
-            slot.take()
-        } else {
-            None
-        }
-    });
-    if let Some(p) = pending {
-        unsafe {
-            if let Some(cmd) = selected_command_id {
-                let _ = p.args.SetSelectedCommandId(cmd);
-            }
-            let _ = p.deferral.Complete();
-        }
-    }
-}
-
-/// Отменяет активный отложенный запрос контекстного меню WebView2 (при выходе, смене вкладки и т.д.).
-pub fn cancel_pending_page_menu() {
-    let pending = PENDING_PAGE_MENU.with(|cell| cell.borrow_mut().take());
-    if let Some(p) = pending {
-        unsafe {
-            let _ = p.deferral.Complete();
-        }
-    }
-}
 
 /// Убирает мнемонические `&` из заголовков системных пунктов Windows/WebView2 (`&Copy` → `Copy`, `A && B` → `A & B`).
 pub fn strip_mnemonic(s: &str) -> String {
@@ -2052,278 +2029,405 @@ pub fn strip_mnemonic(s: &str) -> String {
     out
 }
 
-fn map_target_kind(k: COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND) -> Option<TargetKind> {
-    if k == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE {
-        Some(TargetKind::Page)
-    } else if k == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE {
-        Some(TargetKind::Image)
-    } else if k == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_SELECTED_TEXT {
-        Some(TargetKind::SelectedText)
-    } else if k == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_AUDIO {
-        Some(TargetKind::Audio)
-    } else if k == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_VIDEO {
-        Some(TargetKind::Video)
-    } else {
-        None
-    }
-}
+#[cfg(target_os = "windows")]
+mod backend {
+    use super::*;
 
-fn map_item_kind(k: COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND) -> WebViewMenuItemKind {
-    if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_CHECK_BOX {
-        WebViewMenuItemKind::CheckBox
-    } else if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_RADIO {
-        WebViewMenuItemKind::Radio
-    } else if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR {
-        WebViewMenuItemKind::Separator
-    } else if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU {
-        WebViewMenuItemKind::Submenu
-    } else if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND {
-        WebViewMenuItemKind::Command
-    } else {
-        WebViewMenuItemKind::Command
+    struct PendingPageMenu {
+        id: u64,
+        args: ICoreWebView2ContextMenuRequestedEventArgs,
+        deferral: ICoreWebView2Deferral,
     }
-}
 
-unsafe fn read_pwstr_field(f: impl FnOnce(*mut PWSTR) -> windows_core::Result<()>) -> String {
-    let mut pw = PWSTR::null();
-    if f(&mut pw).is_ok() {
-        take_pwstr(pw)
-    } else {
-        String::new()
+    thread_local! {
+        static PENDING_PAGE_MENU: RefCell<Option<PendingPageMenu>> = const { RefCell::new(None) };
     }
-}
 
-unsafe fn read_webview_menu_collection(col: &ICoreWebView2ContextMenuItemCollection, depth: u8) -> Vec<WebViewMenuItem> {
-    let mut count = 0u32;
-    if unsafe { col.Count(&mut count) }.is_err() {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        let Ok(item) = (unsafe { col.GetValueAtIndex(i) }) else {
-            continue;
-        };
-        if let Some(parsed) = unsafe { read_webview_menu_item(&item, depth) } {
-            out.push(parsed);
+    pub fn complete_page_menu(req_id: u64, selected_command_id: Option<i32>) {
+        let pending = PENDING_PAGE_MENU.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_some_and(|p| p.id == req_id) {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some(p) = pending {
+            unsafe {
+                if let Some(cmd) = selected_command_id {
+                    let _ = p.args.SetSelectedCommandId(cmd);
+                }
+                let _ = p.deferral.Complete();
+            }
         }
     }
-    out
-}
 
-unsafe fn read_webview_menu_item(item: &ICoreWebView2ContextMenuItem, depth: u8) -> Option<WebViewMenuItem> {
-    let mut raw_kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
-    unsafe { item.Kind(&mut raw_kind) }.ok()?;
-    let kind = map_item_kind(raw_kind);
-    let name = unsafe { read_pwstr_field(|p| item.Name(p)) };
-    let raw_label = unsafe { read_pwstr_field(|p| item.Label(p)) };
-    let label = strip_mnemonic(&raw_label);
-    let mut command_id = -1i32;
-    let _ = unsafe { item.CommandId(&mut command_id) };
-    let mut enabled_b = windows_core::BOOL(1);
-    let _ = unsafe { item.IsEnabled(&mut enabled_b) };
-    let mut checked_b = windows_core::BOOL(0);
-    let _ = unsafe { item.IsChecked(&mut checked_b) };
-    let shortcut = unsafe { read_pwstr_field(|p| item.ShortcutKeyDescription(p)) };
-    let children = if kind == WebViewMenuItemKind::Submenu && depth < 2 {
-        unsafe { item.Children() }
-            .map(|c| unsafe { read_webview_menu_collection(&c, depth + 1) })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    Some(WebViewMenuItem {
-        name,
-        label,
-        command_id,
-        kind,
-        enabled: enabled_b.as_bool(),
-        checked: checked_b.as_bool(),
-        shortcut,
-        children,
-    })
-}
-
-unsafe fn filter_system_webview_menu(col: &ICoreWebView2ContextMenuItemCollection, enabled: &[PageMenuItem]) {
-    let mut count = 0u32;
-    if unsafe { col.Count(&mut count) }.is_err() || count == 0 {
-        return;
+    pub fn cancel_pending_page_menu() {
+        let pending = PENDING_PAGE_MENU.with(|cell| cell.borrow_mut().take());
+        if let Some(p) = pending {
+            unsafe {
+                let _ = p.deferral.Complete();
+            }
+        }
     }
-    // Сначала удаляем отключённые пункты с конца к началу
-    for idx in (0..count).rev() {
-        let Ok(item) = (unsafe { col.GetValueAtIndex(idx) }) else {
-            continue;
-        };
+
+    fn map_target_kind(k: COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND) -> Option<TargetKind> {
+        if k == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE {
+            Some(TargetKind::Page)
+        } else if k == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE {
+            Some(TargetKind::Image)
+        } else if k == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_SELECTED_TEXT {
+            Some(TargetKind::SelectedText)
+        } else if k == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_AUDIO {
+            Some(TargetKind::Audio)
+        } else if k == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_VIDEO {
+            Some(TargetKind::Video)
+        } else {
+            None
+        }
+    }
+
+    fn map_item_kind(k: COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND) -> WebViewMenuItemKind {
+        if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_CHECK_BOX {
+            WebViewMenuItemKind::CheckBox
+        } else if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_RADIO {
+            WebViewMenuItemKind::Radio
+        } else if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR {
+            WebViewMenuItemKind::Separator
+        } else if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU {
+            WebViewMenuItemKind::Submenu
+        } else if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND {
+            WebViewMenuItemKind::Command
+        } else {
+            WebViewMenuItemKind::Command
+        }
+    }
+
+    unsafe fn read_pwstr_field(f: impl FnOnce(*mut PWSTR) -> windows_core::Result<()>) -> String {
+        let mut pw = PWSTR::null();
+        if f(&mut pw).is_ok() {
+            take_pwstr(pw)
+        } else {
+            String::new()
+        }
+    }
+
+    unsafe fn read_webview_menu_collection(col: &ICoreWebView2ContextMenuItemCollection, depth: u8) -> Vec<WebViewMenuItem> {
+        let mut count = 0u32;
+        if unsafe { col.Count(&mut count) }.is_err() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(item) = (unsafe { col.GetValueAtIndex(i) }) else {
+                continue;
+            };
+            if let Some(parsed) = unsafe { read_webview_menu_item(&item, depth) } {
+                out.push(parsed);
+            }
+        }
+        out
+    }
+
+    unsafe fn read_webview_menu_item(item: &ICoreWebView2ContextMenuItem, depth: u8) -> Option<WebViewMenuItem> {
         let mut raw_kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
-        if unsafe { item.Kind(&mut raw_kind) }.is_err() {
-            continue;
-        }
-        if raw_kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR {
-            continue;
-        }
+        unsafe { item.Kind(&mut raw_kind) }.ok()?;
+        let kind = map_item_kind(raw_kind);
         let name = unsafe { read_pwstr_field(|p| item.Name(p)) };
-        let keep = match PageMenuItem::from_webview_name(&name) {
-            Some(mapped) => enabled.contains(&mapped),
-            None => true,
+        let raw_label = unsafe { read_pwstr_field(|p| item.Label(p)) };
+        let label = strip_mnemonic(&raw_label);
+        let mut command_id = -1i32;
+        let _ = unsafe { item.CommandId(&mut command_id) };
+        let mut enabled_b = windows_core::BOOL(1);
+        let _ = unsafe { item.IsEnabled(&mut enabled_b) };
+        let mut checked_b = windows_core::BOOL(0);
+        let _ = unsafe { item.IsChecked(&mut checked_b) };
+        let shortcut = unsafe { read_pwstr_field(|p| item.ShortcutKeyDescription(p)) };
+        let children = if kind == WebViewMenuItemKind::Submenu && depth < 2 {
+            unsafe { item.Children() }
+                .map(|c| unsafe { read_webview_menu_collection(&c, depth + 1) })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
-        if !keep {
-            let _ = unsafe { col.RemoveValueAtIndex(idx) };
-        }
+        Some(WebViewMenuItem {
+            name,
+            label,
+            command_id,
+            kind,
+            enabled: enabled_b.as_bool(),
+            checked: checked_b.as_bool(),
+            shortcut,
+            children,
+        })
     }
-    // Убираем подряд идущие, ведущие и замыкающие разделители
-    let mut count = 0u32;
-    if unsafe { col.Count(&mut count) }.is_err() || count == 0 {
-        return;
-    }
-    let mut prev_was_sep = true;
-    let mut idx = 0u32;
-    while idx < count {
-        let is_sep = unsafe { col.GetValueAtIndex(idx) }
-            .ok()
-            .and_then(|it| {
-                let mut k = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
-                unsafe { it.Kind(&mut k) }.ok().map(|_| k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR)
-            })
-            .unwrap_or(false);
-        if is_sep && prev_was_sep {
-            let _ = unsafe { col.RemoveValueAtIndex(idx) };
-            count = count.saturating_sub(1);
-        } else {
-            prev_was_sep = is_sep;
-            idx += 1;
-        }
-    }
-    while count > 0 {
-        let is_sep = unsafe { col.GetValueAtIndex(count - 1) }
-            .ok()
-            .and_then(|it| {
-                let mut k = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
-                unsafe { it.Kind(&mut k) }.ok().map(|_| k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR)
-            })
-            .unwrap_or(false);
-        if is_sep {
-            let _ = unsafe { col.RemoveValueAtIndex(count - 1) };
-            count -= 1;
-        } else {
-            break;
-        }
-    }
-}
 
-/// Подписывается на `ICoreWebView2_11::add_ContextMenuRequested` для перехвата ПКМ внутри страницы.
-pub fn hook_context_menu_requested<F>(webview: &WebView, tab_id: u64, on_request: F)
-where
-    F: Fn(PageContextMenuRequest) + 'static,
-{
-    let Ok(wv11) = webview.webview().cast::<ICoreWebView2_11>() else {
-        return;
-    };
-    let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
-        let Some(args) = args else { return Ok(()) };
-        let cfg = hook_config().read().map(|g| g.clone()).unwrap_or_default();
+    unsafe fn filter_system_webview_menu(col: &ICoreWebView2ContextMenuItemCollection, enabled: &[PageMenuItem]) {
+        let mut count = 0u32;
+        if unsafe { col.Count(&mut count) }.is_err() || count == 0 {
+            return;
+        }
+        for idx in (0..count).rev() {
+            let Ok(item) = (unsafe { col.GetValueAtIndex(idx) }) else {
+                continue;
+            };
+            let mut raw_kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
+            if unsafe { item.Kind(&mut raw_kind) }.is_err() {
+                continue;
+            }
+            if raw_kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR {
+                continue;
+            }
+            let name = unsafe { read_pwstr_field(|p| item.Name(p)) };
+            let keep = match PageMenuItem::from_webview_name(&name) {
+                Some(mapped) => enabled.contains(&mapped),
+                None => true,
+            };
+            if !keep {
+                let _ = unsafe { col.RemoveValueAtIndex(idx) };
+            }
+        }
+        let mut count = 0u32;
+        if unsafe { col.Count(&mut count) }.is_err() || count == 0 {
+            return;
+        }
+        let mut prev_was_sep = true;
+        let mut idx = 0u32;
+        while idx < count {
+            let is_sep = unsafe { col.GetValueAtIndex(idx) }
+                .ok()
+                .and_then(|it| {
+                    let mut k = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
+                    unsafe { it.Kind(&mut k) }.ok().map(|_| k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR)
+                })
+                .unwrap_or(false);
+            if is_sep && prev_was_sep {
+                let _ = unsafe { col.RemoveValueAtIndex(idx) };
+                count = count.saturating_sub(1);
+            } else {
+                prev_was_sep = is_sep;
+                idx += 1;
+            }
+        }
+        while count > 0 {
+            let is_sep = unsafe { col.GetValueAtIndex(count - 1) }
+                .ok()
+                .and_then(|it| {
+                    let mut k = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
+                    unsafe { it.Kind(&mut k) }.ok().map(|_| k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR)
+                })
+                .unwrap_or(false);
+            if is_sep {
+                let _ = unsafe { col.RemoveValueAtIndex(count - 1) };
+                count -= 1;
+            } else {
+                break;
+            }
+        }
+    }
 
-        unsafe {
-            if cfg.mode == PageMenuMode::System {
+    pub fn hook_context_menu_requested<F>(webview: &WebView, tab_id: u64, on_request: F)
+    where
+        F: Fn(PageContextMenuRequest) + 'static,
+    {
+        let Ok(wv11) = webview.webview().cast::<ICoreWebView2_11>() else {
+            return;
+        };
+        let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let cfg = hook_config().read().map(|g| g.clone()).unwrap_or_default();
+
+            unsafe {
+                if cfg.mode == PageMenuMode::System {
+                    if cfg.items.is_empty() {
+                        let _ = args.SetHandled(true);
+                        return Ok(());
+                    }
+                    if let Ok(items) = args.MenuItems() {
+                        filter_system_webview_menu(&items, &cfg.items);
+                        let mut remaining = 0u32;
+                        if items.Count(&mut remaining).is_ok() && remaining == 0 {
+                            let _ = args.SetHandled(true);
+                        }
+                    }
+                    return Ok(());
+                }
+
                 if cfg.items.is_empty() {
                     let _ = args.SetHandled(true);
                     return Ok(());
                 }
-                if let Ok(items) = args.MenuItems() {
-                    filter_system_webview_menu(&items, &cfg.items);
-                    let mut remaining = 0u32;
-                    if items.Count(&mut remaining).is_ok() && remaining == 0 {
-                        let _ = args.SetHandled(true);
+
+                let mut target_info = ContextMenuTargetInfo::default();
+                if let Ok(target) = args.ContextMenuTarget() {
+                    let mut raw_kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND::default();
+                    if target.Kind(&mut raw_kind).is_ok() {
+                        target_info.kind = map_target_kind(raw_kind);
+                    }
+                    let mut b = windows_core::BOOL(0);
+                    if target.IsEditable(&mut b).is_ok() {
+                        target_info.is_editable = b.as_bool();
+                    }
+                    if target.IsRequestedForMainFrame(&mut b).is_ok() {
+                        target_info.is_main_frame = b.as_bool();
+                    }
+                    target_info.page_uri = read_pwstr_field(|p| target.PageUri(p));
+                    target_info.frame_uri = read_pwstr_field(|p| target.FrameUri(p));
+                    let mut has = windows_core::BOOL(0);
+                    if target.HasLinkUri(&mut has).is_ok() && has.as_bool() {
+                        let u = read_pwstr_field(|p| target.LinkUri(p));
+                        if !u.is_empty() {
+                            target_info.link_uri = Some(u);
+                        }
+                    }
+                    if target.HasLinkText(&mut has).is_ok() && has.as_bool() {
+                        let u = read_pwstr_field(|p| target.LinkText(p));
+                        if !u.is_empty() {
+                            target_info.link_text = Some(u);
+                        }
+                    }
+                    if target.HasSourceUri(&mut has).is_ok() && has.as_bool() {
+                        let u = read_pwstr_field(|p| target.SourceUri(p));
+                        if !u.is_empty() {
+                            target_info.source_uri = Some(u);
+                        }
+                    }
+                    if target.HasSelection(&mut has).is_ok() && has.as_bool() {
+                        let u = read_pwstr_field(|p| target.SelectionText(p));
+                        if !u.is_empty() {
+                            target_info.selection_text = Some(u);
+                        }
                     }
                 }
-                return Ok(());
-            }
 
-            // Режим Violet: перехватываем меню, снимаем снимок целей/пунктов и отдаём в UI Violet
-            if cfg.items.is_empty() {
+                let webview_items = args
+                    .MenuItems()
+                    .map(|c| read_webview_menu_collection(&c, 0))
+                    .unwrap_or_default();
+
+                let mut loc = POINT::default();
+                let _ = args.Location(&mut loc);
+                let mut cur = POINT::default();
+                let cursor_screen_px = GetCursorPos(&mut cur).is_ok().then_some((cur.x, cur.y));
+
                 let _ = args.SetHandled(true);
-                return Ok(());
-            }
-
-            let mut target_info = ContextMenuTargetInfo::default();
-            if let Ok(target) = args.ContextMenuTarget() {
-                let mut raw_kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND::default();
-                if target.Kind(&mut raw_kind).is_ok() {
-                    target_info.kind = map_target_kind(raw_kind);
-                }
-                let mut b = windows_core::BOOL(0);
-                if target.IsEditable(&mut b).is_ok() {
-                    target_info.is_editable = b.as_bool();
-                }
-                if target.IsRequestedForMainFrame(&mut b).is_ok() {
-                    target_info.is_main_frame = b.as_bool();
-                }
-                target_info.page_uri = read_pwstr_field(|p| target.PageUri(p));
-                target_info.frame_uri = read_pwstr_field(|p| target.FrameUri(p));
-                let mut has = windows_core::BOOL(0);
-                if target.HasLinkUri(&mut has).is_ok() && has.as_bool() {
-                    let u = read_pwstr_field(|p| target.LinkUri(p));
-                    if !u.is_empty() {
-                        target_info.link_uri = Some(u);
-                    }
-                }
-                if target.HasLinkText(&mut has).is_ok() && has.as_bool() {
-                    let u = read_pwstr_field(|p| target.LinkText(p));
-                    if !u.is_empty() {
-                        target_info.link_text = Some(u);
-                    }
-                }
-                if target.HasSourceUri(&mut has).is_ok() && has.as_bool() {
-                    let u = read_pwstr_field(|p| target.SourceUri(p));
-                    if !u.is_empty() {
-                        target_info.source_uri = Some(u);
-                    }
-                }
-                if target.HasSelection(&mut has).is_ok() && has.as_bool() {
-                    let u = read_pwstr_field(|p| target.SelectionText(p));
-                    if !u.is_empty() {
-                        target_info.selection_text = Some(u);
-                    }
-                }
-            }
-
-            let webview_items = args
-                .MenuItems()
-                .map(|c| read_webview_menu_collection(&c, 0))
-                .unwrap_or_default();
-
-            let mut loc = POINT::default();
-            let _ = args.Location(&mut loc);
-            let mut cur = POINT::default();
-            let cursor_screen_px = GetCursorPos(&mut cur).is_ok().then_some((cur.x, cur.y));
-
-            let _ = args.SetHandled(true);
-            if let Ok(deferral) = args.GetDeferral() {
-                cancel_pending_page_menu();
-                let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
-                PENDING_PAGE_MENU.with(|cell| {
-                    *cell.borrow_mut() = Some(PendingPageMenu {
-                        id,
-                        args: args.clone(),
-                        deferral,
+                if let Ok(deferral) = args.GetDeferral() {
+                    cancel_pending_page_menu();
+                    let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+                    PENDING_PAGE_MENU.with(|cell| {
+                        *cell.borrow_mut() = Some(PendingPageMenu {
+                            id,
+                            args: args.clone(),
+                            deferral,
+                        });
                     });
-                });
-                on_request(PageContextMenuRequest {
-                    id,
-                    tab_id,
-                    location_px: (loc.x, loc.y),
-                    cursor_screen_px,
-                    target: target_info,
-                    webview_items,
-                });
+                    on_request(PageContextMenuRequest {
+                        id,
+                        tab_id,
+                        location_px: (loc.x, loc.y),
+                        cursor_screen_px,
+                        target: target_info,
+                        webview_items,
+                    });
+                }
             }
-        }
-        Ok(())
-    }));
+            Ok(())
+        }));
 
-    let mut token = 0i64;
-    unsafe {
-        let _ = wv11.add_ContextMenuRequested(&handler, &mut token);
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv11.add_ContextMenuRequested(&handler, &mut token);
+        }
     }
 }
+
+#[cfg(not(target_os = "windows"))]
+mod backend {
+    use super::*;
+
+    pub const MAC_CMD_BACK: i32 = -101;
+    pub const MAC_CMD_FORWARD: i32 = -102;
+    pub const MAC_CMD_RELOAD: i32 = -103;
+    pub const MAC_CMD_PRINT: i32 = -104;
+    pub const MAC_CMD_COPY: i32 = -105;
+    pub const MAC_CMD_CUT: i32 = -106;
+    pub const MAC_CMD_PASTE: i32 = -107;
+    pub const MAC_CMD_SELECT_ALL: i32 = -108;
+    pub const MAC_CMD_UNDO: i32 = -109;
+    pub const MAC_CMD_REDO: i32 = -110;
+    pub const MAC_CMD_SAVE_LINK: i32 = -111;
+    pub const MAC_CMD_SAVE_MEDIA: i32 = -112;
+
+    pub fn complete_page_menu(_req_id: u64, _selected_command_id: Option<i32>) {}
+    pub fn cancel_pending_page_menu() {}
+
+    pub fn hook_context_menu_requested<F>(_webview: &WebView, _tab_id: u64, _on_request: F)
+    where
+        F: Fn(PageContextMenuRequest) + 'static,
+    {
+        // На macOS ПКМ внутри страницы перехватывается через JS-мост и IPC.
+    }
+
+    /// Строит `PageContextMenuRequest` из IPC-снимка `WKWebView` на macOS.
+    pub fn build_mac_page_request(
+        tab_id: u64,
+        loc_px: (i32, i32),
+        target: ContextMenuTargetInfo,
+        can_back: bool,
+        can_fwd: bool,
+    ) -> PageContextMenuRequest {
+        let cmd = |name: &str, id: i32, enabled: bool| WebViewMenuItem {
+            name: name.to_string(),
+            label: String::new(),
+            command_id: id,
+            kind: WebViewMenuItemKind::Command,
+            enabled,
+            checked: false,
+            shortcut: String::new(),
+            children: Vec::new(),
+        };
+        let mut items = vec![
+            cmd("back", MAC_CMD_BACK, can_back),
+            cmd("forward", MAC_CMD_FORWARD, can_fwd),
+            cmd("reload", MAC_CMD_RELOAD, true),
+            cmd("print", MAC_CMD_PRINT, true),
+            cmd("selectAll", MAC_CMD_SELECT_ALL, true),
+        ];
+        if target.link_uri.is_some() {
+            items.push(cmd("saveLinkAs", MAC_CMD_SAVE_LINK, true));
+        }
+        if target.source_uri.is_some() {
+            items.push(cmd("saveImageAs", MAC_CMD_SAVE_MEDIA, true));
+        }
+        if target.selection_text.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            items.push(cmd("copy", MAC_CMD_COPY, true));
+        }
+        if target.is_editable {
+            items.push(cmd("undo", MAC_CMD_UNDO, true));
+            items.push(cmd("redo", MAC_CMD_REDO, true));
+            items.push(cmd("cut", MAC_CMD_CUT, true));
+            items.push(cmd("copy", MAC_CMD_COPY, true));
+            items.push(cmd("paste", MAC_CMD_PASTE, true));
+        }
+        let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        PageContextMenuRequest {
+            id,
+            tab_id,
+            location_px: loc_px,
+            cursor_screen_px: None,
+            target,
+            webview_items: items,
+        }
+    }
+}
+
+pub use backend::{cancel_pending_page_menu, complete_page_menu, hook_context_menu_requested};
+#[cfg(not(target_os = "windows"))]
+pub use backend::{
+    MAC_CMD_BACK, MAC_CMD_COPY, MAC_CMD_CUT, MAC_CMD_FORWARD, MAC_CMD_PASTE, MAC_CMD_PRINT,
+    MAC_CMD_REDO, MAC_CMD_RELOAD, MAC_CMD_SAVE_LINK, MAC_CMD_SAVE_MEDIA, MAC_CMD_SELECT_ALL,
+    MAC_CMD_UNDO, build_mac_page_request,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2590,7 +2694,7 @@ mod tests {
         assert_eq!(entries.len(), 2);
         let RuntimeMenuEntry::Item(vs) = &entries[0] else { panic!("expected ViewSource") };
         assert_eq!(vs.action, RuntimeMenuAction::Page(PageNativeAction::ViewSource));
-        assert_eq!(vs.shortcut, "Ctrl + U");
+        assert_eq!(vs.shortcut, format!("{} + U", crate::hotkeys::primary_mod_label()));
         let RuntimeMenuEntry::Item(insp) = &entries[1] else { panic!("expected Inspect") };
         assert_eq!(insp.action, RuntimeMenuAction::Page(PageNativeAction::InspectDevTools));
         assert_eq!(insp.shortcut, "F12");

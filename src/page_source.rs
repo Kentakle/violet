@@ -7,31 +7,41 @@
 //!   с проверкой сеансового токена IPC, а в UI все данные выводятся через экранирование / `textContent`.
 //! - Значения полей `<input type="password">` никогда не извлекаются из DOM.
 
+#[cfg(target_os = "windows")]
 use std::ffi::c_void;
+#[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
+#[cfg(target_os = "windows")]
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
     WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
-    WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_QUERY_STATUS_CODE, WINHTTP_QUERY_STATUS_TEXT,
-    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DECOMPRESSION,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_STATUS_TEXT, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileSaveDialog, IFileSaveDialog,
     SIGDN_FILESYSPATH,
 };
+#[cfg(target_os = "windows")]
 use windows_core::{HSTRING, PCWSTR};
-use wry::{WebView, WebViewExtWindows};
+use wry::WebView;
+#[cfg(target_os = "windows")]
+use wry::WebViewExtWindows;
 
 use crate::browser;
 use crate::i18n::{self, Lang};
@@ -177,19 +187,34 @@ pub fn suggested_save_filename(target_url: &str) -> String {
     safe
 }
 
-/// Открывает полноценное окно инструментов разработчика Chromium (WebView2 DevTools).
+/// Открывает окно инструментов разработчика (WebView2 DevTools на Windows / Web Inspector на macOS).
 pub fn open_devtools(webview: &WebView) {
+    #[cfg(target_os = "windows")]
     unsafe {
         let _ = webview.webview().OpenDevToolsWindow();
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        webview.open_devtools();
+    }
 }
 
-/// Отправляет JSON-сообщение во вкладку просмотрщика через `ICoreWebView2::PostWebMessageAsString`.
-/// Не использует `evaluate_script`, поэтому безопасно передаёт HTML любой сложности без риска XSS.
+/// Отправляет JSON-сообщение во вкладку просмотрщика.
 pub fn post_message_json(webview: &WebView, json: &str) {
-    let msg = HSTRING::from(json);
-    unsafe {
-        let _ = webview.webview().PostWebMessageAsString(&msg);
+    #[cfg(target_os = "windows")]
+    {
+        let msg = HSTRING::from(json);
+        unsafe {
+            let _ = webview.webview().PostWebMessageAsString(&msg);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let js = format!(
+            "if(window.chrome&&window.chrome.webview&&window.chrome.webview._dispatchFromHost){{window.chrome.webview._dispatchFromHost({});}}",
+            json_quote(json)
+        );
+        let _ = webview.evaluate_script(&js);
     }
 }
 
@@ -996,7 +1021,14 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file:///").or_else(|| url.strip_prefix("file://"))?;
     let clean = rest.split(['?', '#']).next().unwrap_or(rest);
     let decoded = percent_decode(clean);
+    #[cfg(target_os = "windows")]
     let path_str = decoded.replace('/', "\\");
+    #[cfg(not(target_os = "windows"))]
+    let path_str = if url.starts_with("file:///") && !decoded.starts_with('/') {
+        format!("/{decoded}")
+    } else {
+        decoded
+    };
     Some(PathBuf::from(path_str))
 }
 
@@ -1027,7 +1059,9 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+#[cfg(target_os = "windows")]
 struct HInternet(*mut c_void);
+#[cfg(target_os = "windows")]
 impl Drop for HInternet {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -1038,10 +1072,12 @@ impl Drop for HInternet {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn wide_z(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(target_os = "windows")]
 fn split_http_url(url: &str) -> Option<(bool, &str, u16, &str)> {
     let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
@@ -1056,7 +1092,6 @@ fn split_http_url(url: &str) -> Option<(bool, &str, u16, &str)> {
         None => (rest, "/"),
     };
     let path_str = if path.starts_with('?') {
-        // WinHttpOpenRequest требует ведущий '/'
         return None;
     } else {
         path
@@ -1086,6 +1121,7 @@ fn split_http_url(url: &str) -> Option<(bool, &str, u16, &str)> {
     Some((https, host, port, path_str))
 }
 
+#[cfg(target_os = "windows")]
 fn normalize_http_url_for_winhttp(url: &str) -> String {
     let no_hash = url.split('#').next().unwrap_or(url);
     if let Some((scheme, rest)) = no_hash.split_once("://") {
@@ -1101,7 +1137,8 @@ fn normalize_http_url_for_winhttp(url: &str) -> String {
 
 fn parse_raw_http_headers(raw: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for line in raw.lines().skip(1) {
+    let skip_first = raw.lines().next().is_some_and(|l| l.trim_start().starts_with("HTTP/"));
+    for line in raw.lines().skip(usize::from(skip_first)) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -1122,12 +1159,13 @@ fn parse_raw_http_headers(raw: &str) -> Vec<(String, String)> {
     out
 }
 
+#[cfg(target_os = "windows")]
 fn fetch_http_blocking(url: &str, lang: Lang) -> Result<FetchedSource, String> {
     let normalized = normalize_http_url_for_winhttp(url);
     let (https, host, port, path) = split_http_url(&normalized).ok_or_else(|| {
         lang.pick("Некорректный адрес страницы", "Invalid page URL").to_string()
     })?;
-    let ua_w = wide_z("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Violet/0.3");
+    let ua_w = wide_z("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Violet/0.5");
     let host_w = wide_z(host);
     let path_w = wide_z(path);
     let method_w = wide_z("GET");
@@ -1253,6 +1291,7 @@ fn fetch_http_blocking(url: &str, lang: Lang) -> Result<FetchedSource, String> {
     }
 }
 
+#[cfg(target_os = "windows")]
 unsafe fn query_wide_header(h_req: *mut c_void, query: u32) -> Option<String> {
     let mut len: u32 = 0;
     let _ = unsafe {
@@ -1279,7 +1318,36 @@ unsafe fn query_wide_header(h_req: *mut c_void, query: u32) -> Option<String> {
     Some(text.trim_end_matches('\0').to_string())
 }
 
-// ─────────── Диалог «Сохранить .html» (Windows IFileSaveDialog) ───────────
+#[cfg(target_os = "macos")]
+fn fetch_http_blocking(url: &str, lang: Lang) -> Result<FetchedSource, String> {
+    let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Violet/0.5";
+    let resp = crate::platform::mac::http_get(
+        url,
+        ua,
+        &[("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")],
+        MAX_FETCH_BYTES + 1,
+        FETCH_TIMEOUT_MS as u64,
+        true,
+    )
+    .map_err(|_| {
+        lang.pick("Не удалось загрузить исходный код страницы", "Failed to load page source")
+            .to_string()
+    })?;
+    let truncated = resp.body.len() > MAX_FETCH_BYTES;
+    let slice = &resp.body[..resp.body.len().min(MAX_FETCH_BYTES)];
+    let html = String::from_utf8_lossy(slice).into_owned();
+    let headers = parse_raw_http_headers(&resp.raw_headers);
+    Ok(FetchedSource {
+        url: url.to_string(),
+        html,
+        truncated,
+        status: (resp.status != 0).then_some(resp.status),
+        status_text: resp.status_text,
+        headers,
+    })
+}
+
+// ─────────── Диалог «Сохранить .html» (Windows / macOS) ───────────
 
 pub fn pick_and_save_html(
     default_name: String,
@@ -1300,6 +1368,7 @@ pub fn pick_and_save_html(
     });
 }
 
+#[cfg(target_os = "windows")]
 fn pick_save_html_path_blocking(default_name: &str, lang: Lang) -> Option<PathBuf> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
@@ -1334,6 +1403,15 @@ fn pick_save_html_path_blocking(default_name: &str, lang: Lang) -> Option<PathBu
         }
         res.ok()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn pick_save_html_path_blocking(default_name: &str, lang: Lang) -> Option<PathBuf> {
+    crate::platform::mac::pick_save_file(
+        lang.pick("Сохранить исходный код страницы", "Save page source"),
+        default_name,
+        None,
+    )
 }
 
 #[cfg(test)]

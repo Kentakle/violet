@@ -12,12 +12,15 @@
 //! Пользовательские разрешения и правила звука сохраняются в
 //! `%LOCALAPPDATA%\Violet\site_permissions.ini`.
 
+#[cfg(target_os = "windows")]
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+#[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
+#[cfg(target_os = "windows")]
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
     COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
@@ -38,12 +41,16 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs2,
     ICoreWebView2PermissionRequestedEventArgs3, ICoreWebView2Profile4,
 };
+#[cfg(target_os = "windows")]
 use webview2_com::{
     GetNonDefaultPermissionSettingsCompletedHandler, PermissionRequestedEventHandler,
     ServerCertificateErrorDetectedEventHandler, SetPermissionStateCompletedHandler, take_pwstr,
 };
+#[cfg(target_os = "windows")]
 use windows_core::{HSTRING, Interface, PWSTR};
-use wry::{WebView, WebViewExtWindows};
+use wry::WebView;
+#[cfg(target_os = "windows")]
+use wry::WebViewExtWindows;
 
 use crate::i18n::Lang;
 
@@ -203,6 +210,12 @@ impl SitePermission {
         }
     }
 
+    /// Поддерживается ли синхронизация этого разрешения с профилем движка.
+    pub const fn is_engine_permission(self) -> bool {
+        !matches!(self, SitePermission::Sound)
+    }
+
+    #[cfg(target_os = "windows")]
     pub fn to_webview2(self) -> Option<COREWEBVIEW2_PERMISSION_KIND> {
         match self {
             SitePermission::Notifications => Some(COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS),
@@ -223,6 +236,7 @@ impl SitePermission {
         }
     }
 
+    #[cfg(target_os = "windows")]
     pub fn from_webview2(kind: COREWEBVIEW2_PERMISSION_KIND) -> Option<Self> {
         if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS {
             Some(SitePermission::Notifications)
@@ -323,6 +337,7 @@ impl PermState {
         }
     }
 
+    #[cfg(target_os = "windows")]
     pub fn to_webview2(self) -> COREWEBVIEW2_PERMISSION_STATE {
         match self {
             PermState::Default => COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
@@ -331,6 +346,7 @@ impl PermState {
         }
     }
 
+    #[cfg(target_os = "windows")]
     pub fn from_webview2(state: COREWEBVIEW2_PERMISSION_STATE) -> Self {
         if state == COREWEBVIEW2_PERMISSION_STATE_ALLOW {
             PermState::Allow
@@ -482,7 +498,7 @@ fn rule_cache() -> &'static RwLock<BTreeMap<(String, SitePermission), PermState>
     RULE_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
-fn lookup_cached_state(origin: &str, kind: SitePermission) -> PermState {
+pub fn lookup_cached_state(origin: &str, kind: SitePermission) -> PermState {
     rule_cache()
         .read()
         .ok()
@@ -491,9 +507,7 @@ fn lookup_cached_state(origin: &str, kind: SitePermission) -> PermState {
 }
 
 fn store_path() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA")
-        .ok()
-        .map(|p| PathBuf::from(p).join("Violet").join("site_permissions.ini"))
+    crate::platform::data_file("site_permissions.ini")
 }
 
 impl SitePermissions {
@@ -684,7 +698,7 @@ impl SitePermissions {
         let mut seen = BTreeSet::new();
         let mut changed = false;
         for (raw_origin, perm, state) in profile_items {
-            if perm.to_webview2().is_none() || state == PermState::Default {
+            if !perm.is_engine_permission() || state == PermState::Default {
                 continue;
             }
             let Some(origin) = extract_origin(&raw_origin) else { continue };
@@ -701,7 +715,7 @@ impl SitePermissions {
         let mut missing_in_profile = Vec::new();
         for (origin, perms) in &self.rules {
             for (&perm, &state) in perms {
-                if perm.to_webview2().is_some()
+                if perm.is_engine_permission()
                     && state != PermState::Default
                     && !seen.contains(&(origin.clone(), perm))
                 {
@@ -832,302 +846,347 @@ pub fn display_site_name(url: &str, lang: Lang) -> String {
     s.to_string()
 }
 
-// ─────────── Отложенные COM-запросы разрешений (главный STA-поток) ───────────
+// ─────────── Интеграция с движком (WebView2 COM / WKWebView) ───────────
 
-struct PendingDeferral {
-    id: u64,
-    args: ICoreWebView2PermissionRequestedEventArgs,
-    deferral: ICoreWebView2Deferral,
-}
+#[cfg(target_os = "windows")]
+mod backend {
+    use super::*;
 
-static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
-
-thread_local! {
-    static PENDING_DEFERRALS: RefCell<Vec<PendingDeferral>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Завершает отложенный запрос разрешения от WebView2 (вызывается в главном STA-потоке).
-pub fn resolve_pending_request(req_id: u64, state: PermState, save_in_profile: bool) {
-    let item = PENDING_DEFERRALS.with(|cell| {
-        let mut list = cell.borrow_mut();
-        let idx = list.iter().position(|d| d.id == req_id)?;
-        Some(list.remove(idx))
-    });
-    let Some(item) = item else { return };
-    unsafe {
-        if let Ok(a3) = item.args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
-            let _ = a3.SetSavesInProfile(save_in_profile);
-        }
-        if let Ok(a2) = item.args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
-            let _ = a2.SetHandled(true);
-        }
-        let _ = item.args.SetState(state.to_webview2());
-        let _ = item.deferral.Complete();
+    struct PendingDeferral {
+        id: u64,
+        args: ICoreWebView2PermissionRequestedEventArgs,
+        deferral: ICoreWebView2Deferral,
     }
-}
 
-/// Отменяет все отложенные запросы (например, при выходе из браузера), не сохраняя запрет в профиле.
-pub fn cancel_all_pending_deferrals() {
-    let items: Vec<PendingDeferral> = PENDING_DEFERRALS.with(|cell| cell.borrow_mut().drain(..).collect());
-    for item in items {
+    static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+    thread_local! {
+        static PENDING_DEFERRALS: RefCell<Vec<PendingDeferral>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn resolve_pending_request(req_id: u64, state: PermState, save_in_profile: bool) {
+        let item = PENDING_DEFERRALS.with(|cell| {
+            let mut list = cell.borrow_mut();
+            let idx = list.iter().position(|d| d.id == req_id)?;
+            Some(list.remove(idx))
+        });
+        let Some(item) = item else { return };
         unsafe {
             if let Ok(a3) = item.args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
-                let _ = a3.SetSavesInProfile(false);
+                let _ = a3.SetSavesInProfile(save_in_profile);
             }
             if let Ok(a2) = item.args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
                 let _ = a2.SetHandled(true);
             }
-            let _ = item.args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+            let _ = item.args.SetState(state.to_webview2());
             let _ = item.deferral.Complete();
         }
     }
-}
 
-// ─────────── WebView2 COM интеграция ───────────
-
-/// Перехватывает запросы разрешений страницы (`ICoreWebView2::add_PermissionRequested`).
-pub fn hook_permission_requested<F>(webview: &WebView, tab_id: u64, on_event: F)
-where
-    F: Fn(SitePermEvent) + 'static,
-{
-    let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
-        let Some(args) = args else { return Ok(()) };
-        unsafe {
-            let mut raw_kind = COREWEBVIEW2_PERMISSION_KIND::default();
-            if args.PermissionKind(&mut raw_kind).is_err() {
-                return Ok(());
-            }
-            let Some(kind) = SitePermission::from_webview2(raw_kind) else {
-                return Ok(());
-            };
-            let mut uri_pw = PWSTR::null();
-            if args.Uri(&mut uri_pw).is_err() {
-                return Ok(());
-            }
-            let uri = take_pwstr(uri_pw);
-            let Some(origin) = extract_origin(&uri) else {
-                return Ok(());
-            };
-            let mut user_init = windows_core::BOOL(0);
-            let _ = args.IsUserInitiated(&mut user_init);
-
-            // Если правило уже сохранено — применяем мгновенно без всплывающего окна
-            let cached = lookup_cached_state(&origin, kind);
-            if cached != PermState::Default {
-                if let Ok(a3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
-                    let _ = a3.SetSavesInProfile(true);
-                }
-                if let Ok(a2) = args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
-                    let _ = a2.SetHandled(true);
-                }
-                let _ = args.SetState(cached.to_webview2());
-                on_event(SitePermEvent::Observed { origin, kind });
-                return Ok(());
-            }
-
-            // Для автовоспроизведения без явного правила не мешаем обычной работе видеоплееров
-            if kind == SitePermission::Autoplay {
-                on_event(SitePermEvent::Observed { origin, kind });
-                return Ok(());
-            }
-
-            // Состояние Default: берём Deferral и показываем нативную карточку запроса Violet
-            if let Ok(deferral) = args.GetDeferral() {
-                if let Ok(a2) = args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
-                    let _ = a2.SetHandled(true);
-                }
-                let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
-                PENDING_DEFERRALS.with(|cell| {
-                    cell.borrow_mut().push(PendingDeferral {
-                        id,
-                        args: args.clone(),
-                        deferral,
-                    });
-                });
-                let site_name = display_site_name(&origin, Lang::En);
-                on_event(SitePermEvent::Requested(PendingPermissionRequest {
-                    id,
-                    tab_id,
-                    origin,
-                    site_name,
-                    kind,
-                    is_user_initiated: user_init.as_bool(),
-                }));
-            }
-        }
-        Ok(())
-    }));
-
-    let mut token = 0i64;
-    unsafe {
-        let _ = webview.webview().add_PermissionRequested(&handler, &mut token);
-    }
-}
-
-/// Отслеживает ошибки сертификатов сервера (`ICoreWebView2_14::add_ServerCertificateErrorDetected`),
-/// сохраняя стандартную защиту Chromium (опасные сертификаты не обходятся).
-pub fn hook_server_cert_errors<F>(webview: &WebView, tab_id: u64, on_event: F)
-where
-    F: Fn(SitePermEvent) + 'static,
-{
-    let Ok(wv14) = webview.webview().cast::<ICoreWebView2_14>() else {
-        return;
-    };
-    let handler = ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
-        let Some(args) = args else { return Ok(()) };
-        unsafe {
-            let mut uri_pw = PWSTR::null();
-            if args.RequestUri(&mut uri_pw).is_err() {
-                return Ok(());
-            }
-            let uri = take_pwstr(uri_pw);
-            let Some(host) = extract_host(&uri) else {
-                return Ok(());
-            };
-            let mut err_status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
-            let _ = args.ErrorStatus(&mut err_status);
-            let (mut subject, mut issuer) = (None, None);
-            if let Ok(cert) = args.ServerCertificate() {
-                let mut pw = PWSTR::null();
-                if cert.Subject(&mut pw).is_ok() {
-                    let s = take_pwstr(pw);
-                    if !s.is_empty() {
-                        subject = Some(s);
-                    }
-                }
-                let mut pw = PWSTR::null();
-                if cert.Issuer(&mut pw).is_ok() {
-                    let s = take_pwstr(pw);
-                    if !s.is_empty() {
-                        issuer = Some(s);
-                    }
-                }
-            }
-            on_event(SitePermEvent::CertError {
-                tab_id,
-                info: CertErrorInfo {
-                    host,
-                    status: cert_error_code_label(err_status).to_string(),
-                    subject,
-                    issuer,
-                },
-            });
-        }
-        Ok(())
-    }));
-    let mut token = 0i64;
-    unsafe {
-        let _ = wv14.add_ServerCertificateErrorDetected(&handler, &mut token);
-    }
-}
-
-fn cert_error_code_label(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> &'static str {
-    if status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED {
-        "CERT_EXPIRED"
-    } else if status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT {
-        "CERT_NAME_MISMATCH"
-    } else if status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED {
-        "CERT_REVOKED"
-    } else if status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID {
-        "CERT_INVALID"
-    } else if status == COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS {
-        "CLIENT_CERT_ERROR"
-    } else {
-        "TLS_ERROR"
-    }
-}
-
-/// Читает все нестандартные разрешения из профиля WebView2 (`ICoreWebView2Profile4::GetNonDefaultPermissionSettings`).
-pub fn fetch_profile_permissions<F>(webview: &WebView, on_done: F)
-where
-    F: FnOnce(SitePermEvent) + 'static,
-{
-    let Some(profile4) = profile4_of(webview) else {
-        return;
-    };
-    let mut cb = Some(on_done);
-    let handler = GetNonDefaultPermissionSettingsCompletedHandler::create(Box::new(move |hr, list| {
-        let mut items = Vec::new();
-        if hr.is_ok()
-            && let Some(list) = list
-        {
+    pub fn cancel_all_pending_deferrals() {
+        let items: Vec<PendingDeferral> = PENDING_DEFERRALS.with(|cell| cell.borrow_mut().drain(..).collect());
+        for item in items {
             unsafe {
-                let mut count = 0u32;
-                if list.Count(&mut count).is_ok() {
-                    for i in 0..count {
-                        let Ok(entry) = list.GetValueAtIndex(i) else { continue };
-                        let mut raw_kind = COREWEBVIEW2_PERMISSION_KIND::default();
-                        let mut raw_state = COREWEBVIEW2_PERMISSION_STATE::default();
-                        let mut orig_pw = PWSTR::null();
-                        if entry.PermissionKind(&mut raw_kind).is_ok()
-                            && entry.PermissionState(&mut raw_state).is_ok()
-                            && entry.PermissionOrigin(&mut orig_pw).is_ok()
-                        {
-                            let origin = take_pwstr(orig_pw);
-                            if let Some(kind) = SitePermission::from_webview2(raw_kind) {
-                                let state = PermState::from_webview2(raw_state);
-                                if state != PermState::Default {
-                                    items.push((origin, kind, state));
+                if let Ok(a3) = item.args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                    let _ = a3.SetSavesInProfile(false);
+                }
+                if let Ok(a2) = item.args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
+                    let _ = a2.SetHandled(true);
+                }
+                let _ = item.args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                let _ = item.deferral.Complete();
+            }
+        }
+    }
+
+    pub fn hook_permission_requested<F>(webview: &WebView, tab_id: u64, on_event: F)
+    where
+        F: Fn(SitePermEvent) + 'static,
+    {
+        let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let mut raw_kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                if args.PermissionKind(&mut raw_kind).is_err() {
+                    return Ok(());
+                }
+                let Some(kind) = SitePermission::from_webview2(raw_kind) else {
+                    return Ok(());
+                };
+                let mut uri_pw = PWSTR::null();
+                if args.Uri(&mut uri_pw).is_err() {
+                    return Ok(());
+                }
+                let uri = take_pwstr(uri_pw);
+                let Some(origin) = extract_origin(&uri) else {
+                    return Ok(());
+                };
+                let mut user_init = windows_core::BOOL(0);
+                let _ = args.IsUserInitiated(&mut user_init);
+
+                let cached = lookup_cached_state(&origin, kind);
+                if cached != PermState::Default {
+                    if let Ok(a3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                        let _ = a3.SetSavesInProfile(true);
+                    }
+                    if let Ok(a2) = args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
+                        let _ = a2.SetHandled(true);
+                    }
+                    let _ = args.SetState(cached.to_webview2());
+                    on_event(SitePermEvent::Observed { origin, kind });
+                    return Ok(());
+                }
+
+                if kind == SitePermission::Autoplay {
+                    on_event(SitePermEvent::Observed { origin, kind });
+                    return Ok(());
+                }
+
+                if let Ok(deferral) = args.GetDeferral() {
+                    if let Ok(a2) = args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
+                        let _ = a2.SetHandled(true);
+                    }
+                    let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+                    PENDING_DEFERRALS.with(|cell| {
+                        cell.borrow_mut().push(PendingDeferral {
+                            id,
+                            args: args.clone(),
+                            deferral,
+                        });
+                    });
+                    let site_name = display_site_name(&origin, Lang::En);
+                    on_event(SitePermEvent::Requested(PendingPermissionRequest {
+                        id,
+                        tab_id,
+                        origin,
+                        site_name,
+                        kind,
+                        is_user_initiated: user_init.as_bool(),
+                    }));
+                }
+            }
+            Ok(())
+        }));
+
+        let mut token = 0i64;
+        unsafe {
+            let _ = webview.webview().add_PermissionRequested(&handler, &mut token);
+        }
+    }
+
+    pub fn hook_server_cert_errors<F>(webview: &WebView, tab_id: u64, on_event: F)
+    where
+        F: Fn(SitePermEvent) + 'static,
+    {
+        let Ok(wv14) = webview.webview().cast::<ICoreWebView2_14>() else {
+            return;
+        };
+        let handler = ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let mut uri_pw = PWSTR::null();
+                if args.RequestUri(&mut uri_pw).is_err() {
+                    return Ok(());
+                }
+                let uri = take_pwstr(uri_pw);
+                let Some(host) = extract_host(&uri) else {
+                    return Ok(());
+                };
+                let mut err_status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                let _ = args.ErrorStatus(&mut err_status);
+                let (mut subject, mut issuer) = (None, None);
+                if let Ok(cert) = args.ServerCertificate() {
+                    let mut pw = PWSTR::null();
+                    if cert.Subject(&mut pw).is_ok() {
+                        let s = take_pwstr(pw);
+                        if !s.is_empty() {
+                            subject = Some(s);
+                        }
+                    }
+                    let mut pw = PWSTR::null();
+                    if cert.Issuer(&mut pw).is_ok() {
+                        let s = take_pwstr(pw);
+                        if !s.is_empty() {
+                            issuer = Some(s);
+                        }
+                    }
+                }
+                on_event(SitePermEvent::CertError {
+                    tab_id,
+                    info: CertErrorInfo {
+                        host,
+                        status: cert_error_code_label(err_status).to_string(),
+                        subject,
+                        issuer,
+                    },
+                });
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv14.add_ServerCertificateErrorDetected(&handler, &mut token);
+        }
+    }
+
+    fn cert_error_code_label(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> &'static str {
+        if status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED {
+            "CERT_EXPIRED"
+        } else if status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT {
+            "CERT_NAME_MISMATCH"
+        } else if status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED {
+            "CERT_REVOKED"
+        } else if status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID {
+            "CERT_INVALID"
+        } else if status == COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS {
+            "CLIENT_CERT_ERROR"
+        } else {
+            "TLS_ERROR"
+        }
+    }
+
+    pub fn fetch_profile_permissions<F>(webview: &WebView, on_done: F)
+    where
+        F: FnOnce(SitePermEvent) + 'static,
+    {
+        let Some(profile4) = profile4_of(webview) else {
+            return;
+        };
+        let mut cb = Some(on_done);
+        let handler = GetNonDefaultPermissionSettingsCompletedHandler::create(Box::new(move |hr, list| {
+            let mut items = Vec::new();
+            if hr.is_ok()
+                && let Some(list) = list
+            {
+                unsafe {
+                    let mut count = 0u32;
+                    if list.Count(&mut count).is_ok() {
+                        for i in 0..count {
+                            let Ok(entry) = list.GetValueAtIndex(i) else { continue };
+                            let mut raw_kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                            let mut raw_state = COREWEBVIEW2_PERMISSION_STATE::default();
+                            let mut orig_pw = PWSTR::null();
+                            if entry.PermissionKind(&mut raw_kind).is_ok()
+                                && entry.PermissionState(&mut raw_state).is_ok()
+                                && entry.PermissionOrigin(&mut orig_pw).is_ok()
+                            {
+                                let origin = take_pwstr(orig_pw);
+                                if let Some(kind) = SitePermission::from_webview2(raw_kind) {
+                                    let state = PermState::from_webview2(raw_state);
+                                    if state != PermState::Default {
+                                        items.push((origin, kind, state));
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-        if let Some(cb) = cb.take() {
-            cb(SitePermEvent::ProfileLoaded(items));
-        }
-        Ok(())
-    }));
-    unsafe {
-        let _ = profile4.GetNonDefaultPermissionSettings(&handler);
-    }
-}
-
-/// Записывает состояние разрешения в профиль WebView2 (`ICoreWebView2Profile4::SetPermissionState`).
-pub fn set_profile_permission<F>(
-    webview: &WebView,
-    origin: &str,
-    kind: SitePermission,
-    state: PermState,
-    on_done: F,
-) where
-    F: FnOnce(SitePermEvent) + 'static,
-{
-    let Some(wv_kind) = kind.to_webview2() else {
-        return;
-    };
-    let Some(profile4) = profile4_of(webview) else {
-        return;
-    };
-    let origin_h = HSTRING::from(origin);
-    let mut cb = Some(on_done);
-    let handler = SetPermissionStateCompletedHandler::create(Box::new(move |_hr| {
-        if let Some(cb) = cb.take() {
-            cb(SitePermEvent::ProfileUpdated);
-        }
-        Ok(())
-    }));
-    unsafe {
-        let _ = profile4.SetPermissionState(wv_kind, &origin_h, state.to_webview2(), &handler);
-    }
-}
-
-/// Включает или выключает звук конкретной вкладки WebView2 (`ICoreWebView2_8::SetIsMuted`).
-pub fn set_tab_muted(webview: &WebView, muted: bool) {
-    if let Ok(wv8) = webview.webview().cast::<ICoreWebView2_8>() {
+            if let Some(cb) = cb.take() {
+                cb(SitePermEvent::ProfileLoaded(items));
+            }
+            Ok(())
+        }));
         unsafe {
-            let _ = wv8.SetIsMuted(muted);
+            let _ = profile4.GetNonDefaultPermissionSettings(&handler);
         }
+    }
+
+    pub fn set_profile_permission<F>(
+        webview: &WebView,
+        origin: &str,
+        kind: SitePermission,
+        state: PermState,
+        on_done: F,
+    ) where
+        F: FnOnce(SitePermEvent) + 'static,
+    {
+        let Some(wv_kind) = kind.to_webview2() else {
+            return;
+        };
+        let Some(profile4) = profile4_of(webview) else {
+            return;
+        };
+        let origin_h = HSTRING::from(origin);
+        let mut cb = Some(on_done);
+        let handler = SetPermissionStateCompletedHandler::create(Box::new(move |_hr| {
+            if let Some(cb) = cb.take() {
+                cb(SitePermEvent::ProfileUpdated);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = profile4.SetPermissionState(wv_kind, &origin_h, state.to_webview2(), &handler);
+        }
+    }
+
+    pub fn set_tab_muted(webview: &WebView, muted: bool) {
+        if let Ok(wv8) = webview.webview().cast::<ICoreWebView2_8>() {
+            unsafe {
+                let _ = wv8.SetIsMuted(muted);
+            }
+        }
+    }
+
+    fn profile4_of(webview: &WebView) -> Option<ICoreWebView2Profile4> {
+        let wv13 = webview.webview().cast::<ICoreWebView2_13>().ok()?;
+        let profile = unsafe { wv13.Profile().ok()? };
+        profile.cast::<ICoreWebView2Profile4>().ok()
     }
 }
 
-fn profile4_of(webview: &WebView) -> Option<ICoreWebView2Profile4> {
-    let wv13 = webview.webview().cast::<ICoreWebView2_13>().ok()?;
-    let profile = unsafe { wv13.Profile().ok()? };
-    profile.cast::<ICoreWebView2Profile4>().ok()
+#[cfg(not(target_os = "windows"))]
+mod backend {
+    use super::*;
+
+    pub fn resolve_pending_request(_req_id: u64, _state: PermState, _save_in_profile: bool) {}
+    pub fn cancel_all_pending_deferrals() {}
+
+    pub fn hook_permission_requested<F>(_webview: &WebView, _tab_id: u64, _on_event: F)
+    where
+        F: Fn(SitePermEvent) + 'static,
+    {
+    }
+
+    pub fn hook_server_cert_errors<F>(_webview: &WebView, _tab_id: u64, _on_event: F)
+    where
+        F: Fn(SitePermEvent) + 'static,
+    {
+    }
+
+    pub fn fetch_profile_permissions<F>(_webview: &WebView, on_done: F)
+    where
+        F: FnOnce(SitePermEvent) + 'static,
+    {
+        on_done(SitePermEvent::ProfileLoaded(Vec::new()));
+    }
+
+    pub fn set_profile_permission<F>(
+        _webview: &WebView,
+        _origin: &str,
+        _kind: SitePermission,
+        _state: PermState,
+        on_done: F,
+    ) where
+        F: FnOnce(SitePermEvent) + 'static,
+    {
+        on_done(SitePermEvent::ProfileUpdated);
+    }
+
+    pub fn set_tab_muted(webview: &WebView, muted: bool) {
+        let js = if muted {
+            "(function(){window.__violetMuted=true;const apply=()=>document.querySelectorAll('audio,video').forEach(el=>{if(!el.muted){el.dataset.__vm='1';el.muted=true;}});apply();if(!window.__violetMuteObs){window.__violetMuteObs=new MutationObserver(()=>{if(window.__violetMuted)apply();});window.__violetMuteObs.observe(document.documentElement,{childList:true,subtree:true});}})();"
+        } else {
+            "(function(){window.__violetMuted=false;document.querySelectorAll('audio,video').forEach(el=>{if(el.dataset.__vm==='1'){el.muted=false;delete el.dataset.__vm;}});})();"
+        };
+        let _ = webview.evaluate_script(js);
+    }
 }
+
+pub use backend::{
+    cancel_all_pending_deferrals, fetch_profile_permissions, hook_permission_requested,
+    hook_server_cert_errors, resolve_pending_request, set_profile_permission, set_tab_muted,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1242,6 +1301,7 @@ mod tests {
         for perm in SitePermission::ALL {
             assert!(keys.insert(perm.key()), "duplicate key {}", perm.key());
             assert_eq!(SitePermission::from_key(perm.key()), Some(perm));
+            #[cfg(target_os = "windows")]
             if let Some(wv) = perm.to_webview2() {
                 assert_eq!(SitePermission::from_webview2(wv), Some(perm));
             }

@@ -1,21 +1,23 @@
-//! Положение и состояние окна между запусками: %LOCALAPPDATA%\Violet\window.ini
-//! Храним «обычный» прямоугольник окна (как его отдаёт GetWindowPlacement) и флаг «развёрнуто».
+//! Положение и состояние окна между запусками (`window.ini` в каталоге профиля).
+//! Храним «обычный» прямоугольник окна и флаг «развёрнуто».
 
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowPlacement, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SetWindowPlacement,
-    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
-};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
 
 pub struct WindowState {
-    pub rect: RECT,
+    pub rect: WindowRect,
     pub maximized: bool,
 }
 
 fn path() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA").ok().map(|p| PathBuf::from(p).join("Violet").join("window.ini"))
+    crate::platform::data_file("window.ini")
 }
 
 impl WindowState {
@@ -34,18 +36,8 @@ impl WindowState {
                 _ => {}
             }
         }
-        let rect = RECT { left: l?, top: t?, right: r?, bottom: b? };
+        let rect = WindowRect { left: l?, top: t?, right: r?, bottom: b? };
         (rect.right > rect.left && rect.bottom > rect.top).then_some(Self { rect, maximized })
-    }
-
-    /// Снимок текущего окна. Свёрнутое окно запоминаем таким, каким оно было до сворачивания.
-    pub fn capture(hwnd: HWND) -> Option<Self> {
-        let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        unsafe { GetWindowPlacement(hwnd, &mut wp).ok()? };
-        let cmd = wp.showCmd as i32;
-        let maximized = cmd == SW_SHOWMAXIMIZED.0
-            || (cmd == SW_SHOWMINIMIZED.0 && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
-        Some(Self { rect: wp.rcNormalPosition, maximized })
     }
 
     pub fn save(&self) {
@@ -61,17 +53,64 @@ impl WindowState {
         let _ = std::fs::write(p, text);
     }
 
-    /// Задаёт «обычный» прямоугольник, не показывая окно.
-    /// Если он целиком за пределами экранов (монитор отключили), Windows сама вернёт окно на экран.
-    pub fn apply_rect(&self, hwnd: HWND) {
+    #[cfg(target_os = "windows")]
+    pub fn capture(hwnd: windows::Win32::Foundation::HWND) -> Option<Self> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT,
+            WPF_RESTORETOMAXIMIZED,
+        };
+        let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        unsafe { GetWindowPlacement(hwnd, &mut wp).ok()? };
+        let cmd = wp.showCmd as i32;
+        let maximized = cmd == SW_SHOWMAXIMIZED.0
+            || (cmd == SW_SHOWMINIMIZED.0 && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
+        let r = wp.rcNormalPosition;
+        Some(Self {
+            rect: WindowRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+            maximized,
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn apply_rect(&self, hwnd: windows::Win32::Foundation::HWND) {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SetWindowPlacement, WINDOWPLACEMENT};
+        let r = self.rect;
         let wp = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             showCmd: SW_HIDE.0 as u32,
-            rcNormalPosition: self.rect,
+            rcNormalPosition: RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
             ..Default::default()
         };
         unsafe {
             let _ = SetWindowPlacement(hwnd, &wp);
         }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn capture_window(window: &winit::window::Window) -> Option<Self> {
+        let pos = window.outer_position().ok()?;
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        let scale = window.scale_factor().max(0.5);
+        let lx = (pos.x as f64 / scale).round() as i32;
+        let ly = (pos.y as f64 / scale).round() as i32;
+        let lw = (size.width as f64 / scale).round() as i32;
+        let lh = (size.height as f64 / scale).round() as i32;
+        Some(Self {
+            rect: WindowRect { left: lx, top: ly, right: lx + lw, bottom: ly + lh },
+            maximized: window.is_maximized(),
+        })
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn apply_to_window(&self, window: &winit::window::Window) {
+        use winit::dpi::{LogicalPosition, LogicalSize};
+        let w = (self.rect.right - self.rect.left).clamp(640, 8192) as u32;
+        let h = (self.rect.bottom - self.rect.top).clamp(480, 4320) as u32;
+        let _ = window.request_inner_size(LogicalSize::new(w, h));
+        window.set_outer_position(LogicalPosition::new(self.rect.left, self.rect.top));
     }
 }

@@ -1,9 +1,11 @@
 # Правила проекта Violet
 
-## Сборка
+## Сборка и кроссплатформенность (Windows + macOS)
 
+- **Единая кодовая база, синхронные релизы для Windows и macOS**: все новые функции и правки обязаны компилироваться и проходить тесты на обеих платформах (`windows-latest` и `macos-latest` в `.github/workflows/ci.yml`). Платформенный код Windows (`windows`, `webview2-com`, `WebViewExtWindows`) и macOS (`objc2-*`, `ureq`, `aes-gcm`, `WKWebView`) строго изолируется через `#[cfg(target_os = "...")]`, а пути данных идут через `crate::platform::data_dir()` / `data_file()`.
 - **Всегда обновлять релизную сборку**: после любых изменений в коде обязательно собирать релиз (`cargo build --release`), чтобы `target/release/violet.exe` был актуален.
 - Если `target/release/violet.exe` заблокирован запущенным процессом браузера (`os error 5`), явно сообщить об этом пользователю и попросить закрыть браузер, чтобы пересобрать релиз — не оставлять релизный бинарник устаревшим молча.
+- **Синхронизация обновлений**: при публикации тега `vX.Y.Z` workflow `.github/workflows/release.yml` автоматически собирает и публикует в одном GitHub Release обе версии (`violet.exe` для Windows и `Violet-macos-universal.dmg` + `Violet-macos-universal.zip` для macOS) с общим `SHA256SUMS.txt`. Встроенный автообновлятор (`src/updater.rs`) на обеих ОС отслеживает один и тот же релиз и скачивает артефакт своей платформы.
 
 ## Версионирование
 

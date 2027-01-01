@@ -12,17 +12,22 @@
 //!   (`FOF_ALLOWUNDO`), вычислить контрольную сумму SHA-256 в фоне и отображать прогресс на иконке
 //!   приложения в панели задач Windows (`ITaskbarList3`).
 
+#[cfg(target_os = "windows")]
 use std::cell::RefCell;
+#[cfg(target_os = "windows")]
 use std::collections::HashMap;
+#[cfg(target_os = "windows")]
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "windows")]
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_DOWNLOAD_PROCESS_CRASHED,
@@ -64,11 +69,14 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2DownloadOperation,
     ICoreWebView2DownloadStartingEventArgs,
 };
+#[cfg(target_os = "windows")]
 use webview2_com::{
     BytesReceivedChangedEventHandler, DownloadStartingEventHandler, StateChangedEventHandler,
     take_pwstr,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::Foundation::HWND;
+#[cfg(target_os = "windows")]
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
     WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE,
@@ -79,11 +87,14 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     WinHttpSetTimeouts,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     FOLDERID_Downloads, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
@@ -92,13 +103,21 @@ use windows::Win32::UI::Shell::{
     SHFileOperationW, SHGetKnownFolderPath, SIGDN_FILESYSPATH, ShellExecuteW, TBPF_INDETERMINATE,
     TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+#[cfg(target_os = "windows")]
 use windows_core::{BOOL, Interface, PCWSTR, PWSTR};
-use wry::{WebView, WebViewExtWindows};
+use wry::WebView;
+#[cfg(target_os = "windows")]
+use wry::WebViewExtWindows;
 
-use crate::extensions::{self, ExtEvent};
+#[cfg(target_os = "windows")]
+use crate::extensions;
+use crate::extensions::ExtEvent;
 use crate::history::{now_unix_secs, site_key_for_url, unix_to_datetime_with_offset, unix_to_local_datetime};
-use crate::i18n::{self, Lang};
+#[cfg(target_os = "windows")]
+use crate::i18n;
+use crate::i18n::Lang;
 use crate::panel::norm;
 use crate::settings::{HistoryDisplayScope, Settings};
 use crate::updater::{CURRENT_VERSION, Sha256, format_bytes};
@@ -1356,354 +1375,396 @@ fn current_hook_config() -> HookConfig {
         .unwrap_or_default()
 }
 
-struct PendingAskDownload {
-    args: ICoreWebView2DownloadStartingEventArgs,
-    op: ICoreWebView2DownloadOperation,
-    deferral: ICoreWebView2Deferral,
-    tab_id: u64,
-    url: String,
-    mime_type: String,
-    total_bytes: Option<u64>,
+#[cfg(not(target_os = "windows"))]
+pub fn current_download_dir() -> PathBuf {
+    let cfg = current_hook_config();
+    effective_downloads_dir(&cfg.download_dir)
 }
 
-thread_local! {
-    static LIVE_WEBVIEW_OPS: RefCell<HashMap<u64, ICoreWebView2DownloadOperation>> =
-        RefCell::new(HashMap::new());
-    static PENDING_ASK_DOWNLOADS: RefCell<HashMap<u64, PendingAskDownload>> =
-        RefCell::new(HashMap::new());
+#[cfg(not(target_os = "windows"))]
+pub fn next_op_id() -> u64 {
+    NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Устанавливает папку загрузок по умолчанию в профиле WebView2.
-pub fn apply_default_download_folder(webview: &WebView, custom_dir: &str) {
-    let dir = effective_downloads_dir(custom_dir);
-    let _ = std::fs::create_dir_all(&dir);
-    let Ok(wv13) = webview.webview().cast::<ICoreWebView2_13>() else { return };
-    let Ok(profile) = (unsafe { wv13.Profile() }) else { return };
-    let wide = wide_z(&dir.to_string_lossy());
-    unsafe {
-        let _ = profile.SetDefaultDownloadFolderPath(PCWSTR(wide.as_ptr()));
+#[cfg(target_os = "windows")]
+mod win_webview {
+    use super::*;
+
+    struct PendingAskDownload {
+        args: ICoreWebView2DownloadStartingEventArgs,
+        op: ICoreWebView2DownloadOperation,
+        deferral: ICoreWebView2Deferral,
+        tab_id: u64,
+        url: String,
+        mime_type: String,
+        total_bytes: Option<u64>,
     }
-}
 
-/// Подключает единый обработчик `DownloadStarting` к WebView2:
-/// - файлы `.crx` отдаёт установщику расширений (`extensions::handle_crx_download`);
-/// - все остальные загрузки переводит в фирменный менеджер загрузок Violet (`SetHandled(true)`).
-pub fn hook_downloads(
-    webview: &WebView,
-    tab_id: u64,
-    emit_dl: impl Fn(DownloadEvent) + Clone + Send + 'static,
-    emit_ext: impl Fn(ExtEvent) + Clone + Send + 'static,
-) {
-    let Ok(wv4) = webview.webview().cast::<ICoreWebView2_4>() else { return };
-    let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
-        let Some(args) = args else { return Ok(()) };
+    thread_local! {
+        static LIVE_WEBVIEW_OPS: RefCell<HashMap<u64, ICoreWebView2DownloadOperation>> =
+            RefCell::new(HashMap::new());
+        static PENDING_ASK_DOWNLOADS: RefCell<HashMap<u64, PendingAskDownload>> =
+            RefCell::new(HashMap::new());
+    }
+
+    pub fn apply_default_download_folder(webview: &WebView, custom_dir: &str) {
+        let dir = effective_downloads_dir(custom_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let Ok(wv13) = webview.webview().cast::<ICoreWebView2_13>() else { return };
+        let Ok(profile) = (unsafe { wv13.Profile() }) else { return };
+        let wide = wide_z(&dir.to_string_lossy());
         unsafe {
-            let Ok(op) = args.DownloadOperation() else { return Ok(()) };
-            let mut mime_pw = PWSTR::null();
-            let mime = if op.MimeType(&mut mime_pw).is_ok() { take_pwstr(mime_pw) } else { String::new() };
-            let mut uri_pw = PWSTR::null();
-            let uri = if op.Uri(&mut uri_pw).is_ok() { take_pwstr(uri_pw) } else { String::new() };
-            let mut path_pw = PWSTR::null();
-            let default_path =
-                if args.ResultFilePath(&mut path_pw).is_ok() { take_pwstr(path_pw) } else { String::new() };
+            let _ = profile.SetDefaultDownloadFolderPath(PCWSTR(wide.as_ptr()));
+        }
+    }
 
-            // Расширения .crx перехватывает подсистема расширений
-            if extensions::is_crx_download(&mime, &uri, &default_path) {
-                extensions::handle_crx_download(&args, &op, &emit_ext);
-                return Ok(());
-            }
+    pub fn hook_downloads(
+        webview: &WebView,
+        tab_id: u64,
+        emit_dl: impl Fn(DownloadEvent) + Clone + Send + 'static,
+        emit_ext: impl Fn(ExtEvent) + Clone + Send + 'static,
+    ) {
+        let Ok(wv4) = webview.webview().cast::<ICoreWebView2_4>() else { return };
+        let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let Ok(op) = args.DownloadOperation() else { return Ok(()) };
+                let mut mime_pw = PWSTR::null();
+                let mime = if op.MimeType(&mut mime_pw).is_ok() { take_pwstr(mime_pw) } else { String::new() };
+                let mut uri_pw = PWSTR::null();
+                let uri = if op.Uri(&mut uri_pw).is_ok() { take_pwstr(uri_pw) } else { String::new() };
+                let mut path_pw = PWSTR::null();
+                let default_path =
+                    if args.ResultFilePath(&mut path_pw).is_ok() { take_pwstr(path_pw) } else { String::new() };
 
-            let mut total_raw = 0i64;
-            let total_bytes = if op.TotalBytesToReceive(&mut total_raw).is_ok() && total_raw > 0 {
-                Some(total_raw as u64)
-            } else {
-                None
-            };
-            let mut cd_pw = PWSTR::null();
-            let content_disp =
-                if op.ContentDisposition(&mut cd_pw).is_ok() { take_pwstr(cd_pw) } else { String::new() };
-
-            let suggested_name = choose_suggested_filename(&default_path, &content_disp, &uri);
-            let cfg = current_hook_config();
-            let base_dir = effective_downloads_dir(&cfg.download_dir);
-            let _ = std::fs::create_dir_all(&base_dir);
-
-            // Скрываем стандартное встроенное окно загрузок Edge/WebView2
-            let _ = args.SetHandled(true);
-
-            if cfg.ask_path {
-                if let Ok(deferral) = args.GetDeferral() {
-                    let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
-                    PENDING_ASK_DOWNLOADS.with(|map| {
-                        map.borrow_mut().insert(
-                            req_id,
-                            PendingAskDownload {
-                                args,
-                                op,
-                                deferral,
-                                tab_id,
-                                url: uri,
-                                mime_type: mime,
-                                total_bytes,
-                            },
-                        );
-                    });
-                    let emit_done = emit_dl.clone();
-                    let lang = i18n::current();
-                    pick_save_path_async(base_dir, suggested_name, lang, move |picked| {
-                        emit_done(DownloadEvent::AskSaveDone { req_id, picked });
-                    });
+                if extensions::is_crx_download(&mime, &uri, &default_path) {
+                    extensions::handle_crx_download(&args, &op, &emit_ext);
                     return Ok(());
                 }
-            }
 
-            let target = unique_download_path(&base_dir, &suggested_name);
-            let wide = wide_z(&target.to_string_lossy());
-            let _ = args.SetResultFilePath(PCWSTR(wide.as_ptr()));
-            attach_webview_download(op, tab_id, uri, target, mime, total_bytes, emit_dl.clone());
-        }
-        Ok(())
-    }));
-    let mut token = 0i64;
-    unsafe {
-        let _ = wv4.add_DownloadStarting(&handler, &mut token);
-    }
-}
-
-/// Завершает отложенную загрузку WebView2 после закрытия диалога «Сохранить как…» (вызывается в UI-потоке).
-pub fn complete_ask_save(
-    req_id: u64,
-    picked: Option<PathBuf>,
-    emit_dl: impl Fn(DownloadEvent) + Clone + Send + 'static,
-) {
-    let pending = PENDING_ASK_DOWNLOADS.with(|map| map.borrow_mut().remove(&req_id));
-    let Some(p) = pending else { return };
-    unsafe {
-        match picked {
-            Some(path) => {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let wide = wide_z(&path.to_string_lossy());
-                let _ = p.args.SetResultFilePath(PCWSTR(wide.as_ptr()));
-                attach_webview_download(p.op, p.tab_id, p.url, path, p.mime_type, p.total_bytes, emit_dl);
-            }
-            None => {
-                let _ = p.args.SetCancel(true);
-            }
-        }
-        let _ = p.deferral.Complete();
-    }
-}
-
-unsafe fn attach_webview_download(
-    op: ICoreWebView2DownloadOperation,
-    tab_id: u64,
-    url: String,
-    file_path: PathBuf,
-    mime_type: String,
-    total_bytes: Option<u64>,
-    emit_dl: impl Fn(DownloadEvent) + Clone + Send + 'static,
-) {
-    let op_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
-    LIVE_WEBVIEW_OPS.with(|map| {
-        map.borrow_mut().insert(op_id, op.clone());
-    });
-    emit_dl(DownloadEvent::WebViewStarted {
-        op_id,
-        tab_id,
-        url,
-        file_path,
-        mime_type,
-        total_bytes,
-    });
-
-    let emit_prog = emit_dl.clone();
-    let mut last_report = Instant::now() - PROGRESS_REPORT_MIN_INTERVAL;
-    let bytes_handler = BytesReceivedChangedEventHandler::create(Box::new(move |op_opt, _| {
-        let Some(op) = op_opt else { return Ok(()) };
-        let now = Instant::now();
-        if now.duration_since(last_report) < PROGRESS_REPORT_MIN_INTERVAL {
-            return Ok(());
-        }
-        last_report = now;
-        unsafe {
-            let mut rec = 0i64;
-            let mut tot = 0i64;
-            let received = if op.BytesReceived(&mut rec).is_ok() && rec > 0 { rec as u64 } else { 0 };
-            let total = if op.TotalBytesToReceive(&mut tot).is_ok() && tot > 0 { Some(tot as u64) } else { None };
-            emit_prog(DownloadEvent::WebViewProgress { op_id, received, total });
-        }
-        Ok(())
-    }));
-
-    let emit_st = emit_dl;
-    let state_handler = StateChangedEventHandler::create(Box::new(move |op_opt, _| {
-        let Some(op) = op_opt else { return Ok(()) };
-        unsafe {
-            let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
-            if op.State(&mut st).is_err() {
-                return Ok(());
-            }
-            let mut rec = 0i64;
-            let mut tot = 0i64;
-            let received = if op.BytesReceived(&mut rec).is_ok() && rec > 0 { rec as u64 } else { 0 };
-            let total = if op.TotalBytesToReceive(&mut tot).is_ok() && tot > 0 { Some(tot as u64) } else { None };
-            let mut can_res = BOOL::default();
-            let can_resume = op.CanResume(&mut can_res).is_ok() && can_res.as_bool();
-            let mut path_pw = PWSTR::null();
-            let fp = if op.ResultFilePath(&mut path_pw).is_ok() {
-                let s = take_pwstr(path_pw);
-                (!s.is_empty()).then(|| PathBuf::from(s))
-            } else {
-                None
-            };
-
-            let mapped = if st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-                DownloadState::InProgress
-            } else if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                DownloadState::Completed
-            } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
-                let _ = op.InterruptReason(&mut reason);
-                if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
-                    DownloadState::Paused
-                } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
-                    DownloadState::Cancelled
+                let mut total_raw = 0i64;
+                let total_bytes = if op.TotalBytesToReceive(&mut total_raw).is_ok() && total_raw > 0 {
+                    Some(total_raw as u64)
                 } else {
-                    DownloadState::Failed(interrupt_reason_text(reason, i18n::current()).into())
+                    None
+                };
+                let mut cd_pw = PWSTR::null();
+                let content_disp =
+                    if op.ContentDisposition(&mut cd_pw).is_ok() { take_pwstr(cd_pw) } else { String::new() };
+
+                let suggested_name = choose_suggested_filename(&default_path, &content_disp, &uri);
+                let cfg = current_hook_config();
+                let base_dir = effective_downloads_dir(&cfg.download_dir);
+                let _ = std::fs::create_dir_all(&base_dir);
+
+                let _ = args.SetHandled(true);
+
+                if cfg.ask_path {
+                    if let Ok(deferral) = args.GetDeferral() {
+                        let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+                        PENDING_ASK_DOWNLOADS.with(|map| {
+                            map.borrow_mut().insert(
+                                req_id,
+                                PendingAskDownload {
+                                    args,
+                                    op,
+                                    deferral,
+                                    tab_id,
+                                    url: uri,
+                                    mime_type: mime,
+                                    total_bytes,
+                                },
+                            );
+                        });
+                        let emit_done = emit_dl.clone();
+                        let lang = i18n::current();
+                        pick_save_path_async(base_dir, suggested_name, lang, move |picked| {
+                            emit_done(DownloadEvent::AskSaveDone { req_id, picked });
+                        });
+                        return Ok(());
+                    }
                 }
-            } else {
-                return Ok(());
-            };
-            emit_st(DownloadEvent::WebViewState {
-                op_id,
-                state: mapped,
-                can_resume,
-                received,
-                total,
-                file_path: fp,
-            });
-        }
-        Ok(())
-    }));
 
-    unsafe {
-        let mut t1 = 0i64;
-        let mut t2 = 0i64;
-        let _ = op.add_BytesReceivedChanged(&bytes_handler, &mut t1);
-        let _ = op.add_StateChanged(&state_handler, &mut t2);
-    }
-}
-
-fn pause_webview_op(op_id: u64) -> bool {
-    LIVE_WEBVIEW_OPS.with(|map| {
-        map.borrow()
-            .get(&op_id)
-            .is_some_and(|op| unsafe { op.Pause() }.is_ok())
-    })
-}
-
-fn resume_webview_op(op_id: u64) -> bool {
-    LIVE_WEBVIEW_OPS.with(|map| {
-        map.borrow()
-            .get(&op_id)
-            .is_some_and(|op| unsafe { op.Resume() }.is_ok())
-    })
-}
-
-fn cancel_webview_op(op_id: u64) -> bool {
-    LIVE_WEBVIEW_OPS.with(|map| {
-        map.borrow()
-            .get(&op_id)
-            .is_some_and(|op| unsafe { op.Cancel() }.is_ok())
-    })
-}
-
-fn drop_webview_op(op_id: u64) {
-    LIVE_WEBVIEW_OPS.with(|map| {
-        map.borrow_mut().remove(&op_id);
-    });
-}
-
-fn drop_all_webview_ops() {
-    LIVE_WEBVIEW_OPS.with(|map| {
-        map.borrow_mut().clear();
-    });
-}
-
-/// Завершает все висящие deferral'ы диалогов сохранения при закрытии браузера,
-/// чтобы WebView2 не блокировал выход.
-pub fn cancel_all_pending_deferrals() {
-    PENDING_ASK_DOWNLOADS.with(|map| {
-        let drained: Vec<PendingAskDownload> = map.borrow_mut().drain().map(|(_, v)| v).collect();
-        for p in drained {
-            unsafe {
-                let _ = p.args.SetCancel(true);
-                let _ = p.deferral.Complete();
+                let target = unique_download_path(&base_dir, &suggested_name);
+                let wide = wide_z(&target.to_string_lossy());
+                let _ = args.SetResultFilePath(PCWSTR(wide.as_ptr()));
+                attach_webview_download(op, tab_id, uri, target, mime, total_bytes, emit_dl.clone());
             }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            let _ = wv4.add_DownloadStarting(&handler, &mut token);
         }
-    });
-}
+    }
 
-fn interrupt_reason_text(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, lang: Lang) -> &'static str {
-    if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE {
-        lang.pick("Недостаточно места на диске", "Not enough disk space")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED {
-        lang.pick("Нет доступа к папке сохранения", "Access denied to destination folder")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG {
-        lang.pick("Слишком длинное имя файла", "File name is too long")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE {
-        lang.pick("Файл слишком велик для файловой системы", "File is too large for filesystem")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY
-    {
-        lang.pick("Заблокировано проверкой безопасности", "Blocked by security check")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED {
-        lang.pick("Нет подключения к сети", "Network disconnected")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT {
-        lang.pick("Превышено время ожидания сети", "Network timed out")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN {
-        lang.pick("Сервер недоступен", "Server unreachable")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_INVALID_REQUEST
-    {
-        lang.pick("Ошибка сети", "Network error")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN {
-        lang.pick("Доступ запрещён сервером (403)", "Forbidden by server (403)")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED {
-        lang.pick("Требуется авторизация на сайте (401)", "Authorization required (401)")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT {
-        lang.pick("Файл не найден на сервере", "File not found on server")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM {
-        lang.pick("Ошибка сертификата сервера", "Server certificate error")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNEXPECTED_RESPONSE
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CROSS_ORIGIN_REDIRECT
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE
-    {
-        lang.pick("Ошибка ответа сервера", "Server error")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TRANSIENT_ERROR
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_SHORT
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH
-    {
-        lang.pick("Ошибка записи файла", "File write error")
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_DOWNLOAD_PROCESS_CRASHED
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN
-    {
-        lang.pick("Загрузка прервана", "Download interrupted")
-    } else {
-        lang.pick("Загрузка не удалась", "Download failed")
+    pub fn complete_ask_save(
+        req_id: u64,
+        picked: Option<PathBuf>,
+        emit_dl: impl Fn(DownloadEvent) + Clone + Send + 'static,
+    ) {
+        let pending = PENDING_ASK_DOWNLOADS.with(|map| map.borrow_mut().remove(&req_id));
+        let Some(p) = pending else { return };
+        unsafe {
+            match picked {
+                Some(path) => {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let wide = wide_z(&path.to_string_lossy());
+                    let _ = p.args.SetResultFilePath(PCWSTR(wide.as_ptr()));
+                    attach_webview_download(p.op, p.tab_id, p.url, path, p.mime_type, p.total_bytes, emit_dl);
+                }
+                None => {
+                    let _ = p.args.SetCancel(true);
+                }
+            }
+            let _ = p.deferral.Complete();
+        }
+    }
+
+    unsafe fn attach_webview_download(
+        op: ICoreWebView2DownloadOperation,
+        tab_id: u64,
+        url: String,
+        file_path: PathBuf,
+        mime_type: String,
+        total_bytes: Option<u64>,
+        emit_dl: impl Fn(DownloadEvent) + Clone + Send + 'static,
+    ) {
+        let op_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        LIVE_WEBVIEW_OPS.with(|map| {
+            map.borrow_mut().insert(op_id, op.clone());
+        });
+        emit_dl(DownloadEvent::WebViewStarted {
+            op_id,
+            tab_id,
+            url,
+            file_path,
+            mime_type,
+            total_bytes,
+        });
+
+        let emit_prog = emit_dl.clone();
+        let mut last_report = Instant::now() - PROGRESS_REPORT_MIN_INTERVAL;
+        let bytes_handler = BytesReceivedChangedEventHandler::create(Box::new(move |op_opt, _| {
+            let Some(op) = op_opt else { return Ok(()) };
+            let now = Instant::now();
+            if now.duration_since(last_report) < PROGRESS_REPORT_MIN_INTERVAL {
+                return Ok(());
+            }
+            last_report = now;
+            unsafe {
+                let mut rec = 0i64;
+                let mut tot = 0i64;
+                let received = if op.BytesReceived(&mut rec).is_ok() && rec > 0 { rec as u64 } else { 0 };
+                let total = if op.TotalBytesToReceive(&mut tot).is_ok() && tot > 0 { Some(tot as u64) } else { None };
+                emit_prog(DownloadEvent::WebViewProgress { op_id, received, total });
+            }
+            Ok(())
+        }));
+
+        let emit_st = emit_dl;
+        let state_handler = StateChangedEventHandler::create(Box::new(move |op_opt, _| {
+            let Some(op) = op_opt else { return Ok(()) };
+            unsafe {
+                let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                if op.State(&mut st).is_err() {
+                    return Ok(());
+                }
+                let mut rec = 0i64;
+                let mut tot = 0i64;
+                let received = if op.BytesReceived(&mut rec).is_ok() && rec > 0 { rec as u64 } else { 0 };
+                let total = if op.TotalBytesToReceive(&mut tot).is_ok() && tot > 0 { Some(tot as u64) } else { None };
+                let mut can_res = BOOL::default();
+                let can_resume = op.CanResume(&mut can_res).is_ok() && can_res.as_bool();
+                let mut path_pw = PWSTR::null();
+                let fp = if op.ResultFilePath(&mut path_pw).is_ok() {
+                    let s = take_pwstr(path_pw);
+                    (!s.is_empty()).then(|| PathBuf::from(s))
+                } else {
+                    None
+                };
+
+                let mapped = if st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                    DownloadState::InProgress
+                } else if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                    DownloadState::Completed
+                } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                    let _ = op.InterruptReason(&mut reason);
+                    if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
+                        DownloadState::Paused
+                    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+                        DownloadState::Cancelled
+                    } else {
+                        DownloadState::Failed(interrupt_reason_text(reason, i18n::current()).into())
+                    }
+                } else {
+                    return Ok(());
+                };
+                emit_st(DownloadEvent::WebViewState {
+                    op_id,
+                    state: mapped,
+                    can_resume,
+                    received,
+                    total,
+                    file_path: fp,
+                });
+            }
+            Ok(())
+        }));
+
+        unsafe {
+            let mut t1 = 0i64;
+            let mut t2 = 0i64;
+            let _ = op.add_BytesReceivedChanged(&bytes_handler, &mut t1);
+            let _ = op.add_StateChanged(&state_handler, &mut t2);
+        }
+    }
+
+    pub fn pause_webview_op(op_id: u64) -> bool {
+        LIVE_WEBVIEW_OPS.with(|map| map.borrow().get(&op_id).is_some_and(|op| unsafe { op.Pause() }.is_ok()))
+    }
+
+    pub fn resume_webview_op(op_id: u64) -> bool {
+        LIVE_WEBVIEW_OPS.with(|map| map.borrow().get(&op_id).is_some_and(|op| unsafe { op.Resume() }.is_ok()))
+    }
+
+    pub fn cancel_webview_op(op_id: u64) -> bool {
+        LIVE_WEBVIEW_OPS.with(|map| map.borrow().get(&op_id).is_some_and(|op| unsafe { op.Cancel() }.is_ok()))
+    }
+
+    pub fn drop_webview_op(op_id: u64) {
+        LIVE_WEBVIEW_OPS.with(|map| {
+            map.borrow_mut().remove(&op_id);
+        });
+    }
+
+    pub fn drop_all_webview_ops() {
+        LIVE_WEBVIEW_OPS.with(|map| {
+            map.borrow_mut().clear();
+        });
+    }
+
+    pub fn cancel_all_pending_deferrals() {
+        PENDING_ASK_DOWNLOADS.with(|map| {
+            let drained: Vec<PendingAskDownload> = map.borrow_mut().drain().map(|(_, v)| v).collect();
+            for p in drained {
+                unsafe {
+                    let _ = p.args.SetCancel(true);
+                    let _ = p.deferral.Complete();
+                }
+            }
+        });
+    }
+
+    fn interrupt_reason_text(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, lang: Lang) -> &'static str {
+        if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE {
+            lang.pick("Недостаточно места на диске", "Not enough disk space")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED {
+            lang.pick("Нет доступа к папке сохранения", "Access denied to destination folder")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG {
+            lang.pick("Слишком длинное имя файла", "File name is too long")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE {
+            lang.pick("Файл слишком велик для файловой системы", "File is too large for filesystem")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
+            || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED
+            || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY
+        {
+            lang.pick("Заблокировано проверкой безопасности", "Blocked by security check")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED {
+            lang.pick("Нет подключения к сети", "Network disconnected")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT {
+            lang.pick("Превышено время ожидания сети", "Network timed out")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN {
+            lang.pick("Сервер недоступен", "Server unreachable")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+            || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_INVALID_REQUEST
+        {
+            lang.pick("Ошибка сети", "Network error")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN {
+            lang.pick("Доступ запрещён сервером (403)", "Forbidden by server (403)")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED {
+            lang.pick("Требуется авторизация на сайте (401)", "Authorization required (401)")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT {
+            lang.pick("Файл не найден на сервере", "File not found on server")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM {
+            lang.pick("Ошибка сертификата сервера", "Server certificate error")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
+            || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNEXPECTED_RESPONSE
+            || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH
+            || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CROSS_ORIGIN_REDIRECT
+            || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE
+        {
+            lang.pick("Ошибка ответа сервера", "Server error")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED
+            || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TRANSIENT_ERROR
+            || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_SHORT
+            || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH
+        {
+            lang.pick("Ошибка записи файла", "File write error")
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_DOWNLOAD_PROCESS_CRASHED
+            || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN
+        {
+            lang.pick("Загрузка прервана", "Download interrupted")
+        } else {
+            lang.pick("Загрузка не удалась", "Download failed")
+        }
     }
 }
 
-// ─────────── Прямая загрузка по URL через WinHTTP (с паузой по HTTP Range) ───────────
+#[cfg(not(target_os = "windows"))]
+mod win_webview {
+    use super::*;
 
+    pub fn apply_default_download_folder(_webview: &WebView, custom_dir: &str) {
+        let dir = effective_downloads_dir(custom_dir);
+        let _ = std::fs::create_dir_all(&dir);
+    }
+
+    pub fn hook_downloads(
+        _webview: &WebView,
+        _tab_id: u64,
+        _emit_dl: impl Fn(DownloadEvent) + Clone + Send + 'static,
+        _emit_ext: impl Fn(ExtEvent) + Clone + Send + 'static,
+    ) {
+    }
+
+    pub fn complete_ask_save(
+        _req_id: u64,
+        _picked: Option<PathBuf>,
+        _emit_dl: impl Fn(DownloadEvent) + Clone + Send + 'static,
+    ) {
+    }
+
+    pub fn pause_webview_op(_op_id: u64) -> bool {
+        false
+    }
+    pub fn resume_webview_op(_op_id: u64) -> bool {
+        false
+    }
+    pub fn cancel_webview_op(_op_id: u64) -> bool {
+        false
+    }
+    pub fn drop_webview_op(_op_id: u64) {}
+    pub fn drop_all_webview_ops() {}
+    pub fn cancel_all_pending_deferrals() {}
+}
+
+pub use win_webview::{
+    apply_default_download_folder, cancel_all_pending_deferrals, complete_ask_save, hook_downloads,
+};
+use win_webview::{
+    cancel_webview_op, drop_all_webview_ops, drop_webview_op, pause_webview_op, resume_webview_op,
+};
+
+// ─────────── Прямая загрузка по URL (WinHTTP на Windows / Security.framework на macOS) ───────────
+
+#[cfg(target_os = "windows")]
 struct HInternet(*mut c_void);
 
+#[cfg(target_os = "windows")]
 impl Drop for HInternet {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -1769,6 +1830,7 @@ pub fn normalize_download_url(raw: &str) -> Option<String> {
     Some(candidate)
 }
 
+#[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
 fn run_direct_download(
     id: u64,
@@ -2079,6 +2141,7 @@ fn run_direct_download(
     emit(DownloadEvent::DirectFinished { id, result: Ok((final_path, downloaded)) });
 }
 
+#[cfg(target_os = "windows")]
 fn query_header_string(req: *mut c_void, query: u32) -> Option<String> {
     let mut len = 0u32;
     unsafe {
@@ -2107,14 +2170,222 @@ fn query_header_string(req: *mut c_void, query: u32) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-// ─────────── Прогресс на иконке в панели задач Windows (ITaskbarList3) ───────────
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn run_direct_download(
+    id: u64,
+    url: &str,
+    mut target_path: PathBuf,
+    part_path: PathBuf,
+    mut resume_from: u64,
+    pause_flag: &AtomicBool,
+    cancel_flag: &AtomicBool,
+    lang: Lang,
+    emit: &(impl Fn(DownloadEvent) + Send + Sync),
+) {
+    if parse_http_url(url).is_none() {
+        emit(DownloadEvent::DirectFinished {
+            id,
+            result: Err(DirectErr::Failed(
+                lang.pick("Некорректный адрес HTTP/HTTPS", "Invalid HTTP/HTTPS URL").into(),
+            )),
+        });
+        return;
+    }
+    if let Some(parent) = target_path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        emit(DownloadEvent::DirectFinished {
+            id,
+            result: Err(DirectErr::Failed(
+                lang.pick("Не удалось создать папку сохранения", "Could not create destination folder").into(),
+            )),
+        });
+        return;
+    }
 
+    let ua = format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Violet/{CURRENT_VERSION}");
+    let range_hdr = (resume_from > 0).then(|| format!("bytes={resume_from}-"));
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref rh) = range_hdr {
+        headers.push(("Range", rh.as_str()));
+    }
+
+    let mut total_bytes: Option<u64> = None;
+    let mut file_opt: Option<File> = None;
+    let mut downloaded = resume_from;
+    let mut last_report = Instant::now();
+    let mut paused_hit = false;
+    let mut retry_from_zero = false;
+
+    let stream_res = crate::platform::mac::http_download_stream(
+        url,
+        &ua,
+        &headers,
+        usize::MAX,
+        45_000,
+        true,
+        cancel_flag,
+        |meta| {
+            if meta.status == 416 && resume_from > 0 {
+                retry_from_zero = true;
+                return Err("__RETRY_ZERO__".into());
+            }
+            if !(200..300).contains(&meta.status) {
+                return Err(match (meta.status, lang) {
+                    (401, Lang::Ru) => "Требуется авторизация на сайте (401)".into(),
+                    (401, Lang::En) => "Authorization required (401)".into(),
+                    (403, Lang::Ru) => "Доступ запрещён сервером (403)".into(),
+                    (403, Lang::En) => "Forbidden by server (403)".into(),
+                    (404, Lang::Ru) => "Файл не найден на сервере (404)".into(),
+                    (404, Lang::En) => "File not found on server (404)".into(),
+                    (_, Lang::Ru) => format!("Сервер вернул ошибку HTTP {}", meta.status),
+                    (_, Lang::En) => format!("Server returned HTTP error {}", meta.status),
+                });
+            }
+            if meta.status != 206 {
+                resume_from = 0;
+                downloaded = 0;
+            }
+            total_bytes = meta.content_length.filter(|&n| n > 0).map(|c| c.saturating_add(resume_from));
+            let mime = meta
+                .content_type
+                .as_deref()
+                .map(|s| s.split(';').next().unwrap_or("").trim().to_string())
+                .unwrap_or_default();
+            if resume_from == 0
+                && let Some(cd) = meta.content_disposition.as_deref()
+                && let Some(cd_name) = parse_content_disposition_filename(cd)
+                && let Some(parent) = target_path.parent()
+            {
+                let sanitized = sanitize_filename(&cd_name);
+                if !sanitized.is_empty() {
+                    target_path = unique_download_path(parent, &sanitized);
+                }
+            }
+            emit(DownloadEvent::DirectProgress {
+                id,
+                received: resume_from,
+                total: total_bytes,
+                file_path: Some(target_path.clone()),
+                mime_type: (!mime.is_empty()).then_some(mime),
+            });
+            let f = if resume_from > 0 {
+                OpenOptions::new().create(true).append(true).open(&part_path)
+            } else {
+                File::create(&part_path)
+            };
+            match f {
+                Ok(file) => {
+                    file_opt = Some(file);
+                    Ok(())
+                }
+                Err(_) => Err(lang
+                    .pick("Не удалось открыть файл для записи", "Failed to open file for writing")
+                    .into()),
+            }
+        },
+        |chunk| {
+            if pause_flag.load(Ordering::Relaxed) {
+                paused_hit = true;
+                return Err("__PAUSED__".into());
+            }
+            let Some(file) = file_opt.as_mut() else {
+                return Err("File handle missing".into());
+            };
+            file.write_all(chunk).map_err(|_| {
+                lang.pick("Ошибка записи на диск (проверьте свободное место)", "Disk write error (check free space)")
+                    .to_string()
+            })?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if last_report.elapsed() >= PROGRESS_REPORT_MIN_INTERVAL {
+                last_report = Instant::now();
+                emit(DownloadEvent::DirectProgress {
+                    id,
+                    received: downloaded,
+                    total: total_bytes.map(|t| t.max(downloaded)),
+                    file_path: None,
+                    mime_type: None,
+                });
+            }
+            Ok(())
+        },
+    );
+
+    if retry_from_zero {
+        drop(file_opt);
+        let _ = std::fs::remove_file(&part_path);
+        run_direct_download(id, url, target_path, part_path, 0, pause_flag, cancel_flag, lang, emit);
+        return;
+    }
+
+    if paused_hit {
+        if let Some(mut f) = file_opt {
+            let _ = f.flush();
+        }
+        emit(DownloadEvent::DirectPaused {
+            id,
+            received: downloaded,
+            total: total_bytes,
+            can_resume: true,
+        });
+        return;
+    }
+
+    match stream_res {
+        Ok(_) => {
+            if let Some(mut f) = file_opt {
+                let _ = f.flush();
+            }
+            let final_path = if target_path.exists() {
+                let dir = target_path.parent().unwrap_or_else(|| Path::new("."));
+                let name = target_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("download");
+                unique_download_path(dir, name)
+            } else {
+                target_path
+            };
+            if std::fs::rename(&part_path, &final_path).is_err() {
+                if std::fs::copy(&part_path, &final_path).is_ok() {
+                    let _ = std::fs::remove_file(&part_path);
+                } else {
+                    let _ = std::fs::remove_file(&part_path);
+                    emit(DownloadEvent::DirectFinished {
+                        id,
+                        result: Err(DirectErr::Failed(
+                            lang.pick("Не удалось сохранить скачанный файл", "Failed to save downloaded file").into(),
+                        )),
+                    });
+                    return;
+                }
+            }
+            emit(DownloadEvent::DirectFinished { id, result: Ok((final_path, downloaded)) });
+        }
+        Err(crate::platform::mac::StreamErr::Cancelled) => {
+            drop(file_opt);
+            let _ = std::fs::remove_file(&part_path);
+            emit(DownloadEvent::DirectFinished { id, result: Err(DirectErr::Cancelled) });
+        }
+        Err(crate::platform::mac::StreamErr::Message(msg)) => {
+            drop(file_opt);
+            let _ = std::fs::remove_file(&part_path);
+            emit(DownloadEvent::DirectFinished { id, result: Err(DirectErr::Failed(msg)) });
+        }
+    }
+}
+
+// ─────────── Прогресс на иконке (панель задач Windows / Dock badge macOS) ───────────
+
+#[cfg(target_os = "windows")]
 pub struct TaskbarProgress {
     list: ITaskbarList3,
     last_state: u8, // 0 = none, 1 = normal, 2 = indeterminate, 3 = paused
     last_permille: u64,
 }
 
+#[cfg(target_os = "windows")]
 impl TaskbarProgress {
     pub fn new() -> Option<Self> {
         unsafe {
@@ -2136,7 +2407,6 @@ impl TaskbarProgress {
             return;
         }
         if summary.in_progress_count == 0 {
-            // Все активные загрузки на паузе
             let permille = summary.progress.map_or(1000, |p| (p * 1000.0).round() as u64);
             if self.last_state != 3 || self.last_permille != permille {
                 unsafe {
@@ -2177,25 +2447,68 @@ impl TaskbarProgress {
     }
 }
 
-// ─────────── Системные действия Windows (Проводник, Корзина, Диалоги, SHA-256) ───────────
+#[cfg(target_os = "macos")]
+pub struct TaskbarProgress {
+    last_label: String,
+}
 
-/// Системная папка «Загрузки» Windows (`FOLDERID_Downloads`) с фоллбэком на `%USERPROFILE%\Downloads`.
-pub fn default_downloads_dir() -> PathBuf {
-    unsafe {
-        if let Ok(pw) = SHGetKnownFolderPath(&FOLDERID_Downloads, KNOWN_FOLDER_FLAG(0), None) {
-            let s = pw.to_string().ok();
-            CoTaskMemFree(Some(pw.0 as *const _));
-            if let Some(path) = s
-                && !path.trim().is_empty()
-            {
-                return PathBuf::from(path);
+#[cfg(target_os = "macos")]
+impl TaskbarProgress {
+    pub fn new() -> Option<Self> {
+        Some(Self { last_label: String::new() })
+    }
+
+    pub fn update_dock(&mut self, summary: &DownloadSummary) {
+        let label = if summary.active_count == 0 {
+            String::new()
+        } else if let Some(p) = summary.progress {
+            format!("{}%", (p * 100.0).round().clamp(0.0, 100.0) as u32)
+        } else {
+            summary.active_count.to_string()
+        };
+        if label == self.last_label {
+            return;
+        }
+        self.last_label = label.clone();
+        if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            let tile = app.dockTile();
+            if label.is_empty() {
+                tile.setBadgeLabel(None);
+            } else {
+                let ns = objc2_foundation::NSString::from_str(&label);
+                tile.setBadgeLabel(Some(&ns));
             }
         }
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(profile).join("Downloads");
+}
+
+// ─────────── Системные действия ОС (Проводник/Finder, Корзина, Диалоги, SHA-256) ───────────
+
+/// Системная папка «Загрузки» (Windows `FOLDERID_Downloads` / macOS `~/Downloads`).
+pub fn default_downloads_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        unsafe {
+            if let Ok(pw) = SHGetKnownFolderPath(&FOLDERID_Downloads, KNOWN_FOLDER_FLAG(0), None) {
+                let s = pw.to_string().ok();
+                CoTaskMemFree(Some(pw.0 as *const _));
+                if let Some(path) = s
+                    && !path.trim().is_empty()
+                {
+                    return PathBuf::from(path);
+                }
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            return PathBuf::from(profile).join("Downloads");
+        }
+        std::env::temp_dir()
     }
-    std::env::temp_dir()
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::mac::default_downloads_dir()
+    }
 }
 
 /// Фактическая папка загрузок с учётом настройки пользователя.
@@ -2242,31 +2555,52 @@ pub fn open_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    let op = wide_z("open");
-    let file = wide_z(&path.to_string_lossy());
-    let h = unsafe { ShellExecuteW(None, PCWSTR(op.as_ptr()), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
-    (h.0 as isize) > 32
+    #[cfg(target_os = "windows")]
+    {
+        let op = wide_z("open");
+        let file = wide_z(&path.to_string_lossy());
+        let h = unsafe { ShellExecuteW(None, PCWSTR(op.as_ptr()), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+        (h.0 as isize) > 32
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::mac::open_path(path)
+    }
 }
 
-/// Открывает папку в Проводнике Windows.
+/// Открывает папку в файловом менеджере (Проводник / Finder).
 pub fn open_folder(dir: &Path) -> bool {
     let _ = std::fs::create_dir_all(dir);
-    let op = wide_z("open");
-    let target = wide_z(&dir.to_string_lossy());
-    let h = unsafe { ShellExecuteW(None, PCWSTR(op.as_ptr()), PCWSTR(target.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
-    (h.0 as isize) > 32
+    #[cfg(target_os = "windows")]
+    {
+        let op = wide_z("open");
+        let target = wide_z(&dir.to_string_lossy());
+        let h = unsafe { ShellExecuteW(None, PCWSTR(op.as_ptr()), PCWSTR(target.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+        (h.0 as isize) > 32
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::mac::open_path(dir)
+    }
 }
 
-/// Открывает Проводник Windows и выделяет конкретный файл (`/select`).
+/// Показывает и выделяет файл в Проводнике / Finder.
 pub fn show_in_folder(path: &Path) -> bool {
     if path.exists() {
-        let exe = wide_z("explorer.exe");
-        let params = wide_z(&format!("/select,\"{}\"", path.to_string_lossy()));
-        let op = wide_z("open");
-        let h = unsafe {
-            ShellExecuteW(None, PCWSTR(op.as_ptr()), PCWSTR(exe.as_ptr()), PCWSTR(params.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL)
-        };
-        return (h.0 as isize) > 32;
+        #[cfg(target_os = "windows")]
+        {
+            let exe = wide_z("explorer.exe");
+            let params = wide_z(&format!("/select,\"{}\"", path.to_string_lossy()));
+            let op = wide_z("open");
+            let h = unsafe {
+                ShellExecuteW(None, PCWSTR(op.as_ptr()), PCWSTR(exe.as_ptr()), PCWSTR(params.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL)
+            };
+            return (h.0 as isize) > 32;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return crate::platform::mac::reveal_in_finder(path);
+        }
     }
     if let Some(parent) = path.parent()
         && parent.is_dir()
@@ -2276,26 +2610,33 @@ pub fn show_in_folder(path: &Path) -> bool {
     false
 }
 
-/// Безопасно перемещает файл в Корзину Windows (`FOF_ALLOWUNDO`), чтобы его можно было восстановить.
+/// Безопасно перемещает файл в системную Корзину.
 pub fn move_file_to_trash(path: &Path) -> bool {
     if !path.exists() {
         return false;
     }
-    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
-    from.push(0);
-    from.push(0); // Двойной нуль обязателен для SHFILEOPSTRUCTW::pFrom
-    let mut op = SHFILEOPSTRUCTW {
-        hwnd: HWND::default(),
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(from.as_ptr()),
-        pTo: PCWSTR::null(),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u16,
-        fAnyOperationsAborted: BOOL(0),
-        hNameMappings: std::ptr::null_mut(),
-        lpszProgressTitle: PCWSTR::null(),
-    };
-    let rc = unsafe { SHFileOperationW(&mut op) };
-    rc == 0 && !op.fAnyOperationsAborted.as_bool() && !path.exists()
+    #[cfg(target_os = "windows")]
+    {
+        let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+        from.push(0);
+        from.push(0);
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: HWND::default(),
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(from.as_ptr()),
+            pTo: PCWSTR::null(),
+            fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u16,
+            fAnyOperationsAborted: BOOL(0),
+            hNameMappings: std::ptr::null_mut(),
+            lpszProgressTitle: PCWSTR::null(),
+        };
+        let rc = unsafe { SHFileOperationW(&mut op) };
+        rc == 0 && !op.fAnyOperationsAborted.as_bool() && !path.exists()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::mac::move_to_trash(path).is_ok() && !path.exists()
+    }
 }
 
 /// Открывает диалог выбора папки загрузок в отдельном потоке.
@@ -2309,6 +2650,7 @@ pub fn pick_download_folder_async(
     });
 }
 
+#[cfg(target_os = "windows")]
 fn pick_folder_blocking(initial_dir: &Path, lang: Lang) -> Option<PathBuf> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
@@ -2338,6 +2680,14 @@ fn pick_folder_blocking(initial_dir: &Path, lang: Lang) -> Option<PathBuf> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn pick_folder_blocking(initial_dir: &Path, lang: Lang) -> Option<PathBuf> {
+    crate::platform::mac::pick_folder(
+        lang.pick("Выберите папку для загрузок", "Choose download folder"),
+        Some(initial_dir),
+    )
+}
+
 /// Открывает диалог «Сохранить как…» в отдельном потоке (для режима «Спрашивать место сохранения»).
 pub fn pick_save_path_async(
     initial_dir: PathBuf,
@@ -2350,6 +2700,7 @@ pub fn pick_save_path_async(
     });
 }
 
+#[cfg(target_os = "windows")]
 fn pick_save_path_blocking(initial_dir: &Path, suggested_name: &str, lang: Lang) -> Option<PathBuf> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
@@ -2386,6 +2737,15 @@ fn pick_save_path_blocking(initial_dir: &Path, suggested_name: &str, lang: Lang)
         }
         res.ok()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn pick_save_path_blocking(initial_dir: &Path, suggested_name: &str, lang: Lang) -> Option<PathBuf> {
+    crate::platform::mac::pick_save_file(
+        lang.pick("Сохранить файл как…", "Save file as…"),
+        suggested_name,
+        Some(initial_dir),
+    )
 }
 
 /// Вычисляет SHA-256 контрольную сумму скачанного файла в фоновом потоке.
@@ -2655,14 +3015,13 @@ fn clean_field(s: &str) -> String {
         .to_string()
 }
 
+#[cfg(target_os = "windows")]
 fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn storage_path() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA")
-        .ok()
-        .map(|p| PathBuf::from(p).join("Violet").join("downloads.tsv"))
+    crate::platform::data_file("downloads.tsv")
 }
 
 fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {

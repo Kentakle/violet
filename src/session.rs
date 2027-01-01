@@ -14,7 +14,7 @@ pub struct Session {
 }
 
 fn path() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA").ok().map(|p| PathBuf::from(p).join("Violet").join("session.ini"))
+    crate::platform::data_file("session.ini")
 }
 
 /// Табуляции и переводы строк сломали бы формат

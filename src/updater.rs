@@ -1,29 +1,34 @@
-//! Проверка и автоматическое обновление Violet через GitHub Releases.
+//! Проверка и автоматическое обновление Violet через GitHub Releases (Windows + macOS).
 //!
-//! Как работает обновление:
-//! 1. В фоновом потоке делается HTTPS-запрос (через системный WinHTTP) к
+//! Как работает синхронизированное обновление:
+//! 1. В фоновом потоке делается HTTPS-запрос (WinHTTP на Windows / Security.framework TLS на macOS) к
 //!    `https://api.github.com/repos/Kentakle/violet/releases/latest`.
-//! 2. Тег релиза (`v0.4.0`) сравнивается с текущей версией `CARGO_PKG_VERSION`.
-//! 3. Если есть более новая версия и подходящий артефакт (`violet.exe` или `.zip` с `violet.exe`),
-//!    браузер предлагает обновиться во всплывающем окне и в «Параметры → О браузере».
-//! 4. По команде пользователя артефакт скачивается потоково с прогрессом и проверкой SHA-256
+//! 2. Тег релиза (`v0.5.0`) сравнивается с текущей версией `CARGO_PKG_VERSION`.
+//! 3. Каждый GitHub Release содержит артефакты для обеих платформ и единый `SHA256SUMS.txt`:
+//!    - Windows выбирает `violet.exe` (или Windows `.zip`).
+//!    - macOS выбирает `Violet-macos-universal.zip` (внутри `Violet.app`).
+//! 4. Артефакт скачивается потоково с прогрессом и проверкой SHA-256
 //!    (из поля `digest` GitHub API или файла `SHA256SUMS.txt` в том же релизе).
-//! 5. Самообновление на Windows без `.bat`-скриптов и мигания консоли:
-//!    текущий `violet.exe` переименовывается в `violet.exe.old`, новый файл встаёт на его место,
-//!    запускается `violet.exe --wait-pid <old_pid>`, старый процесс сохраняет сессию и закрывается,
-//!    а новый дожидается его завершения и удаляет `violet.exe.old`.
+//! 5. Самообновление без скриптов:
+//!    - Windows: `violet.exe` → `violet.exe.old`, новый файл встаёт на его место, перезапуск с `--wait-pid`.
+//!    - macOS: архив распаковывается через `ditto`, проверяется Mach-O, `Violet.app` → `Violet.app.old`,
+//!      новый `Violet.app` встаёт на его место и перезапускается с `--wait-pid`.
 
-use std::ffi::{OsString, c_void};
+use std::ffi::OsString;
+#[cfg(target_os = "windows")]
+use std::ffi::c_void;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "windows")]
 use windows::Win32::Foundation::CloseHandle;
+#[cfg(target_os = "windows")]
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
     WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE,
@@ -33,10 +38,13 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
     WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+#[cfg(target_os = "windows")]
 use windows_core::PCWSTR;
 
 use crate::crypto;
+#[cfg(target_os = "windows")]
 use crate::ext_store;
 use crate::i18n::Lang;
 use crate::speed_dial::JsonVal;
@@ -49,7 +57,7 @@ pub const RELEASES_PAGE_URL: &str = "https://github.com/Kentakle/violet/releases
 
 const MAX_API_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: usize = 256 * 1024;
-const MAX_UPDATE_BYTES: usize = 150 * 1024 * 1024;
+const MAX_UPDATE_BYTES: usize = 250 * 1024 * 1024;
 const MIN_EXE_BYTES: usize = 64 * 1024;
 const PROGRESS_MIN_BYTES: u64 = 96 * 1024;
 const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(60);
@@ -243,8 +251,8 @@ pub fn format_bytes(bytes: u64, lang: Lang) -> String {
 
 // ─────────── Обработка аргументов после перезапуска и очистка `.old` ───────────
 
-/// Вызывается в самом начале `main()` до создания окна и открытия WebView2-профиля:
-/// ждёт завершения старого процесса (если передан `--wait-pid <pid>`) и удаляет `violet.exe.old`.
+/// Вызывается в самом начале `main()` до создания окна и открытия WebView-профиля:
+/// ждёт завершения старого процесса (если передан `--wait-pid <pid>`) и удаляет `.old` копию.
 pub fn handle_startup_post_update() {
     let mut args = std::env::args().skip(1);
     let mut wait_pid: Option<u32> = None;
@@ -264,9 +272,9 @@ pub fn handle_startup_post_update() {
     }
 
     if let Ok(exe) = std::env::current_exe() {
+        let attempts = if wait_pid.is_some() { 15 } else { 1 };
         let old = append_ext(&exe, ".old");
         if old.exists() {
-            let attempts = if wait_pid.is_some() { 15 } else { 1 };
             for i in 0..attempts {
                 if fs::remove_file(&old).is_ok() || !old.exists() {
                     break;
@@ -280,14 +288,61 @@ pub fn handle_startup_post_update() {
         if leftover_new.exists() {
             let _ = fs::remove_file(&leftover_new);
         }
+
+        // На macOS дополнительно чистим старый бандл `Violet.app.old` / `Violet.app.new`
+        if let Some(bundle) = app_bundle_root(&exe) {
+            let old_bundle = append_ext(&bundle, ".old");
+            if old_bundle.exists() {
+                for i in 0..attempts {
+                    if fs::remove_dir_all(&old_bundle).is_ok() || !old_bundle.exists() {
+                        break;
+                    }
+                    if i + 1 < attempts {
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                }
+            }
+            let new_bundle = append_ext(&bundle, ".new");
+            if new_bundle.exists() {
+                let _ = fs::remove_dir_all(&new_bundle);
+            }
+        }
     }
 }
 
+/// Если бинарник запущен из macOS-бандла `.../Violet.app/Contents/MacOS/<bin>`,
+/// возвращает путь к корню `.../Violet.app`.
+fn app_bundle_root(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    let name = app_dir.file_name().and_then(|n| n.to_str())?;
+    name.ends_with(".app").then(|| app_dir.to_path_buf())
+}
+
 fn wait_for_process_exit(pid: u32, timeout_ms: u32) {
+    #[cfg(target_os = "windows")]
     unsafe {
         if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
             let _ = WaitForSingleObject(handle, timeout_ms);
             let _ = CloseHandle(handle);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        while Instant::now() < deadline {
+            let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -330,11 +385,11 @@ pub fn spawn_download(
 }
 
 fn check_latest_release(lang: Lang) -> CheckOutcome {
-    let body = match winhttp_get_bytes(
+    let body = match http_get_bytes(
         RELEASES_API_URL,
         &[
-            "Accept: application/vnd.github+json",
-            "X-GitHub-Api-Version: 2022-11-28",
+            ("Accept", "application/vnd.github+json"),
+            ("X-GitHub-Api-Version", "2022-11-28"),
         ],
         MAX_API_JSON_BYTES,
         lang,
@@ -381,7 +436,12 @@ fn download_and_stage(
                 .into(),
         )
     })?;
-    let exe_dir = exe_path.parent().ok_or_else(|| {
+    #[cfg(target_os = "macos")]
+    let target_root = app_bundle_root(&exe_path).unwrap_or_else(|| exe_path.clone());
+    #[cfg(not(target_os = "macos"))]
+    let target_root = exe_path.clone();
+
+    let work_dir = target_root.parent().ok_or_else(|| {
         DownloadErr::Message(
             lang.pick("Некорректный путь к папке браузера", "Invalid browser directory path").into(),
         )
@@ -393,7 +453,7 @@ fn download_and_stage(
     } else if let Some(sum_url) = &release.sha256_url
         && is_trusted_github_url(sum_url)
     {
-        match winhttp_get_bytes(sum_url, &["Accept: text/plain,*/*"], MAX_CHECKSUM_BYTES, lang, HttpKind::Asset) {
+        match http_get_bytes(sum_url, &[("Accept", "text/plain,*/*")], MAX_CHECKSUM_BYTES, lang, HttpKind::Asset) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
                 parse_sha256_for_asset(&text, &release.asset_name)
@@ -410,11 +470,10 @@ fn download_and_stage(
 
     let is_zip = release.asset_name.to_ascii_lowercase().ends_with(".zip");
     let download_path = if is_zip {
-        exe_dir.join(format!("violet-update-{}.zip.tmp", std::process::id()))
+        work_dir.join(format!(".violet-update-{}.zip.tmp", std::process::id()))
     } else {
         append_ext(&exe_path, ".new")
     };
-    let staged_exe = append_ext(&exe_path, ".new");
 
     // Проверяем права на запись в папку браузера до начала скачивания
     let mut file = File::create(&download_path).map_err(|_| {
@@ -428,7 +487,7 @@ fn download_and_stage(
     })?;
 
     let mut hasher = Sha256::new();
-    let dl_res = winhttp_download_stream(
+    let dl_res = http_download_stream(
         &release.asset_url,
         release.asset_size,
         MAX_UPDATE_BYTES,
@@ -465,20 +524,34 @@ fn download_and_stage(
         }
     }
 
-    if is_zip {
-        let res = extract_exe_from_zip_file(&download_path, &staged_exe, exe_dir, lang);
-        let _ = fs::remove_file(&download_path);
-        res.map_err(DownloadErr::Message)?;
+    #[cfg(target_os = "windows")]
+    {
+        let staged_exe = append_ext(&exe_path, ".new");
+        if is_zip {
+            let res = extract_exe_from_zip_file(&download_path, &staged_exe, work_dir, lang);
+            let _ = fs::remove_file(&download_path);
+            res.map_err(DownloadErr::Message)?;
+        }
+
+        if let Err(msg) = validate_pe_executable(&staged_exe, lang) {
+            let _ = fs::remove_file(&staged_exe);
+            return Err(DownloadErr::Message(msg));
+        }
+
+        Ok(staged_exe)
     }
 
-    if let Err(msg) = validate_pe_executable(&staged_exe, lang) {
-        let _ = fs::remove_file(&staged_exe);
-        return Err(DownloadErr::Message(msg));
+    #[cfg(target_os = "macos")]
+    {
+        let res = stage_macos_update(&download_path, &exe_path, &target_root, work_dir, is_zip, lang);
+        if is_zip {
+            let _ = fs::remove_file(&download_path);
+        }
+        res.map_err(DownloadErr::Message)
     }
-
-    Ok(staged_exe)
 }
 
+#[cfg(target_os = "windows")]
 fn extract_exe_from_zip_file(zip_path: &Path, staged_exe: &Path, work_dir: &Path, lang: Lang) -> Result<(), String> {
     let data = fs::read(zip_path).map_err(|_| {
         lang.pick("Не удалось прочитать скачанный архив обновления", "Failed to read downloaded update archive")
@@ -512,6 +585,7 @@ fn extract_exe_from_zip_file(zip_path: &Path, staged_exe: &Path, work_dir: &Path
     })
 }
 
+#[cfg(target_os = "windows")]
 fn find_violet_exe(dir: &Path) -> Option<PathBuf> {
     let mut fallback = None;
     let mut stack = vec![dir.to_path_buf()];
@@ -537,6 +611,7 @@ fn find_violet_exe(dir: &Path) -> Option<PathBuf> {
     fallback
 }
 
+#[cfg(target_os = "windows")]
 fn validate_pe_executable(path: &Path, lang: Lang) -> Result<(), String> {
     let meta = fs::metadata(path).map_err(|_| {
         lang.pick("Файл обновления не найден", "Update file not found").to_string()
@@ -550,7 +625,6 @@ fn validate_pe_executable(path: &Path, lang: Lang) -> Result<(), String> {
         lang.pick("Не удалось открыть файл обновления", "Failed to open update file").to_string()
     })?;
     let mut magic = [0u8; 2];
-    use std::io::Read;
     f.read_exact(&mut magic).map_err(|_| {
         lang.pick("Не удалось проверить заголовок файла обновления", "Failed to inspect update executable header")
             .to_string()
@@ -563,19 +637,170 @@ fn validate_pe_executable(path: &Path, lang: Lang) -> Result<(), String> {
     Ok(())
 }
 
-/// Атомарно заменяет текущий `violet.exe` на `staged_exe` и запускает обновлённую версию.
-/// При ошибке подмены автоматически откатывает `violet.exe.old` обратно.
-pub fn apply_staged_and_relaunch(staged_exe: &Path, lang: Lang) -> Result<(), String> {
-    let current_exe = std::env::current_exe().map_err(|_| {
-        lang.pick("Не удалось определить путь к текущему violet.exe", "Could not locate current violet.exe")
+fn is_valid_macho_magic(magic: [u8; 4]) -> bool {
+    matches!(
+        magic,
+        [0xCA, 0xFE, 0xBA, 0xBE] // Universal Fat (big-endian)
+            | [0xBE, 0xBA, 0xFE, 0xCA] // Universal Fat (little-endian)
+            | [0xCF, 0xFA, 0xED, 0xFE] // 64-bit Mach-O (little-endian, arm64/x86_64)
+            | [0xFE, 0xED, 0xFA, 0xCF] // 64-bit Mach-O (big-endian)
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn validate_macho_executable(path: &Path, lang: Lang) -> Result<(), String> {
+    let meta = fs::metadata(path).map_err(|_| {
+        lang.pick("Файл обновления не найден", "Update file not found").to_string()
+    })?;
+    if (meta.len() as usize) < MIN_EXE_BYTES {
+        return Err(lang
+            .pick("Скачанный файл повреждён или слишком мал", "Downloaded file is corrupted or too small")
+            .into());
+    }
+    let mut f = File::open(path).map_err(|_| {
+        lang.pick("Не удалось открыть файл обновления", "Failed to open update file").to_string()
+    })?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).map_err(|_| {
+        lang.pick("Не удалось проверить заголовок файла обновления", "Failed to inspect update executable header")
             .to_string()
     })?;
-    replace_executable_file(&current_exe, staged_exe, lang)?;
+    if !is_valid_macho_magic(magic) {
+        return Err(lang
+            .pick("Скачанный файл не является приложением macOS (Mach-O)", "Downloaded file is not a macOS executable (Mach-O)")
+            .into());
+    }
+    Ok(())
+}
 
+#[cfg(target_os = "macos")]
+fn find_violet_app(dir: &Path) -> Option<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else { return None };
+    let mut fallback = None;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir()
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+        {
+            let low = name.to_ascii_lowercase();
+            if low == "violet.app" {
+                return Some(p);
+            }
+            if low.ends_with(".app") && fallback.is_none() {
+                fallback = Some(p);
+            }
+        }
+    }
+    fallback
+}
+
+#[cfg(target_os = "macos")]
+fn stage_macos_update(
+    download_path: &Path,
+    exe_path: &Path,
+    target_root: &Path,
+    work_dir: &Path,
+    is_zip: bool,
+    lang: Lang,
+) -> Result<PathBuf, String> {
+    if !is_zip {
+        validate_macho_executable(download_path, lang)?;
+        return Ok(download_path.to_path_buf());
+    }
+    let tmp_dir = work_dir.join(format!(".violet-update-unpack-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|_| {
+        lang.pick("Не удалось создать временную папку распаковки", "Failed to create temporary unpack folder")
+            .to_string()
+    })?;
+
+    let status = Command::new("/usr/bin/ditto")
+        .arg("-xk")
+        .arg(download_path)
+        .arg(&tmp_dir)
+        .status()
+        .map_err(|_| {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            lang.pick("Не удалось распаковать архив обновления (ditto)", "Failed to unpack update archive (ditto)")
+                .to_string()
+        })?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(lang
+            .pick("Архив обновления повреждён (ошибка распаковки)", "Update archive is corrupted (extraction failed)")
+            .into());
+    }
+
+    let Some(app_in_zip) = find_violet_app(&tmp_dir) else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(lang
+            .pick("В архиве обновления не найден пакет Violet.app", "Violet.app was not found in the update archive")
+            .into());
+    };
+    let bin_in_app = app_in_zip.join("Contents").join("MacOS").join("violet");
+    if let Err(msg) = validate_macho_executable(&bin_in_app, lang) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(msg);
+    }
+
+    if app_bundle_root(exe_path).is_some() {
+        let staged_bundle = append_ext(target_root, ".new");
+        let _ = fs::remove_dir_all(&staged_bundle);
+        if let Err(e) = fs::rename(&app_in_zip, &staged_bundle) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(match lang {
+                Lang::Ru => format!("Не удалось подготовить новый Violet.app: {e}"),
+                Lang::En => format!("Failed to stage new Violet.app: {e}"),
+            });
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(staged_bundle)
+    } else {
+        let staged_exe = append_ext(exe_path, ".new");
+        let _ = fs::remove_file(&staged_exe);
+        let move_res = fs::rename(&bin_in_app, &staged_exe).or_else(|_| fs::copy(&bin_in_app, &staged_exe).map(|_| ()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        move_res.map_err(|_| {
+            lang.pick("Не удалось извлечь исполняемый файл violet", "Failed to extract violet binary")
+                .to_string()
+        })?;
+        Ok(staged_exe)
+    }
+}
+
+/// Атомарно заменяет текущий браузер (`violet.exe` на Windows или `Violet.app` на macOS)
+/// на подготовленную версию и перезапускает обновлённый Violet (с откатом при сбое).
+pub fn apply_staged_and_relaunch(staged_path: &Path, lang: Lang) -> Result<(), String> {
+    let current_exe = std::env::current_exe().map_err(|_| {
+        lang.pick("Не удалось определить путь к текущему исполняемому файлу Violet", "Could not locate current Violet executable")
+            .to_string()
+    })?;
     let pid = std::process::id().to_string();
+
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = app_bundle_root(&current_exe)
+        && staged_path.is_dir()
+    {
+        replace_bundle_dir(&bundle, staged_path, lang)?;
+        let relaunch_exe = bundle.join("Contents").join("MacOS").join("violet");
+        let spawn_res = Command::new(&relaunch_exe).args(["--wait-pid", &pid]).spawn();
+        if let Err(e) = spawn_res {
+            let old_bundle = append_ext(&bundle, ".old");
+            let _ = fs::remove_dir_all(&bundle);
+            let _ = fs::rename(&old_bundle, &bundle);
+            return Err(match lang {
+                Lang::Ru => format!("Не удалось запустить обновлённый Violet: {e}"),
+                Lang::En => format!("Failed to launch updated Violet: {e}"),
+            });
+        }
+        return Ok(());
+    }
+
+    replace_executable_file(&current_exe, staged_path, lang)?;
+
     let spawn_res = Command::new(&current_exe).args(["--wait-pid", &pid]).spawn();
     if let Err(e) = spawn_res {
-        // Откатываем замену, если новый exe не смог запуститься
+        // Откатываем замену, если новый бинарник не смог запуститься
         let old_exe = append_ext(&current_exe, ".old");
         let _ = fs::remove_file(&current_exe);
         let _ = fs::rename(&old_exe, &current_exe);
@@ -599,14 +824,40 @@ fn replace_executable_file(target_exe: &Path, staged_exe: &Path, lang: Lang) -> 
         let _ = fs::remove_file(&old_exe);
     }
     fs::rename(target_exe, &old_exe).map_err(|e| match lang {
-        Lang::Ru => format!("Не удалось переименовать текущий violet.exe: {e}"),
-        Lang::En => format!("Failed to rename current violet.exe: {e}"),
+        Lang::Ru => format!("Не удалось переименовать текущий исполняемый файл Violet: {e}"),
+        Lang::En => format!("Failed to rename current Violet executable: {e}"),
     })?;
     if let Err(e) = fs::rename(staged_exe, target_exe) {
         let _ = fs::rename(&old_exe, target_exe);
         return Err(match lang {
-            Lang::Ru => format!("Не удалось установить новый violet.exe: {e}"),
-            Lang::En => format!("Failed to move new violet.exe into place: {e}"),
+            Lang::Ru => format!("Не удалось установить новый файл Violet: {e}"),
+            Lang::En => format!("Failed to move new Violet executable into place: {e}"),
+        });
+    }
+    Ok(())
+}
+
+/// Подменяет директорию `.app`-бандла на новую версию через `<bundle>.old` (с откатом при сбое).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn replace_bundle_dir(target_bundle: &Path, staged_bundle: &Path, lang: Lang) -> Result<(), String> {
+    if !staged_bundle.is_dir() {
+        return Err(lang
+            .pick("Подготовленный пакет Violet.app отсутствует", "Staged Violet.app bundle is missing")
+            .into());
+    }
+    let old_bundle = append_ext(target_bundle, ".old");
+    if old_bundle.exists() {
+        let _ = fs::remove_dir_all(&old_bundle);
+    }
+    fs::rename(target_bundle, &old_bundle).map_err(|e| match lang {
+        Lang::Ru => format!("Не удалось переименовать текущий Violet.app: {e}"),
+        Lang::En => format!("Failed to rename current Violet.app: {e}"),
+    })?;
+    if let Err(e) = fs::rename(staged_bundle, target_bundle) {
+        let _ = fs::rename(&old_bundle, target_bundle);
+        return Err(match lang {
+            Lang::Ru => format!("Не удалось установить новый Violet.app: {e}"),
+            Lang::En => format!("Failed to move new Violet.app into place: {e}"),
         });
     }
     Ok(())
@@ -614,9 +865,19 @@ fn replace_executable_file(target_exe: &Path, staged_exe: &Path, lang: Lang) -> 
 
 // ─────────── Разбор GitHub Releases JSON и SHA256SUMS ───────────
 
-/// Разбирает ответ `/repos/{owner}/{repo}/releases/latest`.
+/// Разбирает ответ `/repos/{owner}/{repo}/releases/latest` для текущей ОС.
 /// Возвращает `Ok(None)`, если версия актуальна (или не новее `current`).
 pub fn parse_release_json(json_text: &str, current: Version, lang: Lang) -> Result<Option<ReleaseInfo>, String> {
+    parse_release_json_for_os(json_text, current, lang, cfg!(target_os = "macos"))
+}
+
+/// Разбирает ответ GitHub Releases API для указанной целевой ОС (`is_macos = false` → Windows, `true` → macOS).
+pub fn parse_release_json_for_os(
+    json_text: &str,
+    current: Version,
+    lang: Lang,
+    is_macos: bool,
+) -> Result<Option<ReleaseInfo>, String> {
     let root = JsonVal::parse(json_text).map_err(|_| {
         lang.pick("Не удалось разобрать ответ GitHub API", "Failed to parse GitHub API response").to_string()
     })?;
@@ -669,7 +930,6 @@ pub fn parse_release_json(json_text: &str, current: Version, lang: Lang) -> Resu
 
     let assets = obj.get("assets").and_then(JsonVal::as_arr).unwrap_or(&[]);
 
-    // Ищем подходящий бинарник с приоритетом: violet*.exe → *.exe → *violet*.zip → *.zip
     struct AssetCand {
         priority: u8,
         name: String,
@@ -695,19 +955,55 @@ pub fn parse_release_json(json_text: &str, current: Version, lang: Lang) -> Resu
             }
             continue;
         }
-        if low.contains("arm64") || low.contains("aarch64") {
-            continue;
-        }
-        let priority = if low == "violet.exe" {
-            4
-        } else if low.ends_with(".exe") && low.contains("violet") {
-            3
-        } else if low.ends_with(".exe") {
-            2
-        } else if low.ends_with(".zip") && low.contains("violet") {
-            1
+
+        let priority = if is_macos {
+            if !low.ends_with(".zip")
+                || low.contains("windows")
+                || low.contains("win64")
+                || low.contains("win32")
+            {
+                0
+            } else {
+                let is_mac_named = low.contains("macos") || low.contains("darwin") || low.contains("osx");
+                let is_arm = low.contains("arm64") || low.contains("aarch64");
+                let is_x64 = low.contains("x86_64") || low.contains("x64") || low.contains("intel");
+                let arch_ok = if cfg!(target_arch = "aarch64") {
+                    !is_x64 || is_arm
+                } else {
+                    !is_arm || is_x64
+                };
+                if is_mac_named && low.contains("universal") {
+                    4
+                } else if is_mac_named && arch_ok && (is_arm || is_x64) {
+                    3
+                } else if is_mac_named && !is_arm && !is_x64 {
+                    2
+                } else if low.contains("violet") && !is_arm && !is_x64 {
+                    1
+                } else {
+                    0
+                }
+            }
         } else {
-            0
+            if low.contains("macos")
+                || low.contains("darwin")
+                || low.contains("osx")
+                || low.contains("arm64")
+                || low.contains("aarch64")
+                || low.ends_with(".dmg")
+            {
+                0
+            } else if low == "violet.exe" {
+                4
+            } else if low.ends_with(".exe") && low.contains("violet") {
+                3
+            } else if low.ends_with(".exe") {
+                2
+            } else if low.ends_with(".zip") && low.contains("violet") {
+                1
+            } else {
+                0
+            }
         };
         if priority == 0 {
             continue;
@@ -730,9 +1026,16 @@ pub fn parse_release_json(json_text: &str, current: Version, lang: Lang) -> Resu
     }
 
     let Some(asset) = best else {
-        return Err(match lang {
-            Lang::Ru => format!("Вышла версия {tag}, но в релизе нет файла violet.exe"),
-            Lang::En => format!("Version {tag} is out, but the release has no violet.exe asset"),
+        return Err(if is_macos {
+            match lang {
+                Lang::Ru => format!("Вышла версия {tag}, но в релизе нет архива для macOS (.zip)"),
+                Lang::En => format!("Version {tag} is out, but the release has no macOS (.zip) asset"),
+            }
+        } else {
+            match lang {
+                Lang::Ru => format!("Вышла версия {tag}, но в релизе нет файла violet.exe"),
+                Lang::En => format!("Version {tag} is out, but the release has no violet.exe asset"),
+            }
         });
     };
 
@@ -851,47 +1154,12 @@ pub fn is_trusted_github_url(url: &str) -> bool {
     )
 }
 
-// ─────────── WinHTTP клиент (HTTPS, системный прокси, потоковая загрузка) ───────────
+// ─────────── HTTPS клиент (WinHTTP на Windows / Security.framework TLS на macOS) ───────────
 
 #[derive(Clone, Copy)]
 enum HttpKind {
     GitHubApi,
     Asset,
-}
-
-struct HInternet(*mut c_void);
-
-impl Drop for HInternet {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = WinHttpCloseHandle(self.0);
-            }
-        }
-    }
-}
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn split_https_url(url: &str) -> Option<(&str, u16, &str)> {
-    let rest = url.strip_prefix("https://")?;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    if authority.contains('@') {
-        return None;
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().ok()?),
-        None => (authority, 443),
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some((host, port, path))
 }
 
 fn user_agent() -> String {
@@ -919,9 +1187,49 @@ fn http_status_error(status: u32, kind: HttpKind, lang: Lang) -> String {
     }
 }
 
+#[cfg(target_os = "windows")]
+struct HInternet(*mut c_void);
+
+#[cfg(target_os = "windows")]
+impl Drop for HInternet {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn split_https_url(url: &str) -> Option<(&str, u16, &str)> {
+    let rest = url.strip_prefix("https://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (authority, 443),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port, path))
+}
+
+#[cfg(target_os = "windows")]
 fn open_winhttp_request(
     url: &str,
-    headers: &[&str],
+    headers: &[(&str, &str)],
     recv_timeout_ms: i32,
     lang: Lang,
 ) -> Result<(HInternet, HInternet, HInternet), String> {
@@ -989,8 +1297,8 @@ fn open_winhttp_request(
             Some(&policy.to_ne_bytes()),
         );
 
-        for hdr in headers {
-            let line = format!("{hdr}\r\n");
+        for &(k, v) in headers {
+            let line = format!("{k}: {v}\r\n");
             let w = to_wide(&line);
             let _ = WinHttpAddRequestHeaders(
                 req.0,
@@ -1014,6 +1322,7 @@ fn open_winhttp_request(
     }
 }
 
+#[cfg(target_os = "windows")]
 fn query_status_code(req: *mut c_void, lang: Lang) -> Result<u32, String> {
     let mut status: u32 = 0;
     let mut len = std::mem::size_of::<u32>() as u32;
@@ -1034,6 +1343,7 @@ fn query_status_code(req: *mut c_void, lang: Lang) -> Result<u32, String> {
     Ok(status)
 }
 
+#[cfg(target_os = "windows")]
 fn query_content_length(req: *mut c_void) -> Option<u64> {
     let mut content_len: u32 = 0;
     let mut len = std::mem::size_of::<u32>() as u32;
@@ -1052,9 +1362,10 @@ fn query_content_length(req: *mut c_void) -> Option<u64> {
     }
 }
 
-fn winhttp_get_bytes(
+#[cfg(target_os = "windows")]
+fn http_get_bytes(
     url: &str,
-    headers: &[&str],
+    headers: &[(&str, &str)],
     max_bytes: usize,
     lang: Lang,
     kind: HttpKind,
@@ -1094,7 +1405,8 @@ fn winhttp_get_bytes(
     Ok(out)
 }
 
-fn winhttp_download_stream(
+#[cfg(target_os = "windows")]
+fn http_download_stream(
     url: &str,
     hint_total: u64,
     max_bytes: usize,
@@ -1106,7 +1418,7 @@ fn winhttp_download_stream(
     if cancel.load(Ordering::Relaxed) {
         return Err(DownloadErr::Cancelled);
     }
-    let (_session, _conn, req) = open_winhttp_request(url, &["Accept: application/octet-stream,*/*"], 60_000, lang)
+    let (_session, _conn, req) = open_winhttp_request(url, &[("Accept", "application/octet-stream,*/*")], 60_000, lang)
         .map_err(DownloadErr::Message)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(DownloadErr::Cancelled);
@@ -1177,6 +1489,110 @@ fn winhttp_download_stream(
 
     on_progress(downloaded, total.max(downloaded));
     Ok(downloaded)
+}
+
+#[cfg(target_os = "macos")]
+fn http_get_bytes(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+    lang: Lang,
+    kind: HttpKind,
+) -> Result<Vec<u8>, String> {
+    if !is_trusted_github_url(url) {
+        return Err(lang.pick("Некорректный HTTPS-адрес обновления", "Invalid HTTPS update URL").into());
+    }
+    let ua = user_agent();
+    let resp = crate::platform::mac::http_get(url, &ua, headers, max_bytes, 20_000, false).map_err(|_| {
+        lang.pick(
+            "Не удалось связаться с GitHub (проверьте интернет)",
+            "Failed to reach GitHub (check your internet connection)",
+        )
+        .to_string()
+    })?;
+    if resp.status != 200 {
+        return Err(http_status_error(resp.status, kind, lang));
+    }
+    Ok(resp.body)
+}
+
+#[cfg(target_os = "macos")]
+fn http_download_stream(
+    url: &str,
+    hint_total: u64,
+    max_bytes: usize,
+    lang: Lang,
+    cancel: &AtomicBool,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+    on_progress: impl Fn(u64, u64),
+) -> Result<u64, DownloadErr> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadErr::Cancelled);
+    }
+    if !is_trusted_github_url(url) {
+        return Err(DownloadErr::Message(
+            lang.pick("Некорректный HTTPS-адрес обновления", "Invalid HTTPS update URL").into(),
+        ));
+    }
+    let ua = user_agent();
+    let headers = [("Accept", "application/octet-stream,*/*")];
+    let mut total = hint_total;
+    let mut downloaded: u64 = 0;
+    let mut last_report_bytes: u64 = 0;
+    let mut last_report_at = Instant::now();
+
+    let res = crate::platform::mac::http_download_stream(
+        url,
+        &ua,
+        &headers,
+        max_bytes,
+        60_000,
+        false,
+        cancel,
+        |meta| {
+            if meta.status != 200 {
+                return Err(http_status_error(meta.status, HttpKind::Asset, lang));
+            }
+            if let Some(cl) = meta.content_length
+                && cl > 0
+            {
+                total = cl;
+            }
+            if total as usize > max_bytes {
+                return Err(lang
+                    .pick("Файл обновления превышает допустимый размер", "Update file exceeds maximum allowed size")
+                    .into());
+            }
+            on_progress(0, total);
+            Ok(())
+        },
+        |chunk| {
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded as usize > max_bytes {
+                return Err(lang
+                    .pick("Файл обновления превышает допустимый размер", "Update file exceeds maximum allowed size")
+                    .into());
+            }
+            on_chunk(chunk)?;
+            let now = Instant::now();
+            if downloaded.saturating_sub(last_report_bytes) >= PROGRESS_MIN_BYTES
+                && now.duration_since(last_report_at) >= PROGRESS_MIN_INTERVAL
+            {
+                last_report_bytes = downloaded;
+                last_report_at = now;
+                on_progress(downloaded, total.max(downloaded));
+            }
+            Ok(())
+        },
+    );
+    match res {
+        Ok(n) => {
+            on_progress(n, total.max(n));
+            Ok(n)
+        }
+        Err(crate::platform::mac::StreamErr::Cancelled) => Err(DownloadErr::Cancelled),
+        Err(crate::platform::mac::StreamErr::Message(msg)) => Err(DownloadErr::Message(msg)),
+    }
 }
 
 // ─────────── Потоковый SHA-256 (FIPS 180-4) ───────────
@@ -1357,7 +1773,9 @@ mod tests {
             ]
         }"###;
 
-        let rel = parse_release_json(sample, current, Lang::Ru).unwrap().expect("should detect newer release");
+        let rel = parse_release_json_for_os(sample, current, Lang::Ru, false)
+            .unwrap()
+            .expect("should detect newer release");
         assert_eq!(rel.version, Version { major: 0, minor: 4, patch: 0 });
         assert_eq!(rel.asset_name, "violet.exe");
         assert_eq!(rel.asset_size, 5242880);
@@ -1370,12 +1788,95 @@ mod tests {
         assert!(!rel.notes.contains("Full Changelog"));
 
         // Та же или более старая версия считается актуальной
-        assert!(parse_release_json(sample, Version { major: 0, minor: 4, patch: 0 }, Lang::Ru).unwrap().is_none());
-        assert!(parse_release_json(sample, Version { major: 0, minor: 5, patch: 0 }, Lang::Ru).unwrap().is_none());
+        assert!(parse_release_json_for_os(sample, Version { major: 0, minor: 4, patch: 0 }, Lang::Ru, false).unwrap().is_none());
+        assert!(parse_release_json_for_os(sample, Version { major: 0, minor: 5, patch: 0 }, Lang::Ru, false).unwrap().is_none());
 
         // Недоверенный домен ассета игнорируется
         let untrusted = sample.replace("https://github.com/Kentakle/violet/releases/download", "https://evil.example/dl");
-        assert!(parse_release_json(&untrusted, current, Lang::Ru).is_err());
+        assert!(parse_release_json_for_os(&untrusted, current, Lang::Ru, false).is_err());
+    }
+
+    #[test]
+    fn github_release_json_dual_platform_selects_matching_os_asset() {
+        let current = Version { major: 0, minor: 4, patch: 0 };
+        let dual = r###"{
+            "tag_name": "v0.5.0",
+            "name": "Violet v0.5.0",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/Kentakle/violet/releases/tag/v0.5.0",
+            "body": "- Поддержка macOS Universal и Windows",
+            "assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "size": 256,
+                    "browser_download_url": "https://github.com/Kentakle/violet/releases/download/v0.5.0/SHA256SUMS.txt"
+                },
+                {
+                    "name": "Violet-macos-universal.dmg",
+                    "size": 12000000,
+                    "browser_download_url": "https://github.com/Kentakle/violet/releases/download/v0.5.0/Violet-macos-universal.dmg"
+                },
+                {
+                    "name": "Violet-macos-universal.zip",
+                    "size": 11500000,
+                    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "browser_download_url": "https://github.com/Kentakle/violet/releases/download/v0.5.0/Violet-macos-universal.zip"
+                },
+                {
+                    "name": "violet.exe",
+                    "size": 5400000,
+                    "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "browser_download_url": "https://github.com/Kentakle/violet/releases/download/v0.5.0/violet.exe"
+                }
+            ]
+        }"###;
+
+        let win = parse_release_json_for_os(dual, current, Lang::Ru, false)
+            .unwrap()
+            .expect("Windows should find violet.exe");
+        assert_eq!(win.asset_name, "violet.exe");
+        assert_eq!(
+            win.expected_sha256.as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+
+        let mac = parse_release_json_for_os(dual, current, Lang::Ru, true)
+            .unwrap()
+            .expect("macOS should find Violet-macos-universal.zip");
+        assert_eq!(mac.asset_name, "Violet-macos-universal.zip");
+        assert_eq!(
+            mac.expected_sha256.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+    }
+
+    #[test]
+    fn macos_bundle_root_and_atomic_swap_work() {
+        assert_eq!(
+            app_bundle_root(Path::new("/Applications/Violet.app/Contents/MacOS/violet")),
+            Some(PathBuf::from("/Applications/Violet.app"))
+        );
+        assert_eq!(app_bundle_root(Path::new("/usr/local/bin/violet")), None);
+        assert!(is_valid_macho_magic([0xCA, 0xFE, 0xBA, 0xBE]));
+        assert!(is_valid_macho_magic([0xCF, 0xFA, 0xED, 0xFE]));
+        assert!(!is_valid_macho_magic([b'M', b'Z', 0x90, 0x00]));
+
+        let dir = std::env::temp_dir().join(format!("violet-bundle-swap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cur = dir.join("Violet.app");
+        let staged = dir.join("Violet.app.new");
+        let old = dir.join("Violet.app.old");
+        fs::create_dir_all(cur.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(staged.join("Contents/MacOS")).unwrap();
+        fs::write(cur.join("Contents/MacOS/violet"), b"OLD_APP").unwrap();
+        fs::write(staged.join("Contents/MacOS/violet"), b"NEW_APP").unwrap();
+
+        replace_bundle_dir(&cur, &staged, Lang::Ru).unwrap();
+        assert_eq!(fs::read(cur.join("Contents/MacOS/violet")).unwrap(), b"NEW_APP");
+        assert_eq!(fs::read(old.join("Contents/MacOS/violet")).unwrap(), b"OLD_APP");
+        assert!(!staged.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1486,11 +1987,11 @@ BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB *target/release
         // 2. Симулируем устаревшую версию v0.2.0 и проверяем полный цикл:
         //    API JSON -> разбор релиза -> скачивание violet.exe через WinHTTP (с 302 редиректом) ->
         //    прогресс -> проверка SHA-256 -> проверка PE-заголовка -> атомарная подмена во временной папке
-        let body = winhttp_get_bytes(
+        let body = http_get_bytes(
             RELEASES_API_URL,
             &[
-                "Accept: application/vnd.github+json",
-                "X-GitHub-Api-Version: 2022-11-28",
+                ("Accept", "application/vnd.github+json"),
+                ("X-GitHub-Api-Version", "2022-11-28"),
             ],
             MAX_API_JSON_BYTES,
             Lang::Ru,
@@ -1520,7 +2021,7 @@ BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB *target/release
         let last_dl = std::sync::atomic::AtomicU64::new(0);
         let mut file = File::create(&staged_exe).unwrap();
         let mut hasher = Sha256::new();
-        let dl_bytes = match winhttp_download_stream(
+        let dl_bytes = match http_download_stream(
             &rel.asset_url,
             rel.asset_size,
             MAX_UPDATE_BYTES,
@@ -1554,6 +2055,7 @@ BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB *target/release
         if let Some(expected) = &rel.expected_sha256 {
             assert_eq!(actual_sha, expected.to_ascii_lowercase(), "SHA-256 mismatch!");
         }
+        #[cfg(target_os = "windows")]
         validate_pe_executable(&staged_exe, Lang::Ru).expect("PE validation failed");
 
         replace_executable_file(&target_exe, &staged_exe, Lang::Ru).expect("atomic replace failed");

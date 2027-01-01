@@ -233,9 +233,7 @@ pub struct SpeedDialStore {
 }
 
 fn default_path() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA")
-        .ok()
-        .map(|p| PathBuf::from(p).join("Violet").join("speed_dial.json"))
+    crate::platform::data_file("speed_dial.json")
 }
 
 /// Состояние закрепления URL на главной странице.
@@ -868,9 +866,7 @@ pub struct FaviconCache {
 }
 
 fn default_favicon_dir() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA")
-        .ok()
-        .map(|p| PathBuf::from(p).join("Violet").join("favicons"))
+    crate::platform::data_dir().map(|d| d.join("favicons"))
 }
 
 fn favicon_filename(host: &str) -> String {

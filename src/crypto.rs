@@ -21,7 +21,9 @@ use std::fmt;
 use std::ptr;
 use std::sync::atomic::{Ordering, compiler_fence};
 
+#[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HLOCAL, LocalFree};
+#[cfg(target_os = "windows")]
 use windows::Win32::Security::Cryptography::{
     BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
     BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_CHAIN_MODE_GCM, BCRYPT_CHAINING_MODE,
@@ -31,12 +33,16 @@ use windows::Win32::Security::Cryptography::{
     BCryptOpenAlgorithmProvider, BCryptSetProperty, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
     CryptProtectData, CryptUnprotectData,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
     SetClipboardData,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+#[cfg(target_os = "windows")]
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+#[cfg(target_os = "windows")]
 use windows_core::PCWSTR;
 
 // ─────────── Безопасная память и постоянное время ───────────
@@ -212,18 +218,31 @@ impl fmt::Debug for SecretString {
     }
 }
 
-// ─────────── CSPRNG (Windows CNG) ───────────
+// ─────────── CSPRNG (Windows CNG / macOS getentropy) ───────────
 
 /// Заполняет буфер криптографически стойкими случайными байтами ОС.
 pub fn random_bytes(out: &mut [u8]) -> Result<(), String> {
     if out.is_empty() {
         return Ok(());
     }
-    let status = unsafe { BCryptGenRandom(None, out, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
-    if status.is_ok() {
+    #[cfg(target_os = "windows")]
+    {
+        let status = unsafe { BCryptGenRandom(None, out, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        if status.is_ok() {
+            Ok(())
+        } else {
+            Err(format!("BCryptGenRandom failed: {:#x}", status.0 as u32))
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for chunk in out.chunks_mut(256) {
+            let rc = unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) };
+            if rc != 0 {
+                return Err("getentropy failed".into());
+            }
+        }
         Ok(())
-    } else {
-        Err(format!("BCryptGenRandom failed: {:#x}", status.0 as u32))
     }
 }
 
@@ -738,9 +757,11 @@ pub fn derive_master_key(
     Ok(SecretKey::from_bytes(key))
 }
 
-// ─────────── AES-256-GCM (Windows CNG, аппаратный AES-NI) ───────────
+// ─────────── AES-256-GCM (Windows CNG / RustCrypto на macOS) ───────────
 
+#[cfg(target_os = "windows")]
 struct AlgHandle(BCRYPT_ALG_HANDLE);
+#[cfg(target_os = "windows")]
 impl Drop for AlgHandle {
     fn drop(&mut self) {
         unsafe {
@@ -749,7 +770,9 @@ impl Drop for AlgHandle {
     }
 }
 
+#[cfg(target_os = "windows")]
 struct KeyHandle(BCRYPT_KEY_HANDLE);
+#[cfg(target_os = "windows")]
 impl Drop for KeyHandle {
     fn drop(&mut self) {
         unsafe {
@@ -758,6 +781,7 @@ impl Drop for KeyHandle {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn open_aes_gcm() -> Result<AlgHandle, String> {
     let mut alg = BCRYPT_ALG_HANDLE::default();
     let st = unsafe {
@@ -788,6 +812,7 @@ fn open_aes_gcm() -> Result<AlgHandle, String> {
 }
 
 /// Шифрование AES-256-GCM с 96-битным nonce, AAD и 128-битным тегом аутентификации.
+#[cfg(target_os = "windows")]
 pub fn aes_256_gcm_encrypt(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -838,6 +863,7 @@ pub fn aes_256_gcm_encrypt(
 }
 
 /// Расшифровка и проверка тега AES-256-GCM. При несовпадении ключа, AAD или любого бита возвращает `Err`.
+#[cfg(target_os = "windows")]
 pub fn aes_256_gcm_decrypt(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -890,7 +916,50 @@ pub fn aes_256_gcm_decrypt(
     Ok(plaintext)
 }
 
-// ─────────── Windows DPAPI (защита ключа для режима ПИН-кода Windows) ───────────
+#[cfg(target_os = "macos")]
+pub fn aes_256_gcm_encrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, [u8; 16]), String> {
+    use aes_gcm::aead::AeadInPlace;
+    use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let mut buf = plaintext.to_vec();
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, &mut buf)
+        .map_err(|_| "AES-256-GCM encryption failed".to_string())?;
+    let mut tag_arr = [0u8; 16];
+    tag_arr.copy_from_slice(&tag);
+    Ok((buf, tag_arr))
+}
+
+#[cfg(target_os = "macos")]
+pub fn aes_256_gcm_decrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+) -> Result<Vec<u8>, String> {
+    use aes_gcm::aead::AeadInPlace;
+    use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce, Tag};
+
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let mut buf = ciphertext.to_vec();
+    if cipher
+        .decrypt_in_place_detached(Nonce::from_slice(nonce), aad, &mut buf, Tag::from_slice(tag))
+        .is_err()
+    {
+        zeroize_vec(&mut buf);
+        return Err("Неверный пароль или повреждённый файл".into());
+    }
+    Ok(buf)
+}
+
+// ─────────── Системная защита ключа (Windows DPAPI / macOS Keychain) ───────────
 
 fn dpapi_entropy(salt: &[u8; 32]) -> [u8; 32] {
     blake2b_256_keyed(b"violet-vlt1-winhello-dpapi-v1", &[salt])
@@ -898,6 +967,7 @@ fn dpapi_entropy(salt: &[u8; 32]) -> [u8; 32] {
 
 /// Шифрует секретный ключ через Windows DPAPI с привязкой к текущей учётной записи пользователя
 /// и дополнительной энтропией приложения.
+#[cfg(target_os = "windows")]
 pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: plaintext.len() as u32,
@@ -931,6 +1001,7 @@ pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String
 }
 
 /// Расшифровывает буфер Windows DPAPI и немедленно затирает временную память ОС перед `LocalFree`.
+#[cfg(target_os = "windows")]
 pub fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: ciphertext.len() as u32,
@@ -961,6 +1032,112 @@ pub fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, Str
         let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut _)));
         Ok(res)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_wrapping_key() -> Result<SecretKey, String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+
+    static CACHE: OnceLock<SecretKey> = OnceLock::new();
+    if let Some(k) = CACHE.get() {
+        return Ok(k.clone());
+    }
+
+    const SERVICE: &str = "dev.violet.browser.vault";
+    const ACCOUNT: &str = "device-wrap-key";
+
+    let decode_hex32 = |s: &str| -> Option<[u8; 32]> {
+        let hex = s.trim();
+        if hex.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(out)
+    };
+    let encode_hex32 = |b: &[u8; 32]| -> String {
+        b.iter().map(|v| format!("{v:02x}")).collect()
+    };
+
+    // 1. Пытаемся прочитать ключ из системной Связки ключей macOS (Keychain)
+    if let Ok(out) = Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-w", "-s", SERVICE, "-a", ACCOUNT])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+        && let Ok(s) = String::from_utf8(out.stdout)
+        && let Some(arr) = decode_hex32(&s)
+    {
+        let k = SecretKey::from_bytes(arr);
+        let _ = CACHE.set(k.clone());
+        return Ok(k);
+    }
+
+    // 2. Fallback-файл (0600) на случай headless CI без разблокированной связки ключей
+    let fallback_path = crate::platform::data_file(".vault_wrap.key");
+    if let Some(p) = fallback_path.as_deref()
+        && let Ok(s) = std::fs::read_to_string(p)
+        && let Some(arr) = decode_hex32(&s)
+    {
+        let k = SecretKey::from_bytes(arr);
+        let _ = CACHE.set(k.clone());
+        return Ok(k);
+    }
+
+    // 3. Генерируем новый 256-битный ключ и сохраняем в Keychain (или 0600 fallback)
+    let raw = random_array::<32>()?;
+    let hex = encode_hex32(&raw);
+    let saved_keychain = Command::new("/usr/bin/security")
+        .args(["add-generic-password", "-U", "-s", SERVICE, "-a", ACCOUNT, "-w", &hex])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success());
+    if !saved_keychain
+        && let Some(p) = fallback_path.as_deref()
+    {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(p, &hex);
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+    }
+    let k = SecretKey::from_bytes(raw);
+    let _ = CACHE.set(k.clone());
+    Ok(k)
+}
+
+#[cfg(target_os = "macos")]
+pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+    let wrap = mac_wrapping_key()?;
+    let nonce = random_array::<12>()?;
+    let (ct, tag) = aes_256_gcm_encrypt(wrap.as_bytes(), &nonce, entropy, plaintext)?;
+    let mut out = Vec::with_capacity(12 + ct.len() + 16);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+#[cfg(target_os = "macos")]
+pub fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+    if ciphertext.len() < 12 + 16 {
+        return Err("Повреждённый защищённый ключ".into());
+    }
+    let wrap = mac_wrapping_key()?;
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&ciphertext[..12]);
+    let ct = &ciphertext[12..ciphertext.len() - 16];
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&ciphertext[ciphertext.len() - 16..]);
+    aes_256_gcm_decrypt(wrap.as_bytes(), &nonce, entropy, ct, &tag)
+        .map_err(|_| "Не удалось расшифровать ключ хранилища через Связку ключей macOS".to_string())
 }
 
 // ─────────── Формат зашифрованного контейнера VLT1 ───────────
@@ -1306,8 +1483,9 @@ pub fn open_with_password(
     Ok((plaintext, master_key, header))
 }
 
-// ─────────── Защищённый буфер обмена Windows ───────────
+// ─────────── Защищённый буфер обмена (Windows Win+V / macOS Concealed NSPasteboard) ───────────
 
+#[cfg(target_os = "windows")]
 fn alloc_global(bytes: &[u8]) -> Result<HGLOBAL, String> {
     unsafe {
         let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| format!("GlobalAlloc: {e}"))?;
@@ -1322,6 +1500,7 @@ fn alloc_global(bytes: &[u8]) -> Result<HGLOBAL, String> {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn set_clipboard_dword_flag(name: &str, value: u32) {
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let fmt = unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) };
@@ -1338,9 +1517,9 @@ fn set_clipboard_dword_flag(name: &str, value: u32) {
     }
 }
 
-/// Копирует секрет в буфер обмена Windows с запретом попадания в историю (Win+V),
-/// облачную синхронизацию и мониторы буфера обмена.
+/// Копирует секрет в буфер обмена ОС с запретом попадания в историю и облачную синхронизацию.
 /// Возвращает BLAKE2b-256 отпечаток скопированного текста (для безопасной автоочистки).
+#[cfg(target_os = "windows")]
 pub fn copy_secret_to_clipboard(secret: &str) -> Result<[u8; 32], String> {
     let fingerprint = blake2b_256(secret.as_bytes());
     let mut wide: Vec<u16> = secret.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1363,7 +1542,6 @@ pub fn copy_secret_to_clipboard(secret: &str) -> Result<[u8; 32], String> {
             let _ = CloseClipboard();
             return Err("Не удалось записать пароль в буфер обмена".into());
         }
-        // Запрещаем Windows 10/11 сохранять секрет в историю Win+V и синхронизировать в облако
         set_clipboard_dword_flag("CanIncludeInClipboardHistory", 0);
         set_clipboard_dword_flag("CanUploadToCloudClipboard", 0);
         set_clipboard_dword_flag("ExcludeClipboardContentFromMonitorProcessing", 0);
@@ -1372,7 +1550,8 @@ pub fn copy_secret_to_clipboard(secret: &str) -> Result<[u8; 32], String> {
     Ok(fingerprint)
 }
 
-/// Очищает буфер обмена Windows ТОЛЬКО если его текущее содержимое совпадает с отпечатком секрета.
+/// Очищает буфер обмена ОС ТОЛЬКО если его текущее содержимое совпадает с отпечатком секрета.
+#[cfg(target_os = "windows")]
 pub fn clear_clipboard_if_matches(expected_fingerprint: &[u8; 32]) -> bool {
     unsafe {
         if OpenClipboard(None).is_err() {
@@ -1384,7 +1563,6 @@ pub fn clear_clipboard_if_matches(expected_fingerprint: &[u8; 32]) -> bool {
             let p = GlobalLock(h) as *const u16;
             if !p.is_null() {
                 let mut len = 0usize;
-                // Защита от переполнения буфера: ограничиваем чтение 64 КИБ символов
                 while len < 65_536 && *p.add(len) != 0 {
                     len += 1;
                 }
@@ -1401,6 +1579,49 @@ pub fn clear_clipboard_if_matches(expected_fingerprint: &[u8; 32]) -> bool {
         }
         let _ = CloseClipboard();
         cleared
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn copy_secret_to_clipboard(secret: &str) -> Result<[u8; 32], String> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    use objc2_foundation::{NSData, NSString};
+
+    let fingerprint = blake2b_256(secret.as_bytes());
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let ns_secret = NSString::from_str(secret);
+    let ok = unsafe { pb.setString_forType(&ns_secret, NSPasteboardTypeString) };
+    if !ok {
+        return Err("Не удалось записать пароль в буфер обмена".into());
+    }
+    // Помечаем секрет как скрытый и временный (стандарт macOS для менеджеров паролей и Universal Clipboard)
+    let empty = NSData::new();
+    let concealed = NSString::from_str("org.nspasteboard.ConcealedType");
+    let transient = NSString::from_str("org.nspasteboard.TransientType");
+    let auto_gen = NSString::from_str("org.nspasteboard.AutoGeneratedType");
+    let _ = pb.setData_forType(Some(&empty), &concealed);
+    let _ = pb.setData_forType(Some(&empty), &transient);
+    let _ = pb.setData_forType(Some(&empty), &auto_gen);
+    Ok(fingerprint)
+}
+
+#[cfg(target_os = "macos")]
+pub fn clear_clipboard_if_matches(expected_fingerprint: &[u8; 32]) -> bool {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+
+    let pb = NSPasteboard::generalPasteboard();
+    let Some(ns_text) = (unsafe { pb.stringForType(NSPasteboardTypeString) }) else {
+        return false;
+    };
+    let mut text = ns_text.to_string();
+    let fp = blake2b_256(text.as_bytes());
+    zeroize_string(&mut text);
+    if ct_eq(&fp, expected_fingerprint) {
+        pb.clearContents();
+        true
+    } else {
+        false
     }
 }
 

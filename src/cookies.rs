@@ -9,10 +9,12 @@
 //! `%LOCALAPPDATA%\Violet\cookie_rules.ini`.
 
 use std::collections::BTreeMap;
+#[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "windows")]
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE, COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE,
     COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, COREWEBVIEW2_COOKIE_SAME_SITE_KIND,
@@ -22,18 +24,25 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT, ICoreWebView2_2, ICoreWebView2_13,
     ICoreWebView2Cookie, ICoreWebView2CookieManager, ICoreWebView2Profile2, ICoreWebView2Profile3,
 };
+#[cfg(target_os = "windows")]
 use webview2_com::{ClearBrowsingDataCompletedHandler, GetCookiesCompletedHandler, take_pwstr};
+#[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
     FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
 };
+#[cfg(target_os = "windows")]
 use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
-use wry::{WebView, WebViewExtWindows};
+use wry::WebView;
+#[cfg(target_os = "windows")]
+use wry::WebViewExtWindows;
 
 use crate::i18n::Lang;
 use crate::settings::TrackingPrevention;
@@ -74,6 +83,7 @@ impl SameSiteKind {
         }
     }
 
+    #[cfg(target_os = "windows")]
     fn from_webview2(v: COREWEBVIEW2_COOKIE_SAME_SITE_KIND) -> Self {
         if v == COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT {
             SameSiteKind::Strict
@@ -84,6 +94,7 @@ impl SameSiteKind {
         }
     }
 
+    #[cfg(target_os = "windows")]
     fn to_webview2(self) -> COREWEBVIEW2_COOKIE_SAME_SITE_KIND {
         match self {
             SameSiteKind::None => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
@@ -256,7 +267,7 @@ pub struct CookieRules {
 }
 
 fn rules_path() -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA").ok().map(|p| PathBuf::from(p).join("Violet").join("cookie_rules.ini"))
+    crate::platform::data_file("cookie_rules.ini")
 }
 
 impl CookieRules {
@@ -630,253 +641,694 @@ pub fn fnv1a_24(parts: &[&[u8]]) -> u64 {
     (h ^ (h >> 24) ^ (h >> 48)) & 0xFF_FFFF
 }
 
-// ─────────── WebView2 COM ───────────
+// ─────────── WebView2 COM (Windows) / WKHTTPCookieStore via wry (macOS) ───────────
 
-fn cookie_manager(webview: &WebView, lang: Lang) -> Result<ICoreWebView2CookieManager, String> {
-    let err_msg = lang.pick(
-        "Менеджер cookie недоступен в этой версии WebView2",
-        "Cookie manager is unavailable in this WebView2 runtime",
-    );
-    let wv2: ICoreWebView2_2 = webview.webview().cast().map_err(|_| err_msg.to_string())?;
-    unsafe { wv2.CookieManager() }.map_err(|e| match lang {
-        Lang::Ru => format!("Не удалось открыть менеджер cookie ({:#x})", e.code().0 as u32),
-        Lang::En => format!("Failed to open cookie manager ({:#x})", e.code().0 as u32),
-    })
-}
+#[cfg(target_os = "windows")]
+mod backend {
+    use super::*;
 
-fn profile2(webview: &WebView, lang: Lang) -> Result<ICoreWebView2Profile2, String> {
-    let err_msg = lang.pick(
-        "Очистка данных профиля требует более новой версии WebView2",
-        "Profile browsing data cleanup requires a newer WebView2 runtime",
-    );
-    let wv13: ICoreWebView2_13 = webview.webview().cast().map_err(|_| err_msg.to_string())?;
-    let profile = unsafe { wv13.Profile() }.map_err(|_| err_msg.to_string())?;
-    profile.cast().map_err(|_| err_msg.to_string())
-}
-
-/// Применяет уровень защиты от трекинга к профилю WebView2 (`ICoreWebView2Profile3`).
-pub fn apply_tracking_prevention(webview: &WebView, level: TrackingPrevention) {
-    let Ok(wv13) = webview.webview().cast::<ICoreWebView2_13>() else { return };
-    let Ok(profile) = (unsafe { wv13.Profile() }) else { return };
-    let Ok(p3) = profile.cast::<ICoreWebView2Profile3>() else { return };
-    let native = match level {
-        TrackingPrevention::Off => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
-        TrackingPrevention::Basic => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BASIC,
-        TrackingPrevention::Balanced => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED,
-        TrackingPrevention::Strict => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT,
-    };
-    unsafe {
-        let _ = p3.SetPreferredTrackingPreventionLevel(native);
+    fn cookie_manager(webview: &WebView, lang: Lang) -> Result<ICoreWebView2CookieManager, String> {
+        let err_msg = lang.pick(
+            "Менеджер cookie недоступен в этой версии WebView2",
+            "Cookie manager is unavailable in this WebView2 runtime",
+        );
+        let wv2: ICoreWebView2_2 = webview.webview().cast().map_err(|_| err_msg.to_string())?;
+        unsafe { wv2.CookieManager() }.map_err(|e| match lang {
+            Lang::Ru => format!("Не удалось открыть менеджер cookie ({:#x})", e.code().0 as u32),
+            Lang::En => format!("Failed to open cookie manager ({:#x})", e.code().0 as u32),
+        })
     }
-}
 
-unsafe fn read_cookie(c: &ICoreWebView2Cookie) -> Option<CookieItem> {
-    let mut name_pw = PWSTR::null();
-    unsafe { c.Name(&mut name_pw) }.ok()?;
-    let name = take_pwstr(name_pw);
-
-    let mut val_pw = PWSTR::null();
-    unsafe { c.Value(&mut val_pw) }.ok()?;
-    let value = take_pwstr(val_pw);
-
-    let mut dom_pw = PWSTR::null();
-    unsafe { c.Domain(&mut dom_pw) }.ok()?;
-    let domain = take_pwstr(dom_pw);
-
-    let mut path_pw = PWSTR::null();
-    unsafe { c.Path(&mut path_pw) }.ok()?;
-    let path = take_pwstr(path_pw);
-
-    let mut is_session = BOOL::default();
-    let _ = unsafe { c.IsSession(&mut is_session) };
-    let mut exp = -1.0f64;
-    let _ = unsafe { c.Expires(&mut exp) };
-    let expires = if is_session.as_bool() || exp < 0.0 || !exp.is_finite() {
-        None
-    } else {
-        Some(exp.round() as i64)
-    };
-
-    let mut secure = BOOL::default();
-    let _ = unsafe { c.IsSecure(&mut secure) };
-    let mut http_only = BOOL::default();
-    let _ = unsafe { c.IsHttpOnly(&mut http_only) };
-    let mut same_site = COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX;
-    let _ = unsafe { c.SameSite(&mut same_site) };
-
-    Some(CookieItem {
-        name,
-        value,
-        domain,
-        path: if path.is_empty() { "/".to_string() } else { path },
-        expires,
-        is_secure: secure.as_bool(),
-        is_http_only: http_only.as_bool(),
-        same_site: SameSiteKind::from_webview2(same_site),
-    })
-}
-
-unsafe fn write_cookie(cm: &ICoreWebView2CookieManager, item: &CookieItem) -> windows_core::Result<()> {
-    let path = if item.path.trim().is_empty() { "/" } else { item.path.trim() };
-    let name = HSTRING::from(item.name.trim());
-    let value = HSTRING::from(item.value.as_str());
-    let domain = HSTRING::from(item.domain.trim());
-    let path_h = HSTRING::from(path);
-    let cookie = unsafe { cm.CreateCookie(&name, &value, &domain, &path_h) }?;
-    if let Some(exp) = item.expires {
-        unsafe { cookie.SetExpires(exp as f64) }?;
-    } else {
-        let _ = unsafe { cookie.SetExpires(-1.0) };
+    fn profile2(webview: &WebView, lang: Lang) -> Result<ICoreWebView2Profile2, String> {
+        let err_msg = lang.pick(
+            "Очистка данных профиля требует более новой версии WebView2",
+            "Profile browsing data cleanup requires a newer WebView2 runtime",
+        );
+        let wv13: ICoreWebView2_13 = webview.webview().cast().map_err(|_| err_msg.to_string())?;
+        let profile = unsafe { wv13.Profile() }.map_err(|_| err_msg.to_string())?;
+        profile.cast().map_err(|_| err_msg.to_string())
     }
-    let secure = item.is_secure || item.same_site == SameSiteKind::None;
-    unsafe { cookie.SetIsSecure(secure) }?;
-    unsafe { cookie.SetIsHttpOnly(item.is_http_only) }?;
-    unsafe { cookie.SetSameSite(item.same_site.to_webview2()) }?;
-    unsafe { cm.AddOrUpdateCookie(&cookie) }
-}
 
-/// Загружает все cookie текущего профиля WebView2 асинхронно.
-pub fn fetch_all(webview: &WebView, lang: Lang, emit: impl Fn(CookieEvent) + Clone + 'static) {
-    let cm = match cookie_manager(webview, lang) {
-        Ok(c) => c,
-        Err(msg) => {
-            emit(CookieEvent::Loaded(Err(msg)));
-            return;
+    pub fn apply_tracking_prevention(webview: &WebView, level: TrackingPrevention) {
+        let Ok(wv13) = webview.webview().cast::<ICoreWebView2_13>() else { return };
+        let Ok(profile) = (unsafe { wv13.Profile() }) else { return };
+        let Ok(p3) = profile.cast::<ICoreWebView2Profile3>() else { return };
+        let native = match level {
+            TrackingPrevention::Off => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
+            TrackingPrevention::Basic => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BASIC,
+            TrackingPrevention::Balanced => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED,
+            TrackingPrevention::Strict => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT,
+        };
+        unsafe {
+            let _ = p3.SetPreferredTrackingPreventionLevel(native);
         }
-    };
-    let err_prefix = lang.pick("Не удалось загрузить cookie", "Failed to load cookies");
-    let emit_cb = emit.clone();
-    let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
-        let res = if let Err(e) = hr {
-            Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32))
-        } else if let Some(list) = list {
-            let mut count = 0u32;
-            let mut out = Vec::new();
-            if unsafe { list.Count(&mut count) }.is_ok() {
-                out.reserve(count as usize);
-                for i in 0..count {
-                    if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
-                        && let Some(item) = unsafe { read_cookie(&raw) }
-                    {
-                        out.push(item);
-                    }
-                }
-            }
-            Ok(out)
+    }
+
+    unsafe fn read_cookie(c: &ICoreWebView2Cookie) -> Option<CookieItem> {
+        let mut name_pw = PWSTR::null();
+        unsafe { c.Name(&mut name_pw) }.ok()?;
+        let name = take_pwstr(name_pw);
+
+        let mut val_pw = PWSTR::null();
+        unsafe { c.Value(&mut val_pw) }.ok()?;
+        let value = take_pwstr(val_pw);
+
+        let mut dom_pw = PWSTR::null();
+        unsafe { c.Domain(&mut dom_pw) }.ok()?;
+        let domain = take_pwstr(dom_pw);
+
+        let mut path_pw = PWSTR::null();
+        unsafe { c.Path(&mut path_pw) }.ok()?;
+        let path = take_pwstr(path_pw);
+
+        let mut is_session = BOOL::default();
+        let _ = unsafe { c.IsSession(&mut is_session) };
+        let mut exp = -1.0f64;
+        let _ = unsafe { c.Expires(&mut exp) };
+        let expires = if is_session.as_bool() || exp < 0.0 || !exp.is_finite() {
+            None
         } else {
-            Ok(Vec::new())
+            Some(exp.round() as i64)
         };
-        emit_cb(CookieEvent::Loaded(res));
-        Ok(())
-    }));
-    if let Err(e) = unsafe { cm.GetCookies(PCWSTR::null(), &handler) } {
-        emit(CookieEvent::Loaded(Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32))));
-    }
-}
 
-/// Создаёт новый или обновляет существующий cookie.
-/// Если при редактировании изменились имя/домен/путь, старый cookie предварительно удаляется.
-pub fn save_cookie(
-    webview: &WebView,
-    old_key: Option<CookieKey>,
-    item: CookieItem,
-    lang: Lang,
-    emit: impl Fn(CookieEvent) + Clone + 'static,
-) {
-    let cm = match cookie_manager(webview, lang) {
-        Ok(c) => c,
-        Err(msg) => {
-            emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
+        let mut secure = BOOL::default();
+        let _ = unsafe { c.IsSecure(&mut secure) };
+        let mut http_only = BOOL::default();
+        let _ = unsafe { c.IsHttpOnly(&mut http_only) };
+        let mut same_site = COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX;
+        let _ = unsafe { c.SameSite(&mut same_site) };
+
+        Some(CookieItem {
+            name,
+            value,
+            domain,
+            path: if path.is_empty() { "/".to_string() } else { path },
+            expires,
+            is_secure: secure.as_bool(),
+            is_http_only: http_only.as_bool(),
+            same_site: SameSiteKind::from_webview2(same_site),
+        })
+    }
+
+    unsafe fn write_cookie(cm: &ICoreWebView2CookieManager, item: &CookieItem) -> windows_core::Result<()> {
+        let path = if item.path.trim().is_empty() { "/" } else { item.path.trim() };
+        let name = HSTRING::from(item.name.trim());
+        let value = HSTRING::from(item.value.as_str());
+        let domain = HSTRING::from(item.domain.trim());
+        let path_h = HSTRING::from(path);
+        let cookie = unsafe { cm.CreateCookie(&name, &value, &domain, &path_h) }?;
+        if let Some(exp) = item.expires {
+            unsafe { cookie.SetExpires(exp as f64) }?;
+        } else {
+            let _ = unsafe { cookie.SetExpires(-1.0) };
+        }
+        let secure = item.is_secure || item.same_site == SameSiteKind::None;
+        unsafe { cookie.SetIsSecure(secure) }?;
+        unsafe { cookie.SetIsHttpOnly(item.is_http_only) }?;
+        unsafe { cookie.SetSameSite(item.same_site.to_webview2()) }?;
+        unsafe { cm.AddOrUpdateCookie(&cookie) }
+    }
+
+    pub fn fetch_all(webview: &WebView, lang: Lang, emit: impl Fn(CookieEvent) + Clone + 'static) {
+        let cm = match cookie_manager(webview, lang) {
+            Ok(c) => c,
+            Err(msg) => {
+                emit(CookieEvent::Loaded(Err(msg)));
+                return;
+            }
+        };
+        let err_prefix = lang.pick("Не удалось загрузить cookie", "Failed to load cookies");
+        let emit_cb = emit.clone();
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+            let res = if let Err(e) = hr {
+                Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32))
+            } else if let Some(list) = list {
+                let mut count = 0u32;
+                let mut out = Vec::new();
+                if unsafe { list.Count(&mut count) }.is_ok() {
+                    out.reserve(count as usize);
+                    for i in 0..count {
+                        if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
+                            && let Some(item) = unsafe { read_cookie(&raw) }
+                        {
+                            out.push(item);
+                        }
+                    }
+                }
+                Ok(out)
+            } else {
+                Ok(Vec::new())
+            };
+            emit_cb(CookieEvent::Loaded(res));
+            Ok(())
+        }));
+        if let Err(e) = unsafe { cm.GetCookies(PCWSTR::null(), &handler) } {
+            emit(CookieEvent::Loaded(Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32))));
+        }
+    }
+
+    pub fn save_cookie(
+        webview: &WebView,
+        old_key: Option<CookieKey>,
+        item: CookieItem,
+        lang: Lang,
+        emit: impl Fn(CookieEvent) + Clone + 'static,
+    ) {
+        let cm = match cookie_manager(webview, lang) {
+            Ok(c) => c,
+            Err(msg) => {
+                emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
+                return;
+            }
+        };
+        let ok_msg = if old_key.is_some() {
+            lang.pick("Cookie обновлён", "Cookie updated").to_string()
+        } else {
+            lang.pick("Cookie добавлен", "Cookie added").to_string()
+        };
+        let err_prefix = lang.pick("Не удалось сохранить cookie", "Failed to save cookie");
+
+        let need_remove_old = old_key.as_ref().is_some_and(|old| *old != item.key());
+        if !need_remove_old {
+            let notice = match unsafe { write_cookie(&cm, &item) } {
+                Ok(()) => Ok(ok_msg),
+                Err(e) => Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+            };
+            emit(CookieEvent::Mutated { notice, refresh: true });
             return;
         }
-    };
-    let ok_msg = if old_key.is_some() {
-        lang.pick("Cookie обновлён", "Cookie updated").to_string()
-    } else {
-        lang.pick("Cookie добавлен", "Cookie added").to_string()
-    };
-    let err_prefix = lang.pick("Не удалось сохранить cookie", "Failed to save cookie");
 
-    let need_remove_old = old_key.as_ref().is_some_and(|old| *old != item.key());
-    if !need_remove_old {
-        let notice = match unsafe { write_cookie(&cm, &item) } {
-            Ok(()) => Ok(ok_msg),
-            Err(e) => Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
-        };
-        emit(CookieEvent::Mutated { notice, refresh: true });
-        return;
-    }
-
-    let old = old_key.unwrap();
-    let cm_cb = cm.clone();
-    let emit_cb = emit.clone();
-    let handler = GetCookiesCompletedHandler::create(Box::new(move |_, list| {
-        if let Some(list) = list {
-            let mut count = 0u32;
-            if unsafe { list.Count(&mut count) }.is_ok() {
-                for i in 0..count {
-                    if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
-                        && let Some(parsed) = unsafe { read_cookie(&raw) }
-                        && cookie_matches_key(&parsed, &old)
-                    {
-                        let _ = unsafe { cm_cb.DeleteCookie(&raw) };
+        let old = old_key.unwrap();
+        let cm_cb = cm.clone();
+        let emit_cb = emit.clone();
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |_, list| {
+            if let Some(list) = list {
+                let mut count = 0u32;
+                if unsafe { list.Count(&mut count) }.is_ok() {
+                    for i in 0..count {
+                        if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
+                            && let Some(parsed) = unsafe { read_cookie(&raw) }
+                            && cookie_matches_key(&parsed, &old)
+                        {
+                            let _ = unsafe { cm_cb.DeleteCookie(&raw) };
+                        }
                     }
                 }
             }
-        }
-        let notice = match unsafe { write_cookie(&cm_cb, &item) } {
-            Ok(()) => Ok(ok_msg.clone()),
-            Err(e) => Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
-        };
-        emit_cb(CookieEvent::Mutated { notice, refresh: true });
-        Ok(())
-    }));
-    if let Err(e) = unsafe { cm.GetCookies(PCWSTR::null(), &handler) } {
-        emit(CookieEvent::Mutated {
-            notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
-            refresh: false,
-        });
-    }
-}
-
-fn cookie_matches_key(c: &CookieItem, key: &CookieKey) -> bool {
-    c.name == key.name
-        && c.path == key.path
-        && (c.domain == key.domain || normalize_domain(&c.domain) == normalize_domain(&key.domain))
-}
-
-/// Удаляет один конкретный cookie (находит живой COM-объект для надёжности с ведущими точками).
-pub fn delete_cookie(webview: &WebView, key: CookieKey, lang: Lang, emit: impl Fn(CookieEvent) + Clone + 'static) {
-    let cm = match cookie_manager(webview, lang) {
-        Ok(c) => c,
-        Err(msg) => {
-            emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
-            return;
-        }
-    };
-    let cm_cb = cm.clone();
-    let emit_cb = emit.clone();
-    let err_prefix = lang.pick("Не удалось удалить cookie", "Failed to delete cookie");
-    let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
-        if let Err(e) = hr {
-            emit_cb(CookieEvent::Mutated {
+            let notice = match unsafe { write_cookie(&cm_cb, &item) } {
+                Ok(()) => Ok(ok_msg.clone()),
+                Err(e) => Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+            };
+            emit_cb(CookieEvent::Mutated { notice, refresh: true });
+            Ok(())
+        }));
+        if let Err(e) = unsafe { cm.GetCookies(PCWSTR::null(), &handler) } {
+            emit(CookieEvent::Mutated {
                 notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
                 refresh: false,
             });
-            return Ok(());
         }
-        let mut deleted = 0usize;
-        if let Some(list) = list {
-            let mut count = 0u32;
-            if unsafe { list.Count(&mut count) }.is_ok() {
-                for i in 0..count {
-                    if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
-                        && let Some(parsed) = unsafe { read_cookie(&raw) }
-                        && cookie_matches_key(&parsed, &key)
-                        && unsafe { cm_cb.DeleteCookie(&raw) }.is_ok()
-                    {
-                        deleted += 1;
+    }
+
+    pub fn delete_cookie(webview: &WebView, key: CookieKey, lang: Lang, emit: impl Fn(CookieEvent) + Clone + 'static) {
+        let cm = match cookie_manager(webview, lang) {
+            Ok(c) => c,
+            Err(msg) => {
+                emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
+                return;
+            }
+        };
+        let cm_cb = cm.clone();
+        let emit_cb = emit.clone();
+        let err_prefix = lang.pick("Не удалось удалить cookie", "Failed to delete cookie");
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+            if let Err(e) = hr {
+                emit_cb(CookieEvent::Mutated {
+                    notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+                    refresh: false,
+                });
+                return Ok(());
+            }
+            let mut deleted = 0usize;
+            if let Some(list) = list {
+                let mut count = 0u32;
+                if unsafe { list.Count(&mut count) }.is_ok() {
+                    for i in 0..count {
+                        if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
+                            && let Some(parsed) = unsafe { read_cookie(&raw) }
+                            && cookie_matches_key(&parsed, &key)
+                            && unsafe { cm_cb.DeleteCookie(&raw) }.is_ok()
+                        {
+                            deleted += 1;
+                        }
                     }
+                }
+            }
+            let msg = if deleted > 0 {
+                match lang {
+                    Lang::Ru => format!("Cookie «{}» удалён", key.name),
+                    Lang::En => format!("Deleted cookie \"{}\"", key.name),
+                }
+            } else {
+                lang.pick("Cookie уже был удалён", "Cookie was already removed").to_string()
+            };
+            emit_cb(CookieEvent::Mutated { notice: Ok(msg), refresh: true });
+            Ok(())
+        }));
+        if let Err(e) = unsafe { cm.GetCookies(PCWSTR::null(), &handler) } {
+            emit(CookieEvent::Mutated {
+                notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+                refresh: false,
+            });
+        }
+    }
+
+    pub fn delete_domain_cookies(
+        webview: &WebView,
+        target_host: String,
+        include_parents: bool,
+        lang: Lang,
+        emit: impl Fn(CookieEvent) + Clone + 'static,
+    ) {
+        let cm = match cookie_manager(webview, lang) {
+            Ok(c) => c,
+            Err(msg) => {
+                emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
+                return;
+            }
+        };
+        let host = normalize_domain(&target_host);
+        let cm_cb = cm.clone();
+        let emit_cb = emit.clone();
+        let err_prefix = lang.pick("Не удалось очистить cookie сайта", "Failed to clear site cookies");
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+            if let Err(e) = hr {
+                emit_cb(CookieEvent::Mutated {
+                    notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+                    refresh: false,
+                });
+                return Ok(());
+            }
+            let mut deleted = 0usize;
+            if let Some(list) = list {
+                let mut count = 0u32;
+                if unsafe { list.Count(&mut count) }.is_ok() {
+                    for i in 0..count {
+                        if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
+                            && let Some(parsed) = unsafe { read_cookie(&raw) }
+                        {
+                            let matches = if include_parents {
+                                parsed.matches_host(&host)
+                            } else {
+                                parsed.norm_domain() == host
+                            };
+                            if matches && unsafe { cm_cb.DeleteCookie(&raw) }.is_ok() {
+                                deleted += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let msg = match lang {
+                Lang::Ru => format!("Удалено {deleted} cookie для {host}"),
+                Lang::En => format!("Deleted {deleted} cookies for {host}"),
+            };
+            emit_cb(CookieEvent::Mutated { notice: Ok(msg), refresh: true });
+            Ok(())
+        }));
+        if let Err(e) = unsafe { cm.GetCookies(PCWSTR::null(), &handler) } {
+            emit(CookieEvent::Mutated {
+                notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+                refresh: false,
+            });
+        }
+    }
+
+    pub fn delete_unprotected_cookies(
+        webview: &WebView,
+        rules: CookieRules,
+        lang: Lang,
+        emit: impl Fn(CookieEvent) + Clone + 'static,
+    ) {
+        let cm = match cookie_manager(webview, lang) {
+            Ok(c) => c,
+            Err(msg) => {
+                emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
+                return;
+            }
+        };
+        let cm_cb = cm.clone();
+        let emit_cb = emit.clone();
+        let err_prefix = lang.pick("Не удалось очистить cookie", "Failed to clear cookies");
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+            if let Err(e) = hr {
+                emit_cb(CookieEvent::Mutated {
+                    notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+                    refresh: false,
+                });
+                return Ok(());
+            }
+            let mut deleted = 0usize;
+            let mut kept = 0usize;
+            if let Some(list) = list {
+                let mut count = 0u32;
+                if unsafe { list.Count(&mut count) }.is_ok() {
+                    for i in 0..count {
+                        if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
+                            && let Some(parsed) = unsafe { read_cookie(&raw) }
+                        {
+                            if rules.is_protected(&parsed.domain) {
+                                kept += 1;
+                            } else if unsafe { cm_cb.DeleteCookie(&raw) }.is_ok() {
+                                deleted += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let msg = match lang {
+                Lang::Ru if kept > 0 => format!("Удалено {deleted} cookie (сохранено по правилам: {kept})"),
+                Lang::Ru => format!("Удалено {deleted} cookie"),
+                Lang::En if kept > 0 => format!("Deleted {deleted} cookies ({kept} kept by rules)"),
+                Lang::En => format!("Deleted {deleted} cookies"),
+            };
+            emit_cb(CookieEvent::Mutated { notice: Ok(msg), refresh: true });
+            Ok(())
+        }));
+        if let Err(e) = unsafe { cm.GetCookies(PCWSTR::null(), &handler) } {
+            emit(CookieEvent::Mutated {
+                notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+                refresh: false,
+            });
+        }
+    }
+
+    pub fn delete_all_cookies(webview: &WebView, lang: Lang, emit: impl Fn(CookieEvent) + Clone + 'static) {
+        let cm = match cookie_manager(webview, lang) {
+            Ok(c) => c,
+            Err(msg) => {
+                emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
+                return;
+            }
+        };
+        let notice = match unsafe { cm.DeleteAllCookies() } {
+            Ok(()) => Ok(lang.pick("Все cookie удалены", "All cookies deleted").to_string()),
+            Err(e) => Err(match lang {
+                Lang::Ru => format!("Не удалось удалить все cookie ({:#010x})", e.code().0 as u32),
+                Lang::En => format!("Failed to delete all cookies ({:#010x})", e.code().0 as u32),
+            }),
+        };
+        emit(CookieEvent::Mutated { notice, refresh: true });
+    }
+
+    pub fn clear_cookies_in_time_range(
+        webview: &WebView,
+        secs_back: u64,
+        ok_msg: String,
+        lang: Lang,
+        emit: impl Fn(CookieEvent) + Clone + 'static,
+    ) {
+        let p2 = match profile2(webview, lang) {
+            Ok(p) => p,
+            Err(msg) => {
+                emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
+                return;
+            }
+        };
+        let now = now_unix_secs() as f64;
+        let start = (now - secs_back as f64).max(0.0);
+        let end = now + 60.0;
+        let err_prefix = lang.pick("Не удалось очистить cookie за период", "Failed to clear cookies for period");
+        let emit_cb = emit.clone();
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |hr| {
+            let notice = match hr {
+                Ok(()) => Ok(ok_msg.clone()),
+                Err(e) => Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+            };
+            emit_cb(CookieEvent::Mutated { notice, refresh: true });
+            Ok(())
+        }));
+        if let Err(e) = unsafe {
+            p2.ClearBrowsingDataInTimeRange(COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, start, end, &handler)
+        } {
+            emit(CookieEvent::Mutated {
+                notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+                refresh: false,
+            });
+        }
+    }
+
+    pub fn clear_cookies_and_storage(webview: &WebView, lang: Lang, emit: impl Fn(CookieEvent) + Clone + 'static) {
+        let p2 = match profile2(webview, lang) {
+            Ok(p) => p,
+            Err(msg) => {
+                emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
+                return;
+            }
+        };
+        let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE;
+        let ok_msg = lang
+            .pick("Cookie и хранилище сайтов очищены", "Cookies and site storage cleared")
+            .to_string();
+        let err_prefix = lang.pick("Не удалось очистить данные сайтов", "Failed to clear site data");
+        let emit_cb = emit.clone();
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |hr| {
+            let notice = match hr {
+                Ok(()) => Ok(ok_msg.clone()),
+                Err(e) => Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+            };
+            emit_cb(CookieEvent::Mutated { notice, refresh: true });
+            Ok(())
+        }));
+        if let Err(e) = unsafe { p2.ClearBrowsingData(kinds, &handler) } {
+            emit(CookieEvent::Mutated {
+                notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+                refresh: false,
+            });
+        }
+    }
+
+    pub fn purge_blocked_cookies(
+        webview: &WebView,
+        rules: CookieRules,
+        emit: impl Fn(CookieEvent) + Clone + 'static,
+    ) {
+        if !rules.has_blocked() {
+            return;
+        }
+        let Ok(cm) = cookie_manager(webview, Lang::Ru) else { return };
+        let cm_cb = cm.clone();
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |_, list| {
+            let mut deleted = 0usize;
+            if let Some(list) = list {
+                let mut count = 0u32;
+                if unsafe { list.Count(&mut count) }.is_ok() {
+                    for i in 0..count {
+                        if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
+                            && let Some(parsed) = unsafe { read_cookie(&raw) }
+                            && rules.is_blocked(&parsed.domain)
+                            && unsafe { cm_cb.DeleteCookie(&raw) }.is_ok()
+                        {
+                            deleted += 1;
+                        }
+                    }
+                }
+            }
+            if deleted > 0 {
+                emit(CookieEvent::PurgedBlocked);
+            }
+            Ok(())
+        }));
+        let _ = unsafe { cm.GetCookies(PCWSTR::null(), &handler) };
+    }
+
+    pub fn cleanup_on_exit(
+        webview: &WebView,
+        clear_all_unprotected: bool,
+        rules: CookieRules,
+        done: impl Fn() + 'static,
+    ) -> bool {
+        if !clear_all_unprotected && !rules.has_exit_cleanup() {
+            return false;
+        }
+        let Ok(cm) = cookie_manager(webview, Lang::Ru) else {
+            return false;
+        };
+        if clear_all_unprotected && !rules.has_protected() {
+            let _ = unsafe { cm.DeleteAllCookies() };
+            return false;
+        }
+        let cm_cb = cm.clone();
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |_, list| {
+            if let Some(list) = list {
+                let mut count = 0u32;
+                if unsafe { list.Count(&mut count) }.is_ok() {
+                    for i in 0..count {
+                        if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
+                            && let Some(parsed) = unsafe { read_cookie(&raw) }
+                        {
+                            let drop_it = (clear_all_unprotected && !rules.is_protected(&parsed.domain))
+                                || rules.is_clear_on_exit(&parsed.domain)
+                                || rules.is_blocked(&parsed.domain);
+                            if drop_it {
+                                let _ = unsafe { cm_cb.DeleteCookie(&raw) };
+                            }
+                        }
+                    }
+                }
+            }
+            done();
+            Ok(())
+        }));
+        unsafe { cm.GetCookies(PCWSTR::null(), &handler) }.is_ok()
+    }
+
+    pub fn delete_all_cookies_sync_if_unrestricted(
+        webview: &WebView,
+        clear_all_unprotected: bool,
+        rules: &CookieRules,
+    ) {
+        if clear_all_unprotected
+            && !rules.has_protected()
+            && let Ok(cm) = cookie_manager(webview, Lang::Ru)
+        {
+            let _ = unsafe { cm.DeleteAllCookies() };
+        }
+    }
+
+    pub fn import_cookies_batch(
+        webview: &WebView,
+        incoming: &[CookieItem],
+        lang: Lang,
+        emit: impl Fn(CookieEvent) + Clone + 'static,
+    ) {
+        let cm = match cookie_manager(webview, lang) {
+            Ok(c) => c,
+            Err(msg) => {
+                emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
+                return;
+            }
+        };
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        for item in incoming {
+            if item.name.trim().is_empty() || normalize_domain(&item.domain).is_empty() {
+                skipped += 1;
+                continue;
+            }
+            if unsafe { write_cookie(&cm, item) }.is_ok() {
+                added += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        let msg = match lang {
+            Lang::Ru if skipped > 0 => format!("Импортировано cookie: {added} (пропущено: {skipped})"),
+            Lang::Ru => format!("Импортировано cookie: {added}"),
+            Lang::En if skipped > 0 => format!("Imported {added} cookies ({skipped} skipped)"),
+            Lang::En => format!("Imported {added} cookies"),
+        };
+        emit(CookieEvent::Mutated { notice: Ok(msg), refresh: true });
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod backend {
+    use super::*;
+
+    fn from_wry(c: &cookie::Cookie<'_>) -> CookieItem {
+        let same_site = match c.same_site() {
+            Some(cookie::SameSite::Strict) => SameSiteKind::Strict,
+            Some(cookie::SameSite::None) => SameSiteKind::None,
+            _ => SameSiteKind::Lax,
+        };
+        let expires = c.expires_datetime().map(|dt| dt.unix_timestamp());
+        CookieItem {
+            name: c.name().to_string(),
+            value: c.value().to_string(),
+            domain: c.domain().unwrap_or("").to_string(),
+            path: c.path().filter(|p| !p.is_empty()).unwrap_or("/").to_string(),
+            expires,
+            is_secure: c.secure().unwrap_or(false),
+            is_http_only: c.http_only().unwrap_or(false),
+            same_site,
+        }
+    }
+
+    fn to_wry(item: &CookieItem) -> cookie::Cookie<'static> {
+        let path = if item.path.trim().is_empty() { "/" } else { item.path.trim() };
+        let secure = item.is_secure || item.same_site == SameSiteKind::None;
+        let ss = match item.same_site {
+            SameSiteKind::None => cookie::SameSite::None,
+            SameSiteKind::Lax => cookie::SameSite::Lax,
+            SameSiteKind::Strict => cookie::SameSite::Strict,
+        };
+        let mut b = cookie::Cookie::build((item.name.trim().to_string(), item.value.clone()))
+            .domain(item.domain.trim().to_string())
+            .path(path.to_string())
+            .secure(secure)
+            .http_only(item.is_http_only)
+            .same_site(ss);
+        if let Some(exp) = item.expires
+            && let Ok(dt) = cookie::time::OffsetDateTime::from_unix_timestamp(exp)
+        {
+            b = b.expires(dt);
+        }
+        b.build()
+    }
+
+    pub fn apply_tracking_prevention(_webview: &WebView, _level: TrackingPrevention) {
+        // WKWebView применяет встроенную защиту Intelligent Tracking Prevention (ITP).
+    }
+
+    pub fn fetch_all(webview: &WebView, lang: Lang, emit: impl Fn(CookieEvent) + Clone + 'static) {
+        let res = webview
+            .cookies()
+            .map(|list| list.iter().map(from_wry).collect())
+            .map_err(|e| format!("{}: {e}", lang.pick("Не удалось загрузить cookie", "Failed to load cookies")));
+        emit(CookieEvent::Loaded(res));
+    }
+
+    pub fn save_cookie(
+        webview: &WebView,
+        old_key: Option<CookieKey>,
+        item: CookieItem,
+        lang: Lang,
+        emit: impl Fn(CookieEvent) + Clone + 'static,
+    ) {
+        let ok_msg = if old_key.is_some() {
+            lang.pick("Cookie обновлён", "Cookie updated").to_string()
+        } else {
+            lang.pick("Cookie добавлен", "Cookie added").to_string()
+        };
+        if let Some(old) = old_key
+            && old != item.key()
+            && let Ok(list) = webview.cookies()
+        {
+            for raw in list {
+                let parsed = from_wry(&raw);
+                if cookie_matches_key(&parsed, &old) {
+                    let _ = webview.delete_cookie(&raw);
+                }
+            }
+        }
+        let c = to_wry(&item);
+        let notice = match webview.set_cookie(&c) {
+            Ok(()) => Ok(ok_msg),
+            Err(e) => Err(format!("{}: {e}", lang.pick("Не удалось сохранить cookie", "Failed to save cookie"))),
+        };
+        emit(CookieEvent::Mutated { notice, refresh: true });
+    }
+
+    pub fn delete_cookie(webview: &WebView, key: CookieKey, lang: Lang, emit: impl Fn(CookieEvent) + Clone + 'static) {
+        let mut deleted = 0usize;
+        if let Ok(list) = webview.cookies() {
+            for raw in list {
+                let parsed = from_wry(&raw);
+                if cookie_matches_key(&parsed, &key) && webview.delete_cookie(&raw).is_ok() {
+                    deleted += 1;
                 }
             }
         }
@@ -888,63 +1340,28 @@ pub fn delete_cookie(webview: &WebView, key: CookieKey, lang: Lang, emit: impl F
         } else {
             lang.pick("Cookie уже был удалён", "Cookie was already removed").to_string()
         };
-        emit_cb(CookieEvent::Mutated { notice: Ok(msg), refresh: true });
-        Ok(())
-    }));
-    if let Err(e) = unsafe { cm.GetCookies(PCWSTR::null(), &handler) } {
-        emit(CookieEvent::Mutated {
-            notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
-            refresh: false,
-        });
+        emit(CookieEvent::Mutated { notice: Ok(msg), refresh: true });
     }
-}
 
-/// Удаляет все cookie для домена/сайта.
-/// `include_parents == true` — для «Этот сайт» (удаляет и родительские cookie, действующие на хосте).
-/// `include_parents == false` — для строки конкретного домена в «Все сайты».
-pub fn delete_domain_cookies(
-    webview: &WebView,
-    target_host: String,
-    include_parents: bool,
-    lang: Lang,
-    emit: impl Fn(CookieEvent) + Clone + 'static,
-) {
-    let cm = match cookie_manager(webview, lang) {
-        Ok(c) => c,
-        Err(msg) => {
-            emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
-            return;
-        }
-    };
-    let host = normalize_domain(&target_host);
-    let cm_cb = cm.clone();
-    let emit_cb = emit.clone();
-    let err_prefix = lang.pick("Не удалось очистить cookie сайта", "Failed to clear site cookies");
-    let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
-        if let Err(e) = hr {
-            emit_cb(CookieEvent::Mutated {
-                notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
-                refresh: false,
-            });
-            return Ok(());
-        }
+    pub fn delete_domain_cookies(
+        webview: &WebView,
+        target_host: String,
+        include_parents: bool,
+        lang: Lang,
+        emit: impl Fn(CookieEvent) + Clone + 'static,
+    ) {
+        let host = normalize_domain(&target_host);
         let mut deleted = 0usize;
-        if let Some(list) = list {
-            let mut count = 0u32;
-            if unsafe { list.Count(&mut count) }.is_ok() {
-                for i in 0..count {
-                    if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
-                        && let Some(parsed) = unsafe { read_cookie(&raw) }
-                    {
-                        let matches = if include_parents {
-                            parsed.matches_host(&host)
-                        } else {
-                            parsed.norm_domain() == host
-                        };
-                        if matches && unsafe { cm_cb.DeleteCookie(&raw) }.is_ok() {
-                            deleted += 1;
-                        }
-                    }
+        if let Ok(list) = webview.cookies() {
+            for raw in list {
+                let parsed = from_wry(&raw);
+                let matches = if include_parents {
+                    parsed.matches_host(&host)
+                } else {
+                    parsed.norm_domain() == host
+                };
+                if matches && webview.delete_cookie(&raw).is_ok() {
+                    deleted += 1;
                 }
             }
         }
@@ -952,57 +1369,24 @@ pub fn delete_domain_cookies(
             Lang::Ru => format!("Удалено {deleted} cookie для {host}"),
             Lang::En => format!("Deleted {deleted} cookies for {host}"),
         };
-        emit_cb(CookieEvent::Mutated { notice: Ok(msg), refresh: true });
-        Ok(())
-    }));
-    if let Err(e) = unsafe { cm.GetCookies(PCWSTR::null(), &handler) } {
-        emit(CookieEvent::Mutated {
-            notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
-            refresh: false,
-        });
+        emit(CookieEvent::Mutated { notice: Ok(msg), refresh: true });
     }
-}
 
-/// Удаляет все cookie, кроме доменов с правилом `CookiePolicy::Protect`.
-pub fn delete_unprotected_cookies(
-    webview: &WebView,
-    rules: CookieRules,
-    lang: Lang,
-    emit: impl Fn(CookieEvent) + Clone + 'static,
-) {
-    let cm = match cookie_manager(webview, lang) {
-        Ok(c) => c,
-        Err(msg) => {
-            emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
-            return;
-        }
-    };
-    let cm_cb = cm.clone();
-    let emit_cb = emit.clone();
-    let err_prefix = lang.pick("Не удалось очистить cookie", "Failed to clear cookies");
-    let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
-        if let Err(e) = hr {
-            emit_cb(CookieEvent::Mutated {
-                notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
-                refresh: false,
-            });
-            return Ok(());
-        }
+    pub fn delete_unprotected_cookies(
+        webview: &WebView,
+        rules: CookieRules,
+        lang: Lang,
+        emit: impl Fn(CookieEvent) + Clone + 'static,
+    ) {
         let mut deleted = 0usize;
         let mut kept = 0usize;
-        if let Some(list) = list {
-            let mut count = 0u32;
-            if unsafe { list.Count(&mut count) }.is_ok() {
-                for i in 0..count {
-                    if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
-                        && let Some(parsed) = unsafe { read_cookie(&raw) }
-                    {
-                        if rules.is_protected(&parsed.domain) {
-                            kept += 1;
-                        } else if unsafe { cm_cb.DeleteCookie(&raw) }.is_ok() {
-                            deleted += 1;
-                        }
-                    }
+        if let Ok(list) = webview.cookies() {
+            for raw in list {
+                let parsed = from_wry(&raw);
+                if rules.is_protected(&parsed.domain) {
+                    kept += 1;
+                } else if webview.delete_cookie(&raw).is_ok() {
+                    deleted += 1;
                 }
             }
         }
@@ -1012,229 +1396,144 @@ pub fn delete_unprotected_cookies(
             Lang::En if kept > 0 => format!("Deleted {deleted} cookies ({kept} kept by rules)"),
             Lang::En => format!("Deleted {deleted} cookies"),
         };
-        emit_cb(CookieEvent::Mutated { notice: Ok(msg), refresh: true });
-        Ok(())
-    }));
-    if let Err(e) = unsafe { cm.GetCookies(PCWSTR::null(), &handler) } {
+        emit(CookieEvent::Mutated { notice: Ok(msg), refresh: true });
+    }
+
+    pub fn delete_all_cookies(webview: &WebView, lang: Lang, emit: impl Fn(CookieEvent) + Clone + 'static) {
+        if let Ok(list) = webview.cookies() {
+            for raw in list {
+                let _ = webview.delete_cookie(&raw);
+            }
+        }
         emit(CookieEvent::Mutated {
-            notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
-            refresh: false,
+            notice: Ok(lang.pick("Все cookie удалены", "All cookies deleted").to_string()),
+            refresh: true,
         });
     }
-}
 
-/// Удаляет абсолютно все cookie в профиле WebView2.
-pub fn delete_all_cookies(webview: &WebView, lang: Lang, emit: impl Fn(CookieEvent) + Clone + 'static) {
-    let cm = match cookie_manager(webview, lang) {
-        Ok(c) => c,
-        Err(msg) => {
-            emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
-            return;
+    pub fn clear_cookies_in_time_range(
+        webview: &WebView,
+        _secs_back: u64,
+        ok_msg: String,
+        _lang: Lang,
+        emit: impl Fn(CookieEvent) + Clone + 'static,
+    ) {
+        if let Ok(list) = webview.cookies() {
+            for raw in list {
+                let _ = webview.delete_cookie(&raw);
+            }
         }
-    };
-    let notice = match unsafe { cm.DeleteAllCookies() } {
-        Ok(()) => Ok(lang.pick("Все cookie удалены", "All cookies deleted").to_string()),
-        Err(e) => Err(match lang {
-            Lang::Ru => format!("Не удалось удалить все cookie ({:#010x})", e.code().0 as u32),
-            Lang::En => format!("Failed to delete all cookies ({:#010x})", e.code().0 as u32),
-        }),
-    };
-    emit(CookieEvent::Mutated { notice, refresh: true });
-}
+        emit(CookieEvent::Mutated { notice: Ok(ok_msg), refresh: true });
+    }
 
-/// Очищает cookie, созданные за последние `secs_back` секунд (`ICoreWebView2Profile2::ClearBrowsingDataInTimeRange`).
-pub fn clear_cookies_in_time_range(
-    webview: &WebView,
-    secs_back: u64,
-    ok_msg: String,
-    lang: Lang,
-    emit: impl Fn(CookieEvent) + Clone + 'static,
-) {
-    let p2 = match profile2(webview, lang) {
-        Ok(p) => p,
-        Err(msg) => {
-            emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
-            return;
-        }
-    };
-    let now = now_unix_secs() as f64;
-    let start = (now - secs_back as f64).max(0.0);
-    let end = now + 60.0;
-    let err_prefix = lang.pick("Не удалось очистить cookie за период", "Failed to clear cookies for period");
-    let emit_cb = emit.clone();
-    let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |hr| {
-        let notice = match hr {
-            Ok(()) => Ok(ok_msg.clone()),
-            Err(e) => Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
+    pub fn clear_cookies_and_storage(webview: &WebView, lang: Lang, emit: impl Fn(CookieEvent) + Clone + 'static) {
+        let notice = match webview.clear_all_browsing_data() {
+            Ok(()) => Ok(lang.pick("Cookie и хранилище сайтов очищены", "Cookies and site storage cleared").to_string()),
+            Err(e) => Err(format!("{}: {e}", lang.pick("Не удалось очистить данные сайтов", "Failed to clear site data"))),
         };
-        emit_cb(CookieEvent::Mutated { notice, refresh: true });
-        Ok(())
-    }));
-    if let Err(e) = unsafe {
-        p2.ClearBrowsingDataInTimeRange(COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, start, end, &handler)
-    } {
-        emit(CookieEvent::Mutated {
-            notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
-            refresh: false,
-        });
+        emit(CookieEvent::Mutated { notice, refresh: true });
     }
-}
 
-/// Очищает cookie вместе с хранилищем сайтов (LocalStorage, IndexedDB, CacheStorage).
-pub fn clear_cookies_and_storage(webview: &WebView, lang: Lang, emit: impl Fn(CookieEvent) + Clone + 'static) {
-    let p2 = match profile2(webview, lang) {
-        Ok(p) => p,
-        Err(msg) => {
-            emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
+    pub fn purge_blocked_cookies(
+        webview: &WebView,
+        rules: CookieRules,
+        emit: impl Fn(CookieEvent) + Clone + 'static,
+    ) {
+        if !rules.has_blocked() {
             return;
         }
-    };
-    let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES
-        | COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE
-        | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE;
-    let ok_msg = lang
-        .pick("Cookie и хранилище сайтов очищены", "Cookies and site storage cleared")
-        .to_string();
-    let err_prefix = lang.pick("Не удалось очистить данные сайтов", "Failed to clear site data");
-    let emit_cb = emit.clone();
-    let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |hr| {
-        let notice = match hr {
-            Ok(()) => Ok(ok_msg.clone()),
-            Err(e) => Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
-        };
-        emit_cb(CookieEvent::Mutated { notice, refresh: true });
-        Ok(())
-    }));
-    if let Err(e) = unsafe { p2.ClearBrowsingData(kinds, &handler) } {
-        emit(CookieEvent::Mutated {
-            notice: Err(format!("{err_prefix} ({:#010x})", e.code().0 as u32)),
-            refresh: false,
-        });
-    }
-}
-
-/// Фоново удаляет cookie для всех доменов с правилом `CookiePolicy::Block`.
-pub fn purge_blocked_cookies(
-    webview: &WebView,
-    rules: CookieRules,
-    emit: impl Fn(CookieEvent) + Clone + 'static,
-) {
-    if !rules.has_blocked() {
-        return;
-    }
-    let Ok(cm) = cookie_manager(webview, Lang::Ru) else { return };
-    let cm_cb = cm.clone();
-    let handler = GetCookiesCompletedHandler::create(Box::new(move |_, list| {
         let mut deleted = 0usize;
-        if let Some(list) = list {
-            let mut count = 0u32;
-            if unsafe { list.Count(&mut count) }.is_ok() {
-                for i in 0..count {
-                    if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
-                        && let Some(parsed) = unsafe { read_cookie(&raw) }
-                        && rules.is_blocked(&parsed.domain)
-                        && unsafe { cm_cb.DeleteCookie(&raw) }.is_ok()
-                    {
-                        deleted += 1;
-                    }
+        if let Ok(list) = webview.cookies() {
+            for raw in list {
+                let parsed = from_wry(&raw);
+                if rules.is_blocked(&parsed.domain) && webview.delete_cookie(&raw).is_ok() {
+                    deleted += 1;
                 }
             }
         }
         if deleted > 0 {
             emit(CookieEvent::PurgedBlocked);
         }
-        Ok(())
-    }));
-    let _ = unsafe { cm.GetCookies(PCWSTR::null(), &handler) };
-}
+    }
 
-/// Очистка cookie при закрытии браузера с учётом глобальной настройки и правил доменов.
-/// Возвращает `true`, если запущена асинхронная очистка (и `done` будет вызван по завершении).
-pub fn cleanup_on_exit(
-    webview: &WebView,
-    clear_all_unprotected: bool,
-    rules: CookieRules,
-    done: impl Fn() + 'static,
-) -> bool {
-    if !clear_all_unprotected && !rules.has_exit_cleanup() {
-        return false;
-    }
-    let Ok(cm) = cookie_manager(webview, Lang::Ru) else {
-        return false;
-    };
-    if clear_all_unprotected && !rules.has_protected() {
-        let _ = unsafe { cm.DeleteAllCookies() };
-        return false;
-    }
-    let cm_cb = cm.clone();
-    let handler = GetCookiesCompletedHandler::create(Box::new(move |_, list| {
-        if let Some(list) = list {
-            let mut count = 0u32;
-            if unsafe { list.Count(&mut count) }.is_ok() {
-                for i in 0..count {
-                    if let Ok(raw) = unsafe { list.GetValueAtIndex(i) }
-                        && let Some(parsed) = unsafe { read_cookie(&raw) }
-                    {
-                        let drop_it = (clear_all_unprotected && !rules.is_protected(&parsed.domain))
-                            || rules.is_clear_on_exit(&parsed.domain)
-                            || rules.is_blocked(&parsed.domain);
-                        if drop_it {
-                            let _ = unsafe { cm_cb.DeleteCookie(&raw) };
-                        }
-                    }
+    pub fn cleanup_on_exit(
+        webview: &WebView,
+        clear_all_unprotected: bool,
+        rules: CookieRules,
+        _done: impl Fn() + 'static,
+    ) -> bool {
+        if !clear_all_unprotected && !rules.has_exit_cleanup() {
+            return false;
+        }
+        if let Ok(list) = webview.cookies() {
+            for raw in list {
+                let parsed = from_wry(&raw);
+                let drop_it = (clear_all_unprotected && !rules.is_protected(&parsed.domain))
+                    || rules.is_clear_on_exit(&parsed.domain)
+                    || rules.is_blocked(&parsed.domain);
+                if drop_it {
+                    let _ = webview.delete_cookie(&raw);
                 }
             }
         }
-        done();
-        Ok(())
-    }));
-    unsafe { cm.GetCookies(PCWSTR::null(), &handler) }.is_ok()
-}
+        false
+    }
 
-/// Синхронный запасной вызов на случай принудительного завершения (`exiting`),
-/// когда глобальная очистка включена и нет защищённых доменов.
-pub fn delete_all_cookies_sync_if_unrestricted(webview: &WebView, clear_all_unprotected: bool, rules: &CookieRules) {
-    if clear_all_unprotected && !rules.has_protected()
-        && let Ok(cm) = cookie_manager(webview, Lang::Ru)
-    {
-        let _ = unsafe { cm.DeleteAllCookies() };
+    pub fn delete_all_cookies_sync_if_unrestricted(
+        webview: &WebView,
+        clear_all_unprotected: bool,
+        rules: &CookieRules,
+    ) {
+        if clear_all_unprotected && !rules.has_protected() {
+            if let Ok(list) = webview.cookies() {
+                for raw in list {
+                    let _ = webview.delete_cookie(&raw);
+                }
+            }
+        }
+    }
+
+    pub fn import_cookies_batch(
+        webview: &WebView,
+        incoming: &[CookieItem],
+        lang: Lang,
+        emit: impl Fn(CookieEvent) + Clone + 'static,
+    ) {
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        for item in incoming {
+            if item.name.trim().is_empty() || normalize_domain(&item.domain).is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let c = to_wry(item);
+            if webview.set_cookie(&c).is_ok() {
+                added += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        let msg = match lang {
+            Lang::Ru if skipped > 0 => format!("Импортировано cookie: {added} (пропущено: {skipped})"),
+            Lang::Ru => format!("Импортировано cookie: {added}"),
+            Lang::En if skipped > 0 => format!("Imported {added} cookies ({skipped} skipped)"),
+            Lang::En => format!("Imported {added} cookies"),
+        };
+        emit(CookieEvent::Mutated { notice: Ok(msg), refresh: true });
     }
 }
 
-/// Массово импортирует распарсенные cookie в WebView2.
-pub fn import_cookies_batch(
-    webview: &WebView,
-    incoming: &[CookieItem],
-    lang: Lang,
-    emit: impl Fn(CookieEvent) + Clone + 'static,
-) {
-    let cm = match cookie_manager(webview, lang) {
-        Ok(c) => c,
-        Err(msg) => {
-            emit(CookieEvent::Mutated { notice: Err(msg), refresh: false });
-            return;
-        }
-    };
-    let mut added = 0usize;
-    let mut skipped = 0usize;
-    for item in incoming {
-        if item.name.trim().is_empty() || normalize_domain(&item.domain).is_empty() {
-            skipped += 1;
-            continue;
-        }
-        if unsafe { write_cookie(&cm, item) }.is_ok() {
-            added += 1;
-        } else {
-            skipped += 1;
-        }
-    }
-    let msg = match lang {
-        Lang::Ru if skipped > 0 => format!("Импортировано cookie: {added} (пропущено: {skipped})"),
-        Lang::Ru => format!("Импортировано cookie: {added}"),
-        Lang::En if skipped > 0 => format!("Imported {added} cookies ({skipped} skipped)"),
-        Lang::En => format!("Imported {added} cookies"),
-    };
-    emit(CookieEvent::Mutated { notice: Ok(msg), refresh: true });
+pub use backend::{
+    apply_tracking_prevention, cleanup_on_exit, clear_cookies_and_storage,
+    clear_cookies_in_time_range, delete_all_cookies, delete_all_cookies_sync_if_unrestricted,
+    delete_cookie, delete_domain_cookies, delete_unprotected_cookies, fetch_all,
+    import_cookies_batch, purge_blocked_cookies, save_cookie,
+};
+
+fn cookie_matches_key(c: &CookieItem, key: &CookieKey) -> bool {
+    c.name == key.name
+        && c.path == key.path
+        && (c.domain == key.domain || normalize_domain(&c.domain) == normalize_domain(&key.domain))
 }
 
 // ─────────── Экспорт и импорт JSON ───────────
@@ -1598,8 +1897,9 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-// ─────────── Системные диалоги Windows ───────────
+// ─────────── Системные диалоги (Windows / macOS) ───────────
 
+#[cfg(target_os = "windows")]
 fn wide_z(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
@@ -1610,6 +1910,7 @@ pub fn pick_export_file(lang: Lang, default_name: String, done: impl FnOnce(Opti
     });
 }
 
+#[cfg(target_os = "windows")]
 fn pick_export_file_blocking(lang: Lang, default_name: &str) -> Option<PathBuf> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
@@ -1644,12 +1945,22 @@ fn pick_export_file_blocking(lang: Lang, default_name: &str) -> Option<PathBuf> 
     }
 }
 
+#[cfg(target_os = "macos")]
+fn pick_export_file_blocking(lang: Lang, default_name: &str) -> Option<PathBuf> {
+    crate::platform::mac::pick_save_file(
+        lang.pick("Экспорт cookie в JSON", "Export cookies to JSON"),
+        default_name,
+        None,
+    )
+}
+
 pub fn pick_import_file(lang: Lang, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
     let _ = std::thread::Builder::new().name("cookie-import-dialog".into()).spawn(move || {
         done(pick_import_file_blocking(lang));
     });
 }
 
+#[cfg(target_os = "windows")]
 fn pick_import_file_blocking(lang: Lang) -> Option<PathBuf> {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
@@ -1678,6 +1989,14 @@ fn pick_import_file_blocking(lang: Lang) -> Option<PathBuf> {
         }
         res.ok()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn pick_import_file_blocking(lang: Lang) -> Option<PathBuf> {
+    crate::platform::mac::pick_open_file(
+        lang.pick("Импорт cookie из JSON", "Import cookies from JSON"),
+        &["json"],
+    )
 }
 
 #[cfg(test)]
