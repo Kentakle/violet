@@ -900,7 +900,7 @@ pub fn js_bindings_json(bindings: &HotkeyBindings) -> String {
     let mut out = String::from("[");
     let mut first = true;
     for action in Action::ALL {
-        for combo in bindings.get(action) {
+        for combo in bindings.combos(action) {
             let Some(info) = KEYS.iter().find(|k| k.code == combo.code) else {
                 continue;
             };

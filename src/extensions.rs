@@ -46,7 +46,9 @@ use wry::WebView;
 use wry::WebViewExtWindows;
 
 use crate::ext_store::{self, StoreKind, UnpackedExt};
-use crate::i18n::{self, Lang};
+#[cfg(target_os = "windows")]
+use crate::i18n;
+use crate::i18n::Lang;
 
 #[cfg(target_os = "windows")]
 static DL_SEQ: AtomicU64 = AtomicU64::new(1);

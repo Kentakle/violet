@@ -472,7 +472,9 @@ mod imp {
     }
 }
 
-pub use imp::{Shot, capture, capture_webview_preview, decode_image_bgra};
+#[cfg(target_os = "windows")]
+pub use imp::capture;
+pub use imp::{Shot, capture_webview_preview, decode_image_bgra};
 
 #[cfg(test)]
 mod tests {

@@ -637,6 +637,7 @@ fn validate_pe_executable(path: &Path, lang: Lang) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn is_valid_macho_magic(magic: [u8; 4]) -> bool {
     matches!(
         magic,
@@ -1549,24 +1550,25 @@ fn http_download_stream(
         60_000,
         false,
         cancel,
-        |meta| {
+        &mut total,
+        |total, meta| {
             if meta.status != 200 {
                 return Err(http_status_error(meta.status, HttpKind::Asset, lang));
             }
             if let Some(cl) = meta.content_length
                 && cl > 0
             {
-                total = cl;
+                *total = cl;
             }
-            if total as usize > max_bytes {
+            if *total as usize > max_bytes {
                 return Err(lang
                     .pick("Файл обновления превышает допустимый размер", "Update file exceeds maximum allowed size")
                     .into());
             }
-            on_progress(0, total);
+            on_progress(0, *total);
             Ok(())
         },
-        |chunk| {
+        |total, chunk| {
             downloaded = downloaded.saturating_add(chunk.len() as u64);
             if downloaded as usize > max_bytes {
                 return Err(lang
@@ -1580,7 +1582,7 @@ fn http_download_stream(
             {
                 last_report_bytes = downloaded;
                 last_report_at = now;
-                on_progress(downloaded, total.max(downloaded));
+                on_progress(downloaded, (*total).max(downloaded));
             }
             Ok(())
         },

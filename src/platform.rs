@@ -300,7 +300,7 @@ end run
         pub content_type: Option<String>,
     }
 
-    pub fn http_download_stream(
+    pub fn http_download_stream<S>(
         url: &str,
         user_agent: &str,
         headers: &[(&str, &str)],
@@ -308,8 +308,9 @@ end run
         timeout_ms: u64,
         allow_https_to_http: bool,
         cancel: &AtomicBool,
-        on_meta: impl FnOnce(&StreamMeta) -> Result<(), String>,
-        mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+        state: &mut S,
+        on_meta: impl FnOnce(&mut S, &StreamMeta) -> Result<(), String>,
+        mut on_chunk: impl FnMut(&mut S, &[u8]) -> Result<(), String>,
     ) -> Result<u64, StreamErr> {
         if cancel.load(Ordering::Relaxed) {
             return Err(StreamErr::Cancelled);
@@ -326,7 +327,7 @@ end run
             content_disposition: resp.header("Content-Disposition").map(str::to_string),
             content_type: resp.header("Content-Type").map(str::to_string),
         };
-        on_meta(&meta).map_err(StreamErr::Message)?;
+        on_meta(state, &meta).map_err(StreamErr::Message)?;
 
         let mut reader = resp.into_reader();
         let mut buf = vec![0u8; 64 * 1024];
@@ -343,7 +344,7 @@ end run
             if total as usize > max_bytes {
                 return Err(StreamErr::Message("Download exceeds maximum allowed size".into()));
             }
-            on_chunk(&buf[..n]).map_err(StreamErr::Message)?;
+            on_chunk(state, &buf[..n]).map_err(StreamErr::Message)?;
         }
         Ok(total)
     }

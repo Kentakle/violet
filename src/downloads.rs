@@ -14,7 +14,6 @@
 
 #[cfg(target_os = "windows")]
 use std::cell::RefCell;
-#[cfg(target_os = "windows")]
 use std::collections::HashMap;
 #[cfg(target_os = "windows")]
 use std::ffi::c_void;
@@ -114,7 +113,9 @@ use wry::WebViewExtWindows;
 #[cfg(target_os = "windows")]
 use crate::extensions;
 use crate::extensions::ExtEvent;
-use crate::history::{now_unix_secs, site_key_for_url, unix_to_datetime_with_offset, unix_to_local_datetime};
+#[cfg(test)]
+use crate::history::unix_to_datetime_with_offset;
+use crate::history::{now_unix_secs, site_key_for_url, unix_to_local_datetime};
 #[cfg(target_os = "windows")]
 use crate::i18n;
 use crate::i18n::Lang;
@@ -1752,9 +1753,9 @@ mod win_webview {
     pub fn cancel_all_pending_deferrals() {}
 }
 
-pub use win_webview::{
-    apply_default_download_folder, cancel_all_pending_deferrals, complete_ask_save, hook_downloads,
-};
+#[cfg(target_os = "windows")]
+pub use win_webview::hook_downloads;
+pub use win_webview::{apply_default_download_folder, cancel_all_pending_deferrals, complete_ask_save};
 use win_webview::{
     cancel_webview_op, drop_all_webview_ops, drop_webview_op, pause_webview_op, resume_webview_op,
 };
@@ -2175,9 +2176,9 @@ fn query_header_string(req: *mut c_void, query: u32) -> Option<String> {
 fn run_direct_download(
     id: u64,
     url: &str,
-    mut target_path: PathBuf,
+    target_path: PathBuf,
     part_path: PathBuf,
-    mut resume_from: u64,
+    resume_from: u64,
     pause_flag: &AtomicBool,
     cancel_flag: &AtomicBool,
     lang: Lang,
@@ -2211,12 +2212,26 @@ fn run_direct_download(
         headers.push(("Range", rh.as_str()));
     }
 
-    let mut total_bytes: Option<u64> = None;
-    let mut file_opt: Option<File> = None;
-    let mut downloaded = resume_from;
-    let mut last_report = Instant::now();
-    let mut paused_hit = false;
-    let mut retry_from_zero = false;
+    struct DlStreamState {
+        resume_from: u64,
+        target_path: PathBuf,
+        total_bytes: Option<u64>,
+        file_opt: Option<File>,
+        downloaded: u64,
+        last_report: Instant,
+        paused_hit: bool,
+        retry_from_zero: bool,
+    }
+    let mut st = DlStreamState {
+        resume_from,
+        target_path,
+        total_bytes: None,
+        file_opt: None,
+        downloaded: resume_from,
+        last_report: Instant::now(),
+        paused_hit: false,
+        retry_from_zero: false,
+    };
 
     let stream_res = crate::platform::mac::http_download_stream(
         url,
@@ -2226,9 +2241,10 @@ fn run_direct_download(
         45_000,
         true,
         cancel_flag,
-        |meta| {
-            if meta.status == 416 && resume_from > 0 {
-                retry_from_zero = true;
+        &mut st,
+        |st, meta| {
+            if meta.status == 416 && st.resume_from > 0 {
+                st.retry_from_zero = true;
                 return Err("__RETRY_ZERO__".into());
             }
             if !(200..300).contains(&meta.status) {
@@ -2244,40 +2260,40 @@ fn run_direct_download(
                 });
             }
             if meta.status != 206 {
-                resume_from = 0;
-                downloaded = 0;
+                st.resume_from = 0;
+                st.downloaded = 0;
             }
-            total_bytes = meta.content_length.filter(|&n| n > 0).map(|c| c.saturating_add(resume_from));
+            st.total_bytes = meta.content_length.filter(|&n| n > 0).map(|c| c.saturating_add(st.resume_from));
             let mime = meta
                 .content_type
                 .as_deref()
                 .map(|s| s.split(';').next().unwrap_or("").trim().to_string())
                 .unwrap_or_default();
-            if resume_from == 0
+            if st.resume_from == 0
                 && let Some(cd) = meta.content_disposition.as_deref()
                 && let Some(cd_name) = parse_content_disposition_filename(cd)
-                && let Some(parent) = target_path.parent()
+                && let Some(parent) = st.target_path.parent()
             {
                 let sanitized = sanitize_filename(&cd_name);
                 if !sanitized.is_empty() {
-                    target_path = unique_download_path(parent, &sanitized);
+                    st.target_path = unique_download_path(parent, &sanitized);
                 }
             }
             emit(DownloadEvent::DirectProgress {
                 id,
-                received: resume_from,
-                total: total_bytes,
-                file_path: Some(target_path.clone()),
+                received: st.resume_from,
+                total: st.total_bytes,
+                file_path: Some(st.target_path.clone()),
                 mime_type: (!mime.is_empty()).then_some(mime),
             });
-            let f = if resume_from > 0 {
+            let f = if st.resume_from > 0 {
                 OpenOptions::new().create(true).append(true).open(&part_path)
             } else {
                 File::create(&part_path)
             };
             match f {
                 Ok(file) => {
-                    file_opt = Some(file);
+                    st.file_opt = Some(file);
                     Ok(())
                 }
                 Err(_) => Err(lang
@@ -2285,25 +2301,25 @@ fn run_direct_download(
                     .into()),
             }
         },
-        |chunk| {
+        |st, chunk| {
             if pause_flag.load(Ordering::Relaxed) {
-                paused_hit = true;
+                st.paused_hit = true;
                 return Err("__PAUSED__".into());
             }
-            let Some(file) = file_opt.as_mut() else {
+            let Some(file) = st.file_opt.as_mut() else {
                 return Err("File handle missing".into());
             };
             file.write_all(chunk).map_err(|_| {
                 lang.pick("Ошибка записи на диск (проверьте свободное место)", "Disk write error (check free space)")
                     .to_string()
             })?;
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
-            if last_report.elapsed() >= PROGRESS_REPORT_MIN_INTERVAL {
-                last_report = Instant::now();
+            st.downloaded = st.downloaded.saturating_add(chunk.len() as u64);
+            if st.last_report.elapsed() >= PROGRESS_REPORT_MIN_INTERVAL {
+                st.last_report = Instant::now();
                 emit(DownloadEvent::DirectProgress {
                     id,
-                    received: downloaded,
-                    total: total_bytes.map(|t| t.max(downloaded)),
+                    received: st.downloaded,
+                    total: st.total_bytes.map(|t| t.max(st.downloaded)),
                     file_path: None,
                     mime_type: None,
                 });
@@ -2311,6 +2327,16 @@ fn run_direct_download(
             Ok(())
         },
     );
+
+    let DlStreamState {
+        target_path,
+        total_bytes,
+        file_opt,
+        downloaded,
+        paused_hit,
+        retry_from_zero,
+        ..
+    } = st;
 
     if retry_from_zero {
         drop(file_opt);

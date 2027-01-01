@@ -2421,7 +2421,9 @@ mod backend {
     }
 }
 
-pub use backend::{cancel_pending_page_menu, complete_page_menu, hook_context_menu_requested};
+#[cfg(target_os = "windows")]
+pub use backend::hook_context_menu_requested;
+pub use backend::{cancel_pending_page_menu, complete_page_menu};
 #[cfg(not(target_os = "windows"))]
 pub use backend::{
     MAC_CMD_BACK, MAC_CMD_COPY, MAC_CMD_CUT, MAC_CMD_FORWARD, MAC_CMD_PASTE, MAC_CMD_PRINT,

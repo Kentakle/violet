@@ -1183,9 +1183,11 @@ mod backend {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub use backend::{hook_permission_requested, hook_server_cert_errors};
 pub use backend::{
-    cancel_all_pending_deferrals, fetch_profile_permissions, hook_permission_requested,
-    hook_server_cert_errors, resolve_pending_request, set_profile_permission, set_tab_muted,
+    cancel_all_pending_deferrals, fetch_profile_permissions, resolve_pending_request,
+    set_profile_permission, set_tab_muted,
 };
 
 #[cfg(test)]
