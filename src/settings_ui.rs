@@ -586,15 +586,15 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                     lang.pick("Усилитель звука", "Sound booster"),
                     Some(
                         lang.pick(
-                            "Ползунок громкости (0–600%) для каждой вкладки отдельно",
-                            "Per-tab volume slider and boost (0–600%)",
+                            "Ползунок громкости (0–600%) в меню ПКМ по вкладке",
+                            "Per-tab volume slider (0–600%) in tab right-click menu",
                         )
                         .into(),
                     ),
                     Ctl::Toggle(Field::SoundBooster, s.sound_booster),
                 )
                 .with_keywords(
-                    "звук громкость усилитель аудио вкладка ползунок бустер микшер тише громче 600 sound volume booster amplifier audio tab slider mixer",
+                    "звук громкость усилитель аудио вкладка пкм меню ползунок бустер микшер тише громче 600 sound volume booster amplifier audio tab context menu slider mixer",
                 )],
             ),
             Group::new(
@@ -2020,6 +2020,7 @@ impl SettingsUi {
     }
 
     /// Открывает «Общие» и прокручивает к настройке усилителя звука.
+    #[cfg(test)]
     pub fn open_sound_settings(&mut self, from_show: Option<f32>) {
         self.open_section(Section::General, from_show);
         self.pending_reveal_field = Some((Field::SoundBooster, true));
@@ -4898,6 +4899,7 @@ fn draw_context_menu_preview(
         shortcut: String,
         group_id: u8,
         danger: bool,
+        is_volume: bool,
     }
     let rows: Vec<PrevRow> = match scope {
         ContextMenuScope::Page => st
@@ -4910,6 +4912,7 @@ fn draw_context_menu_preview(
                 shortcut: it.shortcut_label(st),
                 group_id: it.group() as u8,
                 danger: false,
+                is_volume: false,
             })
             .collect(),
         ContextMenuScope::Tab => st
@@ -4922,6 +4925,7 @@ fn draw_context_menu_preview(
                 shortcut: it.shortcut_label(st),
                 group_id: it.group() as u8,
                 danger: it.is_danger(),
+                is_volume: st.sound_booster && it == TabMenuItem::ToggleMute,
             })
             .collect(),
     };
@@ -5011,6 +5015,35 @@ fn draw_context_menu_preview(
                 with_alpha(theme::ACCENT_DIM, 0.52)
             };
             l.quad(fill(Place::new([mx + 4.0, cy, menu_w - 8.0, row_h], ra).far(r_br, r_br), fa(hl), item_r));
+        }
+
+        if r.is_volume {
+            // Миниатюрное объединённое поле «динамик + ползунок + 100%» в предпросмотре
+            let ic = p.label_of(fs, r.icon, (font_sz - 0.5).max(9.5), Font::Icon);
+            let ic_clip = lg.text_clip(l, mx + 6.0, 18.0, ra, None);
+            l.text(ic, ra, (mx + 14.0, rmid), 0.5, ic_clip, fa(theme::ACCENT));
+
+            let plab = p.label(fs, "100%", sc_sz, true);
+            let pw_lbl = p.text_w(plab);
+            let rx_pct = mx + menu_w - 10.0;
+            let pclip = lg.text_clip(l, rx_pct - pw_lbl - 2.0, pw_lbl + 4.0, r_br, None);
+            l.text(plab, r_br, (rx_pct, rmid), 1.0, pclip, fa(theme::TEXT_DIM));
+
+            let tx0 = mx + 26.0;
+            let tx1 = (rx_pct - pw_lbl - 8.0).max(tx0 + 24.0);
+            let tw = tx1 - tx0;
+            let ty = rmid - 1.5;
+            let ta = l.pin(ra, ra, tx0, ty);
+            let tb = l.pin(r_br, ta, tx1, ty + 3.0);
+            l.quad(fill(Place::new([tx0, ty, tw, 3.0], ta).far(tb, tb), fa([1.0, 1.0, 1.0, 0.14]), 1.5));
+            let fw = tw * crate::sound_booster::NORMAL_MARK_POS;
+            let fa_end = l.pin(ta, ta, tx0 + fw, ty + 3.0);
+            l.quad(fill(Place::new([tx0, ty, fw, 3.0], ta).far(fa_end, tb), fa(theme::ACCENT), 1.5));
+            let ka = l.pin(ta, ta, tx0 + fw - 4.0, rmid - 4.0);
+            l.quad(fill(Place::new([tx0 + fw - 4.0, rmid - 4.0, 8.0, 8.0], ka), fa(theme::TEXT), 4.0));
+
+            cy += row_h;
+            continue;
         }
 
         if style.show_icons {

@@ -663,7 +663,6 @@ pub enum TabMenuItem {
     Reload,
     Duplicate,
     OpenInIncognito,
-    SoundBooster,
     ToggleMute,
     CopyUrl,
     PinToHome,
@@ -679,14 +678,13 @@ pub enum TabMenuItem {
 }
 
 impl TabMenuItem {
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 16;
 
     pub const ALL: [TabMenuItem; Self::COUNT] = [
         TabMenuItem::NewTabRight,
         TabMenuItem::Reload,
         TabMenuItem::Duplicate,
         TabMenuItem::OpenInIncognito,
-        TabMenuItem::SoundBooster,
         TabMenuItem::ToggleMute,
         TabMenuItem::CopyUrl,
         TabMenuItem::PinToHome,
@@ -707,7 +705,6 @@ impl TabMenuItem {
         TabMenuItem::Reload,
         TabMenuItem::Duplicate,
         TabMenuItem::OpenInIncognito,
-        TabMenuItem::SoundBooster,
         TabMenuItem::ToggleMute,
         TabMenuItem::PinToHome,
         TabMenuItem::CloseTab,
@@ -720,19 +717,18 @@ impl TabMenuItem {
             TabMenuItem::Reload => 1,
             TabMenuItem::Duplicate => 2,
             TabMenuItem::OpenInIncognito => 3,
-            TabMenuItem::SoundBooster => 4,
-            TabMenuItem::ToggleMute => 5,
-            TabMenuItem::CopyUrl => 6,
-            TabMenuItem::PinToHome => 7,
-            TabMenuItem::SiteInfo => 8,
-            TabMenuItem::MoveLeft => 9,
-            TabMenuItem::MoveRight => 10,
-            TabMenuItem::ReopenClosed => 11,
-            TabMenuItem::CloseTab => 12,
-            TabMenuItem::CloseOthers => 13,
-            TabMenuItem::CloseToRight => 14,
-            TabMenuItem::CloseToLeft => 15,
-            TabMenuItem::CustomizeMenu => 16,
+            TabMenuItem::ToggleMute => 4,
+            TabMenuItem::CopyUrl => 5,
+            TabMenuItem::PinToHome => 6,
+            TabMenuItem::SiteInfo => 7,
+            TabMenuItem::MoveLeft => 8,
+            TabMenuItem::MoveRight => 9,
+            TabMenuItem::ReopenClosed => 10,
+            TabMenuItem::CloseTab => 11,
+            TabMenuItem::CloseOthers => 12,
+            TabMenuItem::CloseToRight => 13,
+            TabMenuItem::CloseToLeft => 14,
+            TabMenuItem::CustomizeMenu => 15,
         }
     }
 
@@ -746,7 +742,6 @@ impl TabMenuItem {
             TabMenuItem::Reload => "reload",
             TabMenuItem::Duplicate => "duplicate",
             TabMenuItem::OpenInIncognito => "open_in_incognito",
-            TabMenuItem::SoundBooster => "sound_booster",
             TabMenuItem::ToggleMute => "toggle_mute",
             TabMenuItem::CopyUrl => "copy_url",
             TabMenuItem::PinToHome => "pin_to_home",
@@ -773,7 +768,6 @@ impl TabMenuItem {
             | TabMenuItem::Reload
             | TabMenuItem::Duplicate
             | TabMenuItem::OpenInIncognito
-            | TabMenuItem::SoundBooster
             | TabMenuItem::ToggleMute => TabItemGroup::TabActions,
             TabMenuItem::CopyUrl | TabMenuItem::PinToHome | TabMenuItem::SiteInfo => TabItemGroup::Page,
             TabMenuItem::MoveLeft | TabMenuItem::MoveRight => TabItemGroup::Order,
@@ -792,8 +786,7 @@ impl TabMenuItem {
             TabMenuItem::Reload => lang.pick("Обновить", "Reload"),
             TabMenuItem::Duplicate => lang.pick("Дублировать", "Duplicate"),
             TabMenuItem::OpenInIncognito => lang.pick("Открыть в инкогнито", "Open in incognito"),
-            TabMenuItem::SoundBooster => lang.pick("Усилитель звука", "Sound booster"),
-            TabMenuItem::ToggleMute => lang.pick("Звук сайта", "Mute / unmute site"),
+            TabMenuItem::ToggleMute => lang.pick("Звук и громкость", "Sound & volume"),
             TabMenuItem::CopyUrl => lang.pick("Копировать адрес", "Copy link"),
             TabMenuItem::PinToHome => lang.pick("Закрепить на главной", "Pin to home"),
             TabMenuItem::SiteInfo => lang.pick("Сведения о сайте", "Site info"),
@@ -814,8 +807,7 @@ impl TabMenuItem {
             TabMenuItem::Reload => "\u{E72C}",
             TabMenuItem::Duplicate => "\u{E8C8}",
             TabMenuItem::OpenInIncognito => "\u{E727}",
-            TabMenuItem::SoundBooster => "\u{E767}",
-            TabMenuItem::ToggleMute => "\u{E74F}",
+            TabMenuItem::ToggleMute => "\u{E767}",
             TabMenuItem::CopyUrl => "\u{E71B}",
             TabMenuItem::PinToHome => "\u{E718}",
             TabMenuItem::SiteInfo => "\u{E72E}",
@@ -856,8 +848,7 @@ impl TabMenuItem {
             TabMenuItem::Reload => "обновить перезагрузить вкладку reload refresh",
             TabMenuItem::Duplicate => "дублировать клонировать копия вкладки duplicate clone",
             TabMenuItem::OpenInIncognito => "инкогнито приватное окно открыть incognito private window",
-            TabMenuItem::SoundBooster => "звук громкость усилитель ползунок бустер вкладка sound volume booster slider",
-            TabMenuItem::ToggleMute => "звук выключить включить тишина mute unmute audio",
+            TabMenuItem::ToggleMute => "звук громкость усилитель ползунок бустер выключить включить тишина mute unmute audio sound volume booster slider",
             TabMenuItem::CopyUrl => "копировать адрес ссылку url copy link",
             TabMenuItem::PinToHome => "закрепить главная плитка спиддиал pin home speed dial",
             TabMenuItem::SiteInfo => "сведения сайт замок разрешения site info permissions",
@@ -943,7 +934,6 @@ pub enum TabNativeAction {
     Reload(u64),
     Duplicate(u64),
     OpenInIncognito(u64),
-    SoundBooster(u64),
     ToggleMute(u64),
     CopyUrl(u64),
     PinToHome(u64),
@@ -979,8 +969,23 @@ pub struct RuntimeMenuItem {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeVolumeRow {
+    pub tab_id: u64,
+    /// Громкость вкладки в процентах (`0..=600`)
+    pub volume: u32,
+    /// Звук сайта отключён в «Разрешениях сайтов»
+    pub site_muted: bool,
+    /// Вкладка сейчас воспроизводит звук
+    pub audible: bool,
+    pub label_on: String,
+    pub label_muted: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeMenuEntry {
     Item(RuntimeMenuItem),
+    /// Объединённое поле «Звук + усилитель громкости» в меню ПКМ по вкладке
+    Volume(RuntimeVolumeRow),
     Separator,
 }
 
@@ -991,6 +996,7 @@ pub struct TabMenuCtx<'a> {
     pub is_home: bool,
     pub is_loading: bool,
     pub is_muted: bool,
+    pub is_audible: bool,
     pub tab_volume: u32,
     pub has_origin: bool,
     pub can_pin_home: bool,
@@ -1011,9 +1017,6 @@ pub fn build_tab_menu(ctx: &TabMenuCtx<'_>, settings: &Settings) -> Vec<RuntimeM
     let mut prev_group: Option<TabItemGroup> = None;
 
     for &item in &settings.tab_menu_items {
-        if item == TabMenuItem::SoundBooster && !settings.sound_booster {
-            continue;
-        }
         let group = item.group();
         if settings.tab_menu_style.show_dividers
             && let Some(pg) = prev_group
@@ -1022,6 +1025,18 @@ pub fn build_tab_menu(ctx: &TabMenuCtx<'_>, settings: &Settings) -> Vec<RuntimeM
             out.push(RuntimeMenuEntry::Separator);
         }
         prev_group = Some(group);
+
+        if item == TabMenuItem::ToggleMute && settings.sound_booster {
+            out.push(RuntimeMenuEntry::Volume(RuntimeVolumeRow {
+                tab_id: ctx.tab_id,
+                volume: crate::sound_booster::clamp_volume(ctx.tab_volume),
+                site_muted: ctx.is_muted,
+                audible: ctx.is_audible,
+                label_on: lang.pick("Звук", "Sound").to_string(),
+                label_muted: lang.pick("Без звука", "Muted").to_string(),
+            }));
+            continue;
+        }
 
         let (label, icon, enabled, checked, action) = match item {
             TabMenuItem::NewTabRight => (
@@ -1056,21 +1071,6 @@ pub fn build_tab_menu(ctx: &TabMenuCtx<'_>, settings: &Settings) -> Vec<RuntimeM
                 false,
                 RuntimeMenuAction::Tab(TabNativeAction::OpenInIncognito(ctx.tab_id)),
             ),
-            TabMenuItem::SoundBooster => {
-                let vol = crate::sound_booster::clamp_volume(ctx.tab_volume);
-                let label = if vol != crate::sound_booster::VOLUME_DEFAULT {
-                    format!("{} ({vol}%)", item.title(lang))
-                } else {
-                    item.title(lang).to_string()
-                };
-                (
-                    label,
-                    crate::sound_booster_ui::volume_icon_glyph(vol, ctx.is_muted),
-                    true,
-                    vol != crate::sound_booster::VOLUME_DEFAULT,
-                    RuntimeMenuAction::Tab(TabNativeAction::SoundBooster(ctx.tab_id)),
-                )
-            }
             TabMenuItem::ToggleMute => (
                 if ctx.is_muted {
                     lang.pick("Включить звук сайта", "Unmute site").to_string()
@@ -2595,6 +2595,7 @@ mod tests {
             is_home: false,
             is_loading: false,
             is_muted: false,
+            is_audible: false,
             tab_volume: 100,
             has_origin: true,
             can_pin_home: true,
@@ -2659,7 +2660,7 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 RuntimeMenuEntry::Item(it) => Some(it.action.clone()),
-                RuntimeMenuEntry::Separator => None,
+                RuntimeMenuEntry::Volume(_) | RuntimeMenuEntry::Separator => None,
             })
             .collect();
         assert_eq!(
@@ -2689,6 +2690,7 @@ mod tests {
             is_home: false,
             is_loading: false,
             is_muted: false,
+            is_audible: false,
             tab_volume: 100,
             has_origin: true,
             can_pin_home: true,
@@ -2826,6 +2828,7 @@ mod tests {
             is_home: false,
             is_loading: false,
             is_muted: false,
+            is_audible: false,
             tab_volume: 100,
             has_origin: true,
             can_pin_home: false,
@@ -2843,14 +2846,15 @@ mod tests {
     #[test]
     fn sound_booster_tab_menu_item_respects_setting_and_shows_volume() {
         let mut s = Settings::default();
-        s.tab_menu_items = vec![TabMenuItem::SoundBooster];
+        s.tab_menu_items = vec![TabMenuItem::ToggleMute];
 
-        let mut ctx = TabMenuCtx {
+        let ctx = TabMenuCtx {
             tab_id: 5,
             url: "https://youtube.com/watch?v=1",
             is_home: false,
             is_loading: false,
             is_muted: false,
+            is_audible: true,
             tab_volume: 250,
             has_origin: true,
             can_pin_home: true,
@@ -2861,18 +2865,21 @@ mod tests {
         };
         let entries = build_tab_menu(&ctx, &s);
         assert_eq!(entries.len(), 1);
-        let RuntimeMenuEntry::Item(item) = &entries[0] else { panic!("expected item") };
-        assert_eq!(item.action, RuntimeMenuAction::Tab(TabNativeAction::SoundBooster(5)));
-        assert!(item.label.contains("250%"));
-        assert!(item.checked);
+        let RuntimeMenuEntry::Volume(row) = &entries[0] else {
+            panic!("expected unified Volume row when sound_booster is enabled");
+        };
+        assert_eq!(row.tab_id, 5);
+        assert_eq!(row.volume, 250);
+        assert!(row.audible);
+        assert!(!row.site_muted);
 
-        ctx.tab_volume = 100;
-        let entries_100 = build_tab_menu(&ctx, &s);
-        let RuntimeMenuEntry::Item(item_100) = &entries_100[0] else { panic!("expected item") };
-        assert!(!item_100.label.contains("100%"));
-        assert!(!item_100.checked);
-
+        // При выключении «Усилителя звука» поле превращается в классический пункт выключения звука сайта
         s.sound_booster = false;
-        assert!(build_tab_menu(&ctx, &s).is_empty(), "SoundBooster menu item must hide when feature is disabled");
+        let off_entries = build_tab_menu(&ctx, &s);
+        assert_eq!(off_entries.len(), 1);
+        let RuntimeMenuEntry::Item(item) = &off_entries[0] else {
+            panic!("expected classic ToggleMute item when sound_booster is disabled");
+        };
+        assert_eq!(item.action, RuntimeMenuAction::Tab(TabNativeAction::ToggleMute(5)));
     }
 }

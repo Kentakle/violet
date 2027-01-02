@@ -18,14 +18,22 @@ use crate::panel::{
     Anchor, BR, El, Font, HIDDEN, LabelCache, Lay, Place, Q, R, Rule, SHOW_OMEGA, TL, anim_id,
     contains, vcut,
 };
+use crate::sound_booster::{
+    NORMAL_MARK_POS, VOLUME_DEFAULT, clamp_volume, format_volume, slider_to_volume,
+    volume_accent_color, volume_icon_glyph, volume_to_slider,
+};
 use crate::theme::{self, Rgba, mix, with_alpha};
 
 const MENU_MIN_W: f32 = 196.0;
+const VOLUME_MENU_MIN_W: f32 = 236.0;
 const MENU_MAX_W: f32 = 340.0;
 const SUBMENU_GAP: f32 = 4.0;
 const MARGIN: f32 = 8.0;
 const DIVIDER_COLOR: Rgba = [1.0, 1.0, 1.0, 0.08];
 const PANEL_BORDER: Rgba = [1.0, 1.0, 1.0, 0.10];
+const VOLUME_CARD_BG: Rgba = [1.0, 1.0, 1.0, 0.032];
+const VOLUME_CARD_BORDER: Rgba = [1.0, 1.0, 1.0, 0.07];
+const GOOD_GREEN: Rgba = [0.40, 0.84, 0.58, 1.0];
 const ICON_CHECK: &str = "\u{E73E}";
 const ICON_SUBMENU: &str = "\u{E76C}";
 
@@ -36,11 +44,24 @@ pub enum ContextMenuHit {
     Panel,
     Item(usize),
     SubItem(usize, usize),
+    /// Кнопка динамика/подпись в объединённой строке звука — выключить или включить звук
+    VolumeMute(usize),
+    /// Ползунок громкости (0–600%) в объединённой строке звука
+    VolumeSlider(usize),
+    /// Кнопка процента громкости справа — сброс к 100%
+    VolumeReset(usize),
 }
 
 impl ContextMenuHit {
     pub fn clickable(self) -> bool {
-        matches!(self, ContextMenuHit::Item(_) | ContextMenuHit::SubItem(_, _))
+        matches!(
+            self,
+            ContextMenuHit::Item(_)
+                | ContextMenuHit::SubItem(_, _)
+                | ContextMenuHit::VolumeMute(_)
+                | ContextMenuHit::VolumeSlider(_)
+                | ContextMenuHit::VolumeReset(_)
+        )
     }
 }
 
@@ -55,6 +76,10 @@ pub struct ContextMenuUi {
     entries: Vec<RuntimeMenuEntry>,
     hover: ContextMenuHit,
     pressed: Option<ContextMenuHit>,
+    /// Индекс объединённой строки звука, чей ползунок сейчас перетаскивает пользователь
+    pub volume_dragging: Option<usize>,
+    /// Геометрия дорожки ползунка для каждой строки `Volume` (индекс -> `[x, y, w, h]`)
+    volume_tracks: HashMap<usize, R>,
     /// Активный индекс при клавиатурной навигации по основному списку
     kbd_idx: Option<usize>,
     /// Открытое подменю (индекс родительского элемента в `entries`)
@@ -87,6 +112,8 @@ impl ContextMenuUi {
             entries: Vec::new(),
             hover: ContextMenuHit::None,
             pressed: None,
+            volume_dragging: None,
+            volume_tracks: HashMap::new(),
             kbd_idx: None,
             open_submenu: None,
             kbd_sub_idx: None,
@@ -121,6 +148,8 @@ impl ContextMenuUi {
         self.entries = entries;
         self.hover = ContextMenuHit::None;
         self.pressed = None;
+        self.volume_dragging = None;
+        self.volume_tracks.clear();
         self.kbd_idx = None;
         self.open_submenu = None;
         self.kbd_sub_idx = None;
@@ -160,6 +189,7 @@ impl ContextMenuUi {
             self.open = false;
             self.hover = ContextMenuHit::None;
             self.pressed = None;
+            self.volume_dragging = None;
             self.kbd_idx = None;
             self.open_submenu = None;
             self.kbd_sub_idx = None;
@@ -176,6 +206,8 @@ impl ContextMenuUi {
         self.anchors.clear();
         self.hover = ContextMenuHit::None;
         self.pressed = None;
+        self.volume_dragging = None;
+        self.volume_tracks.clear();
         self.kbd_idx = None;
         self.open_submenu = None;
         self.kbd_sub_idx = None;
@@ -210,6 +242,13 @@ impl ContextMenuUi {
             ContextMenuHit::SubItem(parent_idx, _) => {
                 self.kbd_sub_idx = None;
                 self.open_submenu = Some(parent_idx);
+            }
+            ContextMenuHit::VolumeMute(_)
+            | ContextMenuHit::VolumeSlider(_)
+            | ContextMenuHit::VolumeReset(_) => {
+                self.kbd_idx = None;
+                self.kbd_sub_idx = None;
+                self.open_submenu = None;
             }
             ContextMenuHit::Panel => {}
             ContextMenuHit::Outside | ContextMenuHit::None => {}
@@ -273,6 +312,61 @@ impl ContextMenuUi {
         }
     }
 
+    /// ID вкладки для объединённой строки звука по индексу `idx`.
+    pub fn volume_row_tab_id(&self, idx: usize) -> Option<u64> {
+        match self.entries.get(idx) {
+            Some(RuntimeMenuEntry::Volume(row)) => Some(row.tab_id),
+            _ => None,
+        }
+    }
+
+    /// Возвращает `(tab_id, volume_pct)` по X-координате курсора на ползунке строки `idx`.
+    pub fn volume_at_x(&self, idx: usize, x: f32) -> Option<(u64, u32)> {
+        let tab_id = self.volume_row_tab_id(idx)?;
+        let r = self.volume_tracks.get(&idx)?;
+        if r[2] <= 1.0 {
+            return None;
+        }
+        let t = ((x - r[0]) / r[2]).clamp(0.0, 1.0);
+        Some((tab_id, slider_to_volume(t, true)))
+    }
+
+    /// Живое обновление состояния объединённой строки звука без закрытия меню.
+    pub fn update_volume_state(&mut self, tab_id: u64, volume: u32, site_muted: bool) {
+        let vol = clamp_volume(volume);
+        for e in &mut self.entries {
+            if let RuntimeMenuEntry::Volume(row) = e
+                && row.tab_id == tab_id
+            {
+                row.volume = vol;
+                row.site_muted = site_muted;
+            }
+        }
+    }
+
+    /// Если в открытом меню наведена или выбрана с клавиатуры строка звука — возвращает `(idx, tab_id, volume)`.
+    pub fn active_volume_row(&self) -> Option<(usize, u64, u32)> {
+        let idx = self.volume_dragging.or(self.kbd_idx).or_else(|| match self.hover {
+            ContextMenuHit::VolumeMute(i)
+            | ContextMenuHit::VolumeSlider(i)
+            | ContextMenuHit::VolumeReset(i) => Some(i),
+            _ => None,
+        })?;
+        match self.entries.get(idx) {
+            Some(RuntimeMenuEntry::Volume(row)) => Some((idx, row.tab_id, row.volume)),
+            _ => None,
+        }
+    }
+
+    /// Если в открытом меню есть строка звука (даже если курсор в другом месте панели) —
+    /// возвращает её `(idx, tab_id, volume)` для быстрых клавиш `M`/`0`/`R`.
+    pub fn first_volume_row(&self) -> Option<(usize, u64, u32)> {
+        self.entries.iter().enumerate().find_map(|(idx, e)| match e {
+            RuntimeMenuEntry::Volume(row) => Some((idx, row.tab_id, row.volume)),
+            _ => None,
+        })
+    }
+
     // ─────────── Клавиатурная навигация ───────────
 
     fn enabled_indices(entries: &[RuntimeMenuEntry]) -> Vec<usize> {
@@ -281,6 +375,7 @@ impl ContextMenuUi {
             .enumerate()
             .filter_map(|(i, e)| match e {
                 RuntimeMenuEntry::Item(it) if it.enabled => Some(i),
+                RuntimeMenuEntry::Volume(_) => Some(i),
                 _ => None,
             })
             .collect()
@@ -309,7 +404,10 @@ impl ContextMenuUi {
             return false;
         }
         let cur = self.kbd_idx.or_else(|| match self.hover {
-            ContextMenuHit::Item(i) => Some(i),
+            ContextMenuHit::Item(i)
+            | ContextMenuHit::VolumeMute(i)
+            | ContextMenuHit::VolumeSlider(i)
+            | ContextMenuHit::VolumeReset(i) => Some(i),
             _ => None,
         });
         let next = match cur.and_then(|c| ids.iter().position(|&i| i == c)) {
@@ -325,7 +423,10 @@ impl ContextMenuUi {
         self.kbd_idx = Some(next);
         self.kbd_sub_idx = None;
         self.open_submenu = None;
-        self.hover = ContextMenuHit::Item(next);
+        self.hover = match self.entries.get(next) {
+            Some(RuntimeMenuEntry::Volume(_)) => ContextMenuHit::VolumeSlider(next),
+            _ => ContextMenuHit::Item(next),
+        };
         true
     }
 
@@ -443,6 +544,10 @@ impl ContextMenuUi {
         for e in entries {
             match e {
                 RuntimeMenuEntry::Separator => total_h += div_h,
+                RuntimeMenuEntry::Volume(_) => {
+                    total_h += row_h + 22.0;
+                    max_row_w = max_row_w.max(VOLUME_MENU_MIN_W);
+                }
                 RuntimeMenuEntry::Item(it) => {
                     total_h += row_h;
                     let lab = self.label_of(fs, &it.label, font_sz, Font::Normal);
@@ -469,6 +574,7 @@ impl ContextMenuUi {
         self.win = win;
         self.show.target = if self.open { 1.0 } else { 0.0 };
         self.busy |= self.show.step(dt);
+        self.volume_tracks.clear();
         if !self.visible() || self.entries.is_empty() {
             self.els.clear();
             self.anchors.clear();
@@ -665,6 +771,218 @@ impl ContextMenuUi {
                         );
                     }
                     y += div_h;
+                }
+                RuntimeMenuEntry::Volume(row) => {
+                    let vh = row_h + 22.0;
+                    let ry = y;
+                    y += vh;
+                    if ry + vh < ct || ry > cb {
+                        continue;
+                    }
+                    let rx = px + 6.0;
+                    let rw = (pw - 12.0).max(40.0);
+                    let card_r: R = [rx, ry + 2.0, rw, vh - 4.0];
+                    let ca = l.pin(tl, tl, card_r[0], card_r[1]);
+                    let c_br = l.pin(br, ca, card_r[0] + card_r[2], card_r[1] + card_r[3]);
+
+                    let vol = clamp_volume(row.volume);
+                    let muted = row.site_muted || vol == 0;
+                    let accent_col = volume_accent_color(vol, row.site_muted);
+                    let row_focused = self.volume_dragging == Some(idx)
+                        || matches!(
+                            self.hover,
+                            ContextMenuHit::VolumeMute(i)
+                                | ContextMenuHit::VolumeSlider(i)
+                                | ContextMenuHit::VolumeReset(i)
+                            if i == idx
+                        );
+                    let f_hv = self.anim(anim_id(3, idx as u64, 0), row_focused as u8 as f32, FAST, dt);
+
+                    l.quad(
+                        Q::new(
+                            Place::new(card_r, ca).far(c_br, c_br),
+                            mix(VOLUME_CARD_BG, [1.0, 1.0, 1.0, 0.055], f_hv),
+                            item_radius,
+                        )
+                        .border(1.0, mix(VOLUME_CARD_BORDER, with_alpha(accent_col, 0.42), f_hv))
+                        .vclip(Some(vclip_an)),
+                    );
+
+                    // Верхняя часть единого поля: кнопка мута (иконка + подпись) слева и процент справа
+                    let top_y = card_r[1] + 4.0;
+                    let top_h = 20.0;
+                    let top_mid = top_y + top_h * 0.5;
+
+                    let pct_str = format_volume(vol);
+                    let pct_lab = self.label_of(fs, &pct_str, (font_sz - 0.5).max(11.0), Font::Bold);
+                    let pct_w = self.text_w(pct_lab);
+                    let resettable = vol != VOLUME_DEFAULT || row.site_muted;
+                    let pct_pill_w = (pct_w + 12.0).max(38.0);
+                    let pct_r: R = [card_r[0] + card_r[2] - pct_pill_w - 4.0, top_y, pct_pill_w, top_h];
+                    let pct_hv = if resettable {
+                        self.anim(
+                            anim_id(3, idx as u64, 2),
+                            (self.hover == ContextMenuHit::VolumeReset(idx)) as u8 as f32,
+                            FAST,
+                            dt,
+                        )
+                    } else {
+                        0.0
+                    };
+                    if pct_hv > 0.001 {
+                        let pa = l.pin(c_br, ca, pct_r[0], pct_r[1]);
+                        l.quad(
+                            Q::new(Place::new(pct_r, pa), with_alpha(theme::HOVER, pct_hv * 1.45), 5.0)
+                                .vclip(Some(vclip_an)),
+                        );
+                    }
+                    let pct_col = if muted {
+                        theme::TEXT_DIM
+                    } else if vol > VOLUME_DEFAULT {
+                        accent_col
+                    } else {
+                        mix(theme::TEXT_DIM, theme::TEXT, 0.55 + f_hv * 0.45)
+                    };
+                    let pct_clip_a = l.pin(c_br, vclip_an.0, pct_r[0], ct);
+                    let pct_clip = Place::new([pct_r[0], ct, pct_r[2] + 1.0, (cb - ct).max(0.0)], pct_clip_a)
+                        .far_y(vclip_an.1);
+                    l.text(
+                        pct_lab,
+                        c_br,
+                        (pct_r[0] + pct_r[2] * 0.5, top_mid),
+                        0.5,
+                        pct_clip,
+                        pct_col,
+                    );
+                    if resettable {
+                        l.hit(vcut(pct_r, ct, cb), ContextMenuHit::VolumeReset(idx));
+                    }
+
+                    // Кнопка выключения/включения звука (иконка динамика + подпись «Звук» / «Без звука»)
+                    let mute_x = card_r[0] + 4.0;
+                    let mute_max_w = (pct_r[0] - 4.0 - mute_x).max(48.0);
+                    let mute_text = if muted { &row.label_muted } else { &row.label_on };
+                    let mute_label_max = (mute_max_w - 28.0).max(20.0);
+                    let mute_lab = self.fit_label(fs, mute_text, (font_sz - 0.5).max(11.0), mute_label_max);
+                    let mute_w = (26.0 + self.text_w(mute_lab) + 8.0).min(mute_max_w);
+                    let mute_r: R = [mute_x, top_y, mute_w, top_h];
+                    let ma = l.pin(ca, ca, mute_r[0], mute_r[1]);
+                    let m_hv = self.anim(
+                        anim_id(3, idx as u64, 1),
+                        (self.hover == ContextMenuHit::VolumeMute(idx)) as u8 as f32,
+                        FAST,
+                        dt,
+                    );
+                    if m_hv > 0.001 || muted {
+                        let bg_c = if muted {
+                            mix(with_alpha(accent_col, 0.14), with_alpha(accent_col, 0.28), m_hv)
+                        } else {
+                            with_alpha(theme::HOVER, m_hv * 1.45)
+                        };
+                        l.quad(Q::new(Place::new(mute_r, ma), bg_c, 5.0).vclip(Some(vclip_an)));
+                    }
+                    let ic = self.label_of(fs, volume_icon_glyph(vol, row.site_muted), (icon_sz - 0.5).max(11.5), Font::Icon);
+                    let ic_col = if muted {
+                        accent_col
+                    } else if row.audible {
+                        mix(GOOD_GREEN, theme::TEXT, m_hv * 0.35)
+                    } else if vol > VOLUME_DEFAULT {
+                        accent_col
+                    } else {
+                        mix(theme::TEXT_DIM, theme::TEXT, m_hv)
+                    };
+                    let ic_clip = Place::new([mute_x, ct, 24.0, (cb - ct).max(0.0)], ma).far_y(vclip_an.1);
+                    l.text(ic, ma, (mute_x + 12.0, top_mid), 0.5, ic_clip, ic_col);
+
+                    let ml_x = mute_x + 23.0;
+                    let ml_clip_a = l.pin(ma, vclip_an.0, ml_x, ct);
+                    let ml_clip = Place::new([ml_x, ct, (mute_x + mute_w - ml_x).max(4.0), (cb - ct).max(0.0)], ml_clip_a)
+                        .far_y(vclip_an.1);
+                    l.text(
+                        mute_lab,
+                        ma,
+                        (ml_x, top_mid),
+                        0.0,
+                        ml_clip,
+                        if muted {
+                            mix(accent_col, theme::TEXT, 0.35 + m_hv * 0.45)
+                        } else {
+                            mix(theme::TEXT, [1.0; 4], m_hv * 0.2)
+                        },
+                    );
+                    l.hit(vcut(mute_r, ct, cb), ContextMenuHit::VolumeMute(idx));
+
+                    // Нижняя часть единого поля: ползунок громкости (0%–600%, метка 100%)
+                    let track_x = card_r[0] + 10.0;
+                    let track_w = (card_r[2] - 20.0).max(60.0);
+                    let track_h = 5.0;
+                    let track_y = card_r[1] + card_r[3] - 12.5;
+                    let track_r: R = [track_x, track_y, track_w, track_h];
+                    self.volume_tracks.insert(idx, track_r);
+
+                    let ta = l.pin(ca, ca, track_x, track_y);
+                    let tb = l.pin(c_br, ta, track_x + track_w, track_y + track_h);
+                    let s_active = self.volume_dragging == Some(idx) || self.hover == ContextMenuHit::VolumeSlider(idx);
+                    let s_hv = self.anim(anim_id(3, idx as u64, 3), s_active as u8 as f32, FAST, dt);
+
+                    l.quad(
+                        Q::new(Place::new(track_r, ta).far(tb, tb), [1.0, 1.0, 1.0, 0.12], track_h * 0.5)
+                            .vclip(Some(vclip_an)),
+                    );
+
+                    // Вертикальная отметка 100% на дорожке
+                    let mark_x = track_x + track_w * NORMAL_MARK_POS;
+                    let mta = l.pin(ta, ta, mark_x - 0.75, track_y - 2.5);
+                    l.quad(
+                        Q::new(
+                            Place::new([mark_x - 0.75, track_y - 2.5, 1.5, track_h + 5.0], mta),
+                            with_alpha(theme::TEXT, 0.34),
+                            0.75,
+                        )
+                        .vclip(Some(vclip_an)),
+                    );
+
+                    let fill_w = (track_w * volume_to_slider(vol)).max(0.0);
+                    if fill_w > 0.5 {
+                        let fa = l.pin(ta, ta, track_x + fill_w, track_y + track_h);
+                        l.quad(
+                            Q::new(
+                                Place::new([track_x, track_y, fill_w, track_h], ta).far(fa, tb),
+                                accent_col,
+                                track_h * 0.5,
+                            )
+                            .vclip(Some(vclip_an)),
+                        );
+                    }
+
+                    let knob_cx = track_x + fill_w;
+                    let knob_cy = track_y + track_h * 0.5;
+                    let knob_r = 6.0 + s_hv * 1.2;
+                    if s_hv > 0.01 {
+                        let gr = knob_r + 3.0;
+                        let ga = l.pin(ta, ta, knob_cx - gr, knob_cy - gr);
+                        l.quad(
+                            Q::new(
+                                Place::new([knob_cx - gr, knob_cy - gr, gr * 2.0, gr * 2.0], ga),
+                                with_alpha(accent_col, 0.24 * s_hv),
+                                gr,
+                            )
+                            .vclip(Some(vclip_an)),
+                        );
+                    }
+                    let ka = l.pin(ta, ta, knob_cx - knob_r, knob_cy - knob_r);
+                    l.quad(
+                        Q::new(
+                            Place::new([knob_cx - knob_r, knob_cy - knob_r, knob_r * 2.0, knob_r * 2.0], ka),
+                            mix(theme::TEXT, [1.0; 4], s_hv),
+                            knob_r,
+                        )
+                        .border(1.5, accent_col)
+                        .vclip(Some(vclip_an)),
+                    );
+
+                    let slider_hit_r: R = [card_r[0] + 2.0, top_y + top_h, card_r[2] - 4.0, (card_r[1] + card_r[3] - (top_y + top_h)).max(16.0)];
+                    l.hit(vcut(slider_hit_r, ct, cb), ContextMenuHit::VolumeSlider(idx));
                 }
                 RuntimeMenuEntry::Item(it) => {
                     let ry = y;
@@ -895,7 +1213,8 @@ mod tests {
                     is_home: false,
                     is_loading: false,
                     is_muted: false,
-                    tab_volume: 100,
+                    is_audible: true,
+                    tab_volume: 180,
                     has_origin: true,
                     can_pin_home: true,
                     pin_status: PinStatus::NotPinned,
@@ -922,6 +1241,30 @@ mod tests {
                 }
                 assert_eq!(ui.hit((10.0, 10.0)), ContextMenuHit::Outside);
                 assert!(matches!(ui.hit((260.0, 62.0)), ContextMenuHit::Item(0)));
+
+                // Объединённое поле звука и громкости должно быть кликабельно (мут, ползунок, сброс)
+                let mut hits = Vec::new();
+                for y in (42..380).step_by(4) {
+                    for x in (220..480).step_by(4) {
+                        let h = ui.hit((x as f32, y as f32));
+                        if h.clickable() && !hits.contains(&h) {
+                            hits.push(h);
+                        }
+                    }
+                }
+                let vol_idx = hits
+                    .iter()
+                    .find_map(|h| match *h {
+                        ContextMenuHit::VolumeSlider(i) => Some(i),
+                        _ => None,
+                    })
+                    .expect("VolumeSlider hit missing in tab context menu");
+                assert!(hits.contains(&ContextMenuHit::VolumeMute(vol_idx)), "VolumeMute hit missing");
+                assert!(hits.contains(&ContextMenuHit::VolumeReset(vol_idx)), "VolumeReset hit missing when vol != 100");
+                let tr = ui.volume_tracks[&vol_idx];
+                assert_eq!(ui.volume_at_x(vol_idx, tr[0]), Some((3, 0)));
+                assert_eq!(ui.volume_at_x(vol_idx, tr[0] + tr[2] * NORMAL_MARK_POS), Some((3, 100)));
+                assert_eq!(ui.volume_at_x(vol_idx, tr[0] + tr[2]), Some((3, 600)));
             }
         }
     }

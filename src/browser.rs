@@ -12,7 +12,7 @@ use crate::downloads::DownloadSummary;
 use crate::gfx::{Label, Quad, Text};
 use crate::settings::ToolbarButton;
 use crate::site_permissions::{CertErrorInfo, ConnectionSecurity};
-use crate::sound_booster::{VOLUME_DEFAULT, clamp_volume, format_volume};
+use crate::sound_booster::{VOLUME_DEFAULT, clamp_volume};
 use crate::theme::{self, Rgba, mix, with_alpha};
 
 pub const STRIP_H: f32 = 38.0;
@@ -110,7 +110,6 @@ pub enum Hit {
     Button(Btn),
     ToolbarButton(ToolbarButton),
     SiteInfo,
-    SoundBooster,
     Address,
     IncognitoBadge,
     SavePromptAccept,
@@ -161,7 +160,6 @@ struct ToolbarLayout {
     download_pill: Option<R>,
     field: R,
     site_info: R,
-    sound_booster: Option<(R, bool)>,
 }
 
 /// Состояние первичного показа вкладки: пока внутренние окна WebView2
@@ -882,19 +880,11 @@ pub struct Browser {
     ic_lock: Label,
     ic_warn: Label,
     ic_info: Label,
-    ic_vol_high: Label,
-    ic_vol_low: Label,
-    ic_vol_mute: Label,
     ic_tab_vol_high: Label,
     ic_tab_vol_low: Label,
     ic_tab_vol_mute: Label,
-    /// Кнопка усилителя звука справа внутри адресной строки
+    /// Показывать индикатор звука/усиления на вкладках (из параметра «Усилитель звука»)
     pub sound_booster_enabled: bool,
-    pub sound_booster_open: bool,
-    sound_badge_text: String,
-    sound_badge_label: Label,
-    sound_booster_hover: Anim,
-    sound_booster_press: Anim,
     /// Кнопка сведений о странице (замок в левой части адресной строки)
     pub site_icon: SiteIconKind,
     pub site_perms_active: bool,
@@ -1049,18 +1039,10 @@ impl Browser {
             ic_lock: Label::icon(fs, 13.0, "\u{E72E}", s),
             ic_warn: Label::icon(fs, 13.0, "\u{E7BA}", s),
             ic_info: Label::icon(fs, 13.0, "\u{E946}", s),
-            ic_vol_high: Label::icon(fs, 13.0, "\u{E767}", s),
-            ic_vol_low: Label::icon(fs, 13.0, "\u{E993}", s),
-            ic_vol_mute: Label::icon(fs, 13.0, "\u{E74F}", s),
             ic_tab_vol_high: Label::icon(fs, 11.0, "\u{E767}", s),
             ic_tab_vol_low: Label::icon(fs, 11.0, "\u{E993}", s),
             ic_tab_vol_mute: Label::icon(fs, 11.0, "\u{E74F}", s),
             sound_booster_enabled: true,
-            sound_booster_open: false,
-            sound_badge_text: String::new(),
-            sound_badge_label: Label::bold(fs, 11.0),
-            sound_booster_hover: Anim::new(0.0, FAST),
-            sound_booster_press: Anim::new(0.0, FAST * 1.5),
             site_icon: SiteIconKind::Internal,
             site_perms_active: false,
             site_perm_pending: false,
@@ -1468,18 +1450,12 @@ impl Browser {
             &mut self.ic_lock,
             &mut self.ic_warn,
             &mut self.ic_info,
-            &mut self.ic_vol_high,
-            &mut self.ic_vol_low,
-            &mut self.ic_vol_mute,
             &mut self.ic_tab_vol_high,
             &mut self.ic_tab_vol_low,
             &mut self.ic_tab_vol_mute,
         ] {
             let t = l.text().to_string();
             l.set(fs, &t, scale);
-        }
-        if !self.sound_badge_text.is_empty() {
-            self.sound_badge_label.set(fs, &self.sound_badge_text, scale);
         }
         for l in &mut self.tb_icons {
             let t = l.text().to_string();
@@ -1706,25 +1682,8 @@ impl Browser {
             h: field_h,
         };
         let site_info = R { x: field.x + 4.0, y: field.y + 4.0, w: 26.0, h: field.h - 8.0 };
-        let sound_booster = if self.sound_booster_enabled && field.w >= 140.0 {
-            let bh = field.h - 8.0;
-            let by = field.y + 4.0;
-            if !self.sound_badge_text.is_empty() {
-                let lw = self.sound_badge_label.width() / self.scale;
-                let full_w = 24.0 + lw + 8.0;
-                if full_w <= field.w - 96.0 {
-                    Some((R { x: field.x + field.w - full_w - 4.0, y: by, w: full_w, h: bh }, true))
-                } else {
-                    Some((R { x: field.x + field.w - 30.0, y: by, w: 26.0, h: bh }, false))
-                }
-            } else {
-                Some((R { x: field.x + field.w - 30.0, y: by, w: 26.0, h: bh }, false))
-            }
-        } else {
-            None
-        };
 
-        ToolbarLayout { incognito, save_prompt, download_pill, field, site_info, sound_booster }
+        ToolbarLayout { incognito, save_prompt, download_pill, field, site_info }
     }
 
     /// Значок «Инкогнито» справа от адресной строки (только в окне инкогнито).
@@ -1773,49 +1732,17 @@ impl Browser {
         (fr.x, fr.y + fr.h + 4.0)
     }
 
-    /// Точка привязки карточки «Усилитель звука» (правый нижний угол кнопки в адресной строке).
-    pub fn sound_booster_anchor(&self) -> (f32, f32) {
-        if let Some((sr, _)) = self.toolbar_layout().sound_booster {
-            (sr.x + sr.w, sr.y + sr.h + 6.0)
-        } else {
-            let fr = self.field_rect();
-            (fr.x + fr.w, fr.y + fr.h + 4.0)
-        }
-    }
-
-    /// Точка привязки карточки «Усилитель звука» под конкретной вкладкой в верхней полосе.
+    /// Точка привязки контекстного меню под значком звука конкретной вкладки.
     pub fn tab_audio_anchor(&self, tab_id: u64) -> Option<(f32, f32)> {
         let t = self.tab(tab_id)?;
         let r = Self::tab_rect(t);
         let ax = if self.tab_audio_visible(t) {
             let ar = Self::tab_audio_rect_for(r);
-            ar.x + ar.w * 0.5
+            ar.x
         } else {
-            r.x + r.w * 0.5
+            r.x + 8.0
         };
-        Some((ax, r.y + r.h + 6.0))
-    }
-
-    /// Синхронизирует текст бейджа громкости (например, `"200%"`) в кнопке усилителя звука.
-    pub fn sync_sound_badge(&mut self, fs: &mut FontSystem) {
-        let next = if !self.sound_booster_enabled {
-            String::new()
-        } else if let Some(t) = self.active_tab() {
-            let vol = clamp_volume(t.volume);
-            if vol != VOLUME_DEFAULT {
-                format_volume(vol)
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-        if self.sound_badge_text != next {
-            if !next.is_empty() {
-                self.sound_badge_label.set(fs, &next, self.scale);
-            }
-            self.sound_badge_text = next;
-        }
+        Some((ax, r.y + r.h + 4.0))
     }
 
     fn tab_audio_rect_for(r: R) -> R {
@@ -1941,11 +1868,6 @@ impl Browser {
             if tl.site_info.contains(p) {
                 return Hit::SiteInfo;
             }
-            if let Some((sr, _)) = tl.sound_booster
-                && sr.contains(p)
-            {
-                return Hit::SoundBooster;
-            }
             if tl.field.contains(p) {
                 return Hit::Address;
             }
@@ -2004,8 +1926,6 @@ impl Browser {
         self.field.hover.snap(0.0);
         self.site_info_hover.snap(0.0);
         self.site_info_press.snap(0.0);
-        self.sound_booster_hover.snap(0.0);
-        self.sound_booster_press.snap(0.0);
         self.incognito_hover.snap(0.0);
         self.incognito_press.snap(0.0);
         self.save_prompt_hover.snap(0.0);
@@ -2168,11 +2088,9 @@ impl Browser {
         }
 
         self.field.focus.set(if self.field.focused { 1.0 } else { 0.0 });
-        self.field.hover.set(if matches!(hover, Hit::Address | Hit::SiteInfo | Hit::SoundBooster) { 1.0 } else { 0.0 });
+        self.field.hover.set(if matches!(hover, Hit::Address | Hit::SiteInfo) { 1.0 } else { 0.0 });
         self.site_info_hover.set(if hover == Hit::SiteInfo { 1.0 } else { 0.0 });
         self.site_info_press.set(if pressed == Some(Hit::SiteInfo) && hover == Hit::SiteInfo { 1.0 } else { 0.0 });
-        self.sound_booster_hover.set(if hover == Hit::SoundBooster { 1.0 } else { 0.0 });
-        self.sound_booster_press.set(if pressed == Some(Hit::SoundBooster) && hover == Hit::SoundBooster { 1.0 } else { 0.0 });
         self.incognito_hover.set(if hover == Hit::IncognitoBadge { 1.0 } else { 0.0 });
         self.incognito_press.set(if pressed == Some(Hit::IncognitoBadge) && hover == Hit::IncognitoBadge { 1.0 } else { 0.0 });
         self.save_prompt_hover.set(if hover == Hit::SavePromptAccept { 1.0 } else { 0.0 });
@@ -2182,8 +2100,6 @@ impl Browser {
         busy |= self.field.hover.step(dt);
         busy |= self.site_info_hover.step(dt);
         busy |= self.site_info_press.step(dt);
-        busy |= self.sound_booster_hover.step(dt);
-        busy |= self.sound_booster_press.step(dt);
         busy |= self.incognito_hover.step(dt);
         busy |= self.incognito_press.step(dt);
         busy |= self.save_prompt_hover.step(dt);
@@ -2306,7 +2222,6 @@ impl Browser {
     /// Обновляет текст адресной строки (вне фокуса — черновик активной вкладки или её адрес).
     /// Без выделений памяти и с безопасным ограничением длины неактивного URL.
     pub fn sync_field_label(&mut self, fs: &mut FontSystem) {
-        self.sync_sound_badge(fs);
         let s = self.scale;
         let text_left = self.field_text_left();
         let text_right = self.field_text_right();
@@ -2341,12 +2256,8 @@ impl Browser {
     }
 
     fn field_text_right(&self) -> f32 {
-        let tl = self.toolbar_layout();
-        let right = match tl.sound_booster {
-            Some((sr, _)) => sr.x - 6.0,
-            None => tl.field.x + tl.field.w - FIELD_PAD,
-        };
-        right.max(self.field_text_left() + 16.0)
+        let fr = self.field_rect();
+        (fr.x + fr.w - FIELD_PAD).max(self.field_text_left() + 16.0)
     }
 
     fn field_max_scroll(&self) -> f32 {
@@ -2863,78 +2774,6 @@ impl Browser {
                     theme::ACCENT,
                     d * 0.5 * s,
                 ));
-            }
-        }
-
-        // Кнопка усилителя звука справа внутри адресной строки
-        if let Some((sr, show_text)) = tl.sound_booster {
-            let active_tab = self.active_tab();
-            let vol = active_tab.map_or(VOLUME_DEFAULT, |t| clamp_volume(t.volume));
-            let audible = active_tab.is_some_and(|t| t.audible);
-            let site_muted = active_tab.is_some_and(|t| t.site_muted);
-            let hv = self.sound_booster_hover.value;
-            let pr = self.sound_booster_press.value;
-            let muted = site_muted || vol == 0;
-            let boosted = !muted && vol > VOLUME_DEFAULT;
-            let accent_col = crate::sound_booster_ui::volume_accent_color(vol, site_muted);
-
-            if muted {
-                let c = mix(with_alpha(accent_col, 0.18), with_alpha(accent_col, 0.34), hv.max(if self.sound_booster_open { 0.8 } else { 0.0 }));
-                bg.push(Quad::new(sr.px(s), c, 7.0 * s).with_border(1.0 * s, with_alpha(accent_col, 0.45)));
-            } else if boosted || self.sound_booster_open {
-                let base = if boosted { with_alpha(accent_col, 0.18) } else { with_alpha(theme::ACCENT_DIM, 0.50) };
-                let hot = with_alpha(accent_col, 0.34);
-                let c = mix(mix(base, hot, hv), theme::PRESS, pr * 0.4);
-                bg.push(
-                    Quad::new(sr.px(s), c, 7.0 * s)
-                        .with_border(1.0 * s, with_alpha(accent_col, if boosted { 0.52 } else { 0.42 })),
-                );
-            } else if hv > 0.001 {
-                let c = mix(with_alpha(theme::HOVER, hv * 1.45), theme::PRESS, pr * 0.6);
-                bg.push(Quad::new(sr.px(s), c, 7.0 * s));
-            }
-
-            let ic_lab = if muted {
-                &self.ic_vol_mute
-            } else if vol <= 50 {
-                &self.ic_vol_low
-            } else {
-                &self.ic_vol_high
-            };
-            let ic_col = if muted || boosted || self.sound_booster_open {
-                mix(accent_col, [1.0; 4], hv * 0.25)
-            } else if audible {
-                mix(theme::ACCENT, theme::TEXT, hv * 0.35)
-            } else {
-                mix(theme::TEXT_DIM, theme::TEXT, hv)
-            };
-
-            if show_text {
-                let ic_r = R { x: sr.x + 4.0, y: sr.y, w: 18.0, h: sr.h };
-                self.icon(ic_lab, ic_r, ic_col, texts);
-                let lx = (sr.x + 23.0) * s;
-                let ly = (sr.y + sr.h * 0.5) * s - self.sound_badge_label.line_h() * 0.5;
-                texts.push(Text {
-                    label: &self.sound_badge_label,
-                    x: lx,
-                    y: ly,
-                    clip: sr.px(s).into_clip(),
-                    color: if muted || boosted {
-                        mix(accent_col, theme::TEXT, 0.35 + hv * 0.3)
-                    } else {
-                        mix(theme::TEXT_DIM, theme::TEXT, 0.5 + hv * 0.5)
-                    },
-                });
-            } else {
-                self.icon(ic_lab, sr, ic_col, texts);
-                if audible && !muted && !boosted {
-                    let d = 4.5;
-                    fg.push(Quad::new(
-                        R { x: sr.x + sr.w - 6.0, y: sr.y + 2.5, w: d, h: d }.px(s),
-                        [0.40, 0.84, 0.58, 1.0],
-                        d * 0.5 * s,
-                    ));
-                }
             }
         }
 
@@ -4570,12 +4409,12 @@ mod tests {
     }
 
     #[test]
-    fn field_dirty_flag_and_sound_booster_toolbar_hit_behave_correctly() {
+    fn field_dirty_flag_tracks_user_edits() {
         let mut fs = gfx::make_font_system();
         let mut b = Browser::new(&mut fs, 1.0);
         b.size = (1280.0, 800.0);
 
-        // 1. Редактирование адресной строки выставляет `dirty`, а простой фокус без ввода — нет
+        // Редактирование адресной строки выставляет `dirty`, а простой фокус без ввода — нет
         b.field.focus_with("https://example.com");
         assert!(!b.field.dirty);
         b.field.insert(" rust");
@@ -4598,24 +4437,6 @@ mod tests {
         b.field.backspace(false);
         assert!(b.field.dirty);
         assert_eq!(b.field.text, "hell");
-
-        // 2. Кнопка «Усилитель звука» по умолчанию включена, кликабельна справа внутри адресной строки
-        //    и исчезает при выключении настройки
-        assert!(b.sound_booster_enabled);
-        let tl = b.toolbar_layout();
-        let (sr, _) = tl.sound_booster.expect("sound booster button must be present by default");
-        assert!(
-            b.field_text_right() < sr.x,
-            "address text right {} must stay left of sound booster button {}",
-            b.field_text_right(),
-            sr.x
-        );
-        assert_eq!(b.hit((sr.x + sr.w * 0.5, sr.y + sr.h * 0.5)), Hit::SoundBooster);
-        assert_eq!(b.hit((tl.field.x + 60.0, tl.field.y + tl.field.h * 0.5)), Hit::Address);
-
-        b.sound_booster_enabled = false;
-        assert!(b.toolbar_layout().sound_booster.is_none());
-        assert_eq!(b.hit((sr.x + sr.w * 0.5, sr.y + sr.h * 0.5)), Hit::Address);
     }
 
     #[test]

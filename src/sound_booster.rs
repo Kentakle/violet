@@ -21,6 +21,8 @@
 
 use wry::WebView;
 
+use crate::theme::{self, Rgba};
+
 /// Минимальная громкость вкладки (полная тишина).
 pub const VOLUME_MIN: u32 = 0;
 /// Стандартная громкость вкладки без усиления.
@@ -29,8 +31,35 @@ pub const VOLUME_DEFAULT: u32 = 100;
 pub const VOLUME_MAX: u32 = 600;
 /// Доля ширины дорожки ползунка, соответствующая 100% (0–100% слева, 100–600% справа).
 pub const NORMAL_MARK_POS: f32 = 0.35;
-/// Быстрые пресеты громкости в карточке усилителя звука.
-pub const VOLUME_PRESETS: [u32; 6] = [0, 50, 100, 200, 400, 600];
+
+pub const ICON_VOL_HIGH: &str = "\u{E767}";
+pub const ICON_VOL_LOW: &str = "\u{E993}";
+pub const ICON_VOL_MUTE: &str = "\u{E74F}";
+
+const BOOST_WARN: Rgba = [0.97, 0.68, 0.34, 1.0];
+const ERR_RED: Rgba = [0.96, 0.42, 0.48, 1.0];
+
+/// Иконка динамика Segoe Fluent Icons для текущего уровня громкости.
+pub const fn volume_icon_glyph(vol: u32, site_muted: bool) -> &'static str {
+    if site_muted || vol == 0 {
+        ICON_VOL_MUTE
+    } else if vol <= 50 {
+        ICON_VOL_LOW
+    } else {
+        ICON_VOL_HIGH
+    }
+}
+
+/// Акцентный цвет индикатора громкости (красный при муте, фиолетовый до 300%, янтарный выше 300%).
+pub const fn volume_accent_color(vol: u32, site_muted: bool) -> Rgba {
+    if site_muted || vol == 0 {
+        ERR_RED
+    } else if vol > 300 {
+        BOOST_WARN
+    } else {
+        theme::ACCENT
+    }
+}
 
 /// Ограничивает процент громкости допустимым диапазоном `0..=600`.
 pub const fn clamp_volume(vol: u32) -> u32 {
@@ -670,7 +699,7 @@ mod tests {
         assert_eq!(slider_to_volume(NORMAL_MARK_POS + 0.004, true), 100);
         assert_eq!(slider_to_volume(1.0, true), 600);
 
-        for &preset in &VOLUME_PRESETS {
+        for preset in [0u32, 50, 100, 200, 400, 600] {
             let pos = volume_to_slider(preset);
             assert_eq!(slider_to_volume(pos, false), preset);
         }
