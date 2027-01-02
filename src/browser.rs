@@ -12,6 +12,7 @@ use crate::downloads::DownloadSummary;
 use crate::gfx::{Label, Quad, Text};
 use crate::settings::ToolbarButton;
 use crate::site_permissions::{CertErrorInfo, ConnectionSecurity};
+use crate::sound_booster::{VOLUME_DEFAULT, clamp_volume, format_volume};
 use crate::theme::{self, Rgba, mix, with_alpha};
 
 pub const STRIP_H: f32 = 38.0;
@@ -105,9 +106,11 @@ pub enum Hit {
     Resize(ResizeDirection),
     Tab(u64),
     TabClose(u64),
+    TabAudio(u64),
     Button(Btn),
     ToolbarButton(ToolbarButton),
     SiteInfo,
+    SoundBooster,
     Address,
     IncognitoBadge,
     SavePromptAccept,
@@ -126,7 +129,7 @@ impl Hit {
     /// Действие средней кнопки мыши: по вкладке — закрыть, по пустому месту полосы — новая вкладка
     pub fn middle_action(self) -> Option<MiddleAction> {
         match self {
-            Self::Tab(id) | Self::TabClose(id) => Some(MiddleAction::CloseTab(id)),
+            Self::Tab(id) | Self::TabClose(id) | Self::TabAudio(id) => Some(MiddleAction::CloseTab(id)),
             Self::Caption => Some(MiddleAction::NewTab),
             _ => None,
         }
@@ -158,6 +161,7 @@ struct ToolbarLayout {
     download_pill: Option<R>,
     field: R,
     site_info: R,
+    sound_booster: Option<(R, bool)>,
 }
 
 /// Состояние первичного показа вкладки: пока внутренние окна WebView2
@@ -344,6 +348,17 @@ pub struct Tab {
     pub webview: WebView,
     pub title: String,
     pub url: String,
+    /// Черновик текста, набранного пользователем в адресной строке для этой вкладки
+    /// (сохраняется при снятии фокуса кликом мимо строки, сбрасывается по Esc или переходу)
+    pub url_draft: Option<String>,
+    /// Громкость вкладки в процентах (`0..=600`, по умолчанию `100`)
+    pub volume: u32,
+    /// Последняя ненулевая громкость до нажатия «Выключить звук» (для возврата одним кликом)
+    pub volume_before_mute: u32,
+    /// Вкладка в данный момент воспроизводит звук
+    pub audible: bool,
+    /// Звук сайта этой вкладки отключён в «Разрешениях сайтов»
+    pub site_muted: bool,
     pub load: TabLoad,
     label: Label,
     width: Spring,
@@ -354,6 +369,7 @@ pub struct Tab {
     close_slot: Anim,
     hover: Anim,
     close_hover: Anim,
+    audio_hover: Anim,
     active: Anim,
     /// Интенсивность верхней подсветки угасающей вкладки (0..1)
     trace: Anim,
@@ -614,6 +630,8 @@ pub struct Field {
     /// Начало выделения (байтовый индекс). Если `anchor == cursor`, выделения нет.
     pub anchor: usize,
     pub focused: bool,
+    /// Пользователь редактировал текст (или в поле открыт ранее сохранённый черновик)
+    pub dirty: bool,
     focus: Anim,
     hover: Anim,
     label: Label,
@@ -662,16 +680,23 @@ impl Field {
         self.text.replace_range(r.clone(), "");
         self.cursor = r.start;
         self.anchor = r.start;
+        self.dirty = true;
         self.keep_scroll = false;
         self.blink_epoch = std::time::Instant::now();
         true
     }
 
+    #[cfg(test)]
     pub fn focus_with(&mut self, text: &str) {
+        self.focus_with_dirty(text, false);
+    }
+
+    pub fn focus_with_dirty(&mut self, text: &str, dirty: bool) {
         self.text = text.to_string();
         self.anchor = 0;
         self.cursor = self.text.len();
         self.focused = true;
+        self.dirty = dirty;
         self.scroll = 0.0;
         self.keep_scroll = true;
         self.blink_epoch = std::time::Instant::now();
@@ -679,13 +704,17 @@ impl Field {
 
     pub fn blur(&mut self) {
         self.focused = false;
+        self.dirty = false;
         self.anchor = self.cursor;
         self.keep_scroll = false;
     }
 
     pub fn insert(&mut self, s: &str) {
-        self.delete_selection();
+        let had_sel = self.delete_selection();
         let s: String = s.chars().filter(|c| !c.is_control()).collect();
+        if !s.is_empty() || had_sel {
+            self.dirty = true;
+        }
         self.text.insert_str(self.cursor, &s);
         self.cursor += s.len();
         self.anchor = self.cursor;
@@ -698,7 +727,10 @@ impl Field {
             return;
         }
         let start = if word { self.word_left() } else { self.prev_char() };
-        self.text.replace_range(start..self.cursor, "");
+        if start < self.cursor {
+            self.text.replace_range(start..self.cursor, "");
+            self.dirty = true;
+        }
         self.cursor = start;
         self.anchor = start;
         self.keep_scroll = false;
@@ -712,6 +744,7 @@ impl Field {
         if self.cursor < self.text.len() {
             let end = if word { self.word_right() } else { self.next_char() };
             self.text.replace_range(self.cursor..end, "");
+            self.dirty = true;
         }
         self.anchor = self.cursor;
         self.keep_scroll = false;
@@ -849,6 +882,19 @@ pub struct Browser {
     ic_lock: Label,
     ic_warn: Label,
     ic_info: Label,
+    ic_vol_high: Label,
+    ic_vol_low: Label,
+    ic_vol_mute: Label,
+    ic_tab_vol_high: Label,
+    ic_tab_vol_low: Label,
+    ic_tab_vol_mute: Label,
+    /// Кнопка усилителя звука справа внутри адресной строки
+    pub sound_booster_enabled: bool,
+    pub sound_booster_open: bool,
+    sound_badge_text: String,
+    sound_badge_label: Label,
+    sound_booster_hover: Anim,
+    sound_booster_press: Anim,
     /// Кнопка сведений о странице (замок в левой части адресной строки)
     pub site_icon: SiteIconKind,
     pub site_perms_active: bool,
@@ -903,6 +949,32 @@ pub fn is_home(url: &str) -> bool {
     url.is_empty() || url.starts_with("about:") || url.starts_with("data:")
 }
 
+/// Текст, который отображается в адресной строке вне фокуса:
+/// набранный черновик пользователя, иначе адрес сайта (или пусто для «Главной»).
+fn unfocused_field_display<'a>(url: &'a str, draft: Option<&'a str>) -> &'a str {
+    if let Some(d) = draft
+        && !d.is_empty()
+    {
+        clip_unfocused_url(d)
+    } else if !is_home(url) {
+        clip_unfocused_url(display_url(url))
+    } else {
+        ""
+    }
+}
+
+/// Какой черновик сохранить при снятии фокуса с адресной строки.
+/// Если пользователь не правил текст (`dirty == false`), прежний черновик не меняется.
+fn draft_after_blur(prev_draft: Option<String>, text: &str, dirty: bool) -> Option<String> {
+    if !dirty {
+        prev_draft
+    } else if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
 /// Ограничивает длину отображаемого URL в неактивной адресной строке без выделений памяти.
 fn clip_unfocused_url(url: &str) -> &str {
     match url.char_indices().nth(UNFOCUSED_URL_MAX_CHARS) {
@@ -929,6 +1001,7 @@ impl Browser {
                 cursor: 0,
                 anchor: 0,
                 focused: false,
+                dirty: false,
                 focus: Anim::new(0.0, FAST),
                 hover: Anim::new(0.0, FAST),
                 label: Label::new(fs, 13.5),
@@ -976,6 +1049,18 @@ impl Browser {
             ic_lock: Label::icon(fs, 13.0, "\u{E72E}", s),
             ic_warn: Label::icon(fs, 13.0, "\u{E7BA}", s),
             ic_info: Label::icon(fs, 13.0, "\u{E946}", s),
+            ic_vol_high: Label::icon(fs, 13.0, "\u{E767}", s),
+            ic_vol_low: Label::icon(fs, 13.0, "\u{E993}", s),
+            ic_vol_mute: Label::icon(fs, 13.0, "\u{E74F}", s),
+            ic_tab_vol_high: Label::icon(fs, 11.0, "\u{E767}", s),
+            ic_tab_vol_low: Label::icon(fs, 11.0, "\u{E993}", s),
+            ic_tab_vol_mute: Label::icon(fs, 11.0, "\u{E74F}", s),
+            sound_booster_enabled: true,
+            sound_booster_open: false,
+            sound_badge_text: String::new(),
+            sound_badge_label: Label::bold(fs, 11.0),
+            sound_booster_hover: Anim::new(0.0, FAST),
+            sound_booster_press: Anim::new(0.0, FAST * 1.5),
             site_icon: SiteIconKind::Internal,
             site_perms_active: false,
             site_perm_pending: false,
@@ -1100,6 +1185,11 @@ impl Browser {
                 webview,
                 title: title.to_string(),
                 url: String::new(),
+                url_draft: None,
+                volume: VOLUME_DEFAULT,
+                volume_before_mute: VOLUME_DEFAULT,
+                audible: false,
+                site_muted: false,
                 load: TabLoad::default(),
                 label,
                 width: Spring::new(0.0, TAB_OMEGA).with_eps(TAB_WIDTH_EPS),
@@ -1107,6 +1197,7 @@ impl Browser {
                 close_slot: Anim::new(close_slot, FAST),
                 hover: Anim::new(0.0, FAST),
                 close_hover: Anim::new(0.0, FAST),
+                audio_hover: Anim::new(0.0, FAST),
                 active: Anim::new(0.0, FAST),
                 trace: Anim::new(0.0, NORMAL),
                 closing: false,
@@ -1377,9 +1468,18 @@ impl Browser {
             &mut self.ic_lock,
             &mut self.ic_warn,
             &mut self.ic_info,
+            &mut self.ic_vol_high,
+            &mut self.ic_vol_low,
+            &mut self.ic_vol_mute,
+            &mut self.ic_tab_vol_high,
+            &mut self.ic_tab_vol_low,
+            &mut self.ic_tab_vol_mute,
         ] {
             let t = l.text().to_string();
             l.set(fs, &t, scale);
+        }
+        if !self.sound_badge_text.is_empty() {
+            self.sound_badge_label.set(fs, &self.sound_badge_text, scale);
         }
         for l in &mut self.tb_icons {
             let t = l.text().to_string();
@@ -1606,8 +1706,25 @@ impl Browser {
             h: field_h,
         };
         let site_info = R { x: field.x + 4.0, y: field.y + 4.0, w: 26.0, h: field.h - 8.0 };
+        let sound_booster = if self.sound_booster_enabled && field.w >= 140.0 {
+            let bh = field.h - 8.0;
+            let by = field.y + 4.0;
+            if !self.sound_badge_text.is_empty() {
+                let lw = self.sound_badge_label.width() / self.scale;
+                let full_w = 24.0 + lw + 8.0;
+                if full_w <= field.w - 96.0 {
+                    Some((R { x: field.x + field.w - full_w - 4.0, y: by, w: full_w, h: bh }, true))
+                } else {
+                    Some((R { x: field.x + field.w - 30.0, y: by, w: 26.0, h: bh }, false))
+                }
+            } else {
+                Some((R { x: field.x + field.w - 30.0, y: by, w: 26.0, h: bh }, false))
+            }
+        } else {
+            None
+        };
 
-        ToolbarLayout { incognito, save_prompt, download_pill, field, site_info }
+        ToolbarLayout { incognito, save_prompt, download_pill, field, site_info, sound_booster }
     }
 
     /// Значок «Инкогнито» справа от адресной строки (только в окне инкогнито).
@@ -1654,6 +1771,66 @@ impl Browser {
     pub fn site_info_anchor(&self) -> (f32, f32) {
         let fr = self.field_rect();
         (fr.x, fr.y + fr.h + 4.0)
+    }
+
+    /// Точка привязки карточки «Усилитель звука» (правый нижний угол кнопки в адресной строке).
+    pub fn sound_booster_anchor(&self) -> (f32, f32) {
+        if let Some((sr, _)) = self.toolbar_layout().sound_booster {
+            (sr.x + sr.w, sr.y + sr.h + 6.0)
+        } else {
+            let fr = self.field_rect();
+            (fr.x + fr.w, fr.y + fr.h + 4.0)
+        }
+    }
+
+    /// Точка привязки карточки «Усилитель звука» под конкретной вкладкой в верхней полосе.
+    pub fn tab_audio_anchor(&self, tab_id: u64) -> Option<(f32, f32)> {
+        let t = self.tab(tab_id)?;
+        let r = Self::tab_rect(t);
+        let ax = if self.tab_audio_visible(t) {
+            let ar = Self::tab_audio_rect_for(r);
+            ar.x + ar.w * 0.5
+        } else {
+            r.x + r.w * 0.5
+        };
+        Some((ax, r.y + r.h + 6.0))
+    }
+
+    /// Синхронизирует текст бейджа громкости (например, `"200%"`) в кнопке усилителя звука.
+    pub fn sync_sound_badge(&mut self, fs: &mut FontSystem) {
+        let next = if !self.sound_booster_enabled {
+            String::new()
+        } else if let Some(t) = self.active_tab() {
+            let vol = clamp_volume(t.volume);
+            if vol != VOLUME_DEFAULT {
+                format_volume(vol)
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        if self.sound_badge_text != next {
+            if !next.is_empty() {
+                self.sound_badge_label.set(fs, &next, self.scale);
+            }
+            self.sound_badge_text = next;
+        }
+    }
+
+    fn tab_audio_rect_for(r: R) -> R {
+        R { x: r.x + 6.0, y: r.y + 4.0, w: 20.0, h: 20.0 }
+    }
+
+    fn tab_audio_rect(t: &Tab) -> R {
+        Self::tab_audio_rect_for(Self::tab_rect(t))
+    }
+
+    fn tab_audio_visible(&self, t: &Tab) -> bool {
+        self.sound_booster_enabled
+            && !t.closing
+            && t.width.value >= 64.0
+            && (t.audible || t.volume != VOLUME_DEFAULT || t.site_muted)
     }
 
     fn tab_rect(t: &Tab) -> R {
@@ -1764,6 +1941,11 @@ impl Browser {
             if tl.site_info.contains(p) {
                 return Hit::SiteInfo;
             }
+            if let Some((sr, _)) = tl.sound_booster
+                && sr.contains(p)
+            {
+                return Hit::SoundBooster;
+            }
             if tl.field.contains(p) {
                 return Hit::Address;
             }
@@ -1785,12 +1967,18 @@ impl Browser {
             if self.close_visible(t) && Self::tab_close_rect(t).contains(p) {
                 return Hit::TabClose(t.id);
             }
+            if self.tab_audio_visible(t) && Self::tab_audio_rect(t).contains(p) {
+                return Hit::TabAudio(t.id);
+            }
             return Hit::Tab(t.id);
         }
         for (i, t) in self.tabs.iter().filter(|t| !t.closing).enumerate() {
             if self.tab_hit_rect(t, i == 0).contains(p) {
                 if self.close_visible(t) && Self::tab_close_rect(t).contains(p) {
                     return Hit::TabClose(t.id);
+                }
+                if self.tab_audio_visible(t) && Self::tab_audio_rect(t).contains(p) {
+                    return Hit::TabAudio(t.id);
                 }
                 return Hit::Tab(t.id);
             }
@@ -1816,6 +2004,8 @@ impl Browser {
         self.field.hover.snap(0.0);
         self.site_info_hover.snap(0.0);
         self.site_info_press.snap(0.0);
+        self.sound_booster_hover.snap(0.0);
+        self.sound_booster_press.snap(0.0);
         self.incognito_hover.snap(0.0);
         self.incognito_press.snap(0.0);
         self.save_prompt_hover.snap(0.0);
@@ -1836,6 +2026,7 @@ impl Browser {
         for t in &mut self.tabs {
             t.hover.snap(0.0);
             t.close_hover.snap(0.0);
+            t.audio_hover.snap(0.0);
         }
     }
 
@@ -1867,8 +2058,9 @@ impl Browser {
             if !t.closing {
                 t.close_slot.set(if target_w > 72.0 || t.id == active { 1.0 } else { 0.0 });
             }
-            t.hover.set(if !t.closing && matches!(hover, Hit::Tab(id) | Hit::TabClose(id) if id == t.id) { 1.0 } else { 0.0 });
+            t.hover.set(if !t.closing && matches!(hover, Hit::Tab(id) | Hit::TabClose(id) | Hit::TabAudio(id) if id == t.id) { 1.0 } else { 0.0 });
             t.close_hover.set(if !t.closing && hover == Hit::TabClose(t.id) { 1.0 } else { 0.0 });
+            t.audio_hover.set(if !t.closing && hover == Hit::TabAudio(t.id) { 1.0 } else { 0.0 });
             t.active.set(if t.id == active && !t.closing { 1.0 } else { 0.0 });
             t.trace.set(trace_target_for(&self.visit_history, active, trace_enabled, trace_limit, t.id, t.closing));
             t.drag_lift.set(if is_dragged { 1.0 } else { 0.0 });
@@ -1885,6 +2077,7 @@ impl Browser {
             busy |= w_busy || o_busy || c_busy || d_busy;
             busy |= t.hover.step(dt);
             busy |= t.close_hover.step(dt);
+            busy |= t.audio_hover.step(dt);
             busy |= t.active.step(dt);
             busy |= t.trace.step(dt);
             busy |= t.drag_lift.step(dt);
@@ -1975,9 +2168,11 @@ impl Browser {
         }
 
         self.field.focus.set(if self.field.focused { 1.0 } else { 0.0 });
-        self.field.hover.set(if matches!(hover, Hit::Address | Hit::SiteInfo) { 1.0 } else { 0.0 });
+        self.field.hover.set(if matches!(hover, Hit::Address | Hit::SiteInfo | Hit::SoundBooster) { 1.0 } else { 0.0 });
         self.site_info_hover.set(if hover == Hit::SiteInfo { 1.0 } else { 0.0 });
         self.site_info_press.set(if pressed == Some(Hit::SiteInfo) && hover == Hit::SiteInfo { 1.0 } else { 0.0 });
+        self.sound_booster_hover.set(if hover == Hit::SoundBooster { 1.0 } else { 0.0 });
+        self.sound_booster_press.set(if pressed == Some(Hit::SoundBooster) && hover == Hit::SoundBooster { 1.0 } else { 0.0 });
         self.incognito_hover.set(if hover == Hit::IncognitoBadge { 1.0 } else { 0.0 });
         self.incognito_press.set(if pressed == Some(Hit::IncognitoBadge) && hover == Hit::IncognitoBadge { 1.0 } else { 0.0 });
         self.save_prompt_hover.set(if hover == Hit::SavePromptAccept { 1.0 } else { 0.0 });
@@ -1987,6 +2182,8 @@ impl Browser {
         busy |= self.field.hover.step(dt);
         busy |= self.site_info_hover.step(dt);
         busy |= self.site_info_press.step(dt);
+        busy |= self.sound_booster_hover.step(dt);
+        busy |= self.sound_booster_press.step(dt);
         busy |= self.incognito_hover.step(dt);
         busy |= self.incognito_press.step(dt);
         busy |= self.save_prompt_hover.step(dt);
@@ -2069,12 +2266,50 @@ impl Browser {
         busy
     }
 
-    /// Обновляет текст адресной строки (вне фокуса — адрес активной вкладки).
+    /// Снимает фокус с адресной строки, сохраняя набранный пользователем черновик на активной вкладке.
+    pub fn blur_field(&mut self) {
+        if !self.field.focused {
+            return;
+        }
+        let dirty = self.field.dirty;
+        let text = &self.field.text;
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == self.active) {
+            let prev = t.url_draft.take();
+            t.url_draft = draft_after_blur(prev, text, dirty);
+        }
+        self.field.blur();
+    }
+
+    /// Сбрасывает черновик активной вкладки и снимает фокус с адресной строки (по Esc / переходу / «Главная»).
+    pub fn revert_field(&mut self) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == self.active) {
+            t.url_draft = None;
+        }
+        self.field.blur();
+    }
+
+    /// Возвращает текст для фокуса адресной строки и признак, что это уже начатый черновик.
+    pub fn active_field_text_for_focus(&self) -> (String, bool) {
+        let Some(t) = self.active_tab() else {
+            return (String::new(), false);
+        };
+        if let Some(draft) = &t.url_draft {
+            return (draft.clone(), true);
+        }
+        if is_home(&t.url) {
+            (String::new(), false)
+        } else {
+            (t.url.clone(), false)
+        }
+    }
+
+    /// Обновляет текст адресной строки (вне фокуса — черновик активной вкладки или её адрес).
     /// Без выделений памяти и с безопасным ограничением длины неактивного URL.
     pub fn sync_field_label(&mut self, fs: &mut FontSystem) {
+        self.sync_sound_badge(fs);
         let s = self.scale;
-        let fr = self.field_rect();
         let text_left = self.field_text_left();
+        let text_right = self.field_text_right();
         let active_id = self.active;
         let tabs = &self.tabs;
         let field = &mut self.field;
@@ -2084,12 +2319,11 @@ impl Browser {
             let display = tabs
                 .iter()
                 .find(|t| t.id == active_id)
-                .filter(|t| !is_home(&t.url))
-                .map_or("", |t| clip_unfocused_url(display_url(&t.url)));
+                .map_or("", |t| unfocused_field_display(&t.url, t.url_draft.as_deref()));
             field.label.set(fs, display, s);
         }
         // Горизонтальная прокрутка, чтобы курсор был виден
-        let inner = (fr.x + fr.w - FIELD_PAD - text_left).max(16.0) * s;
+        let inner = (text_right - text_left).max(16.0) * s;
         if field.focused {
             if !field.keep_scroll {
                 let cx = field.label.caret_x(field.cursor);
@@ -2107,8 +2341,12 @@ impl Browser {
     }
 
     fn field_text_right(&self) -> f32 {
-        let fr = self.field_rect();
-        (fr.x + fr.w - FIELD_PAD).max(self.field_text_left() + 16.0)
+        let tl = self.toolbar_layout();
+        let right = match tl.sound_booster {
+            Some((sr, _)) => sr.x - 6.0,
+            None => tl.field.x + tl.field.w - FIELD_PAD,
+        };
+        right.max(self.field_text_left() + 16.0)
     }
 
     fn field_max_scroll(&self) -> f32 {
@@ -2318,6 +2556,11 @@ impl Browser {
                     active: t.active.value,
                     close_slot: t.close_slot.value,
                     close_hover: t.close_hover.value,
+                    show_audio: self.tab_audio_visible(t),
+                    audio_hover: t.audio_hover.value,
+                    audible: t.audible,
+                    site_muted: t.site_muted,
+                    volume: t.volume,
                     trace: t.trace.value,
                     lift: t.drag_lift.value,
                     label: &t.label,
@@ -2338,6 +2581,11 @@ impl Browser {
                     active: t.active.value,
                     close_slot: t.close_slot.value,
                     close_hover: t.close_hover.value,
+                    show_audio: self.tab_audio_visible(t),
+                    audio_hover: t.audio_hover.value,
+                    audible: t.audible,
+                    site_muted: t.site_muted,
+                    volume: t.volume,
                     trace: t.trace.value,
                     lift: t.drag_lift.value,
                     label: &t.label,
@@ -2618,12 +2866,86 @@ impl Browser {
             }
         }
 
+        // Кнопка усилителя звука справа внутри адресной строки
+        if let Some((sr, show_text)) = tl.sound_booster {
+            let active_tab = self.active_tab();
+            let vol = active_tab.map_or(VOLUME_DEFAULT, |t| clamp_volume(t.volume));
+            let audible = active_tab.is_some_and(|t| t.audible);
+            let site_muted = active_tab.is_some_and(|t| t.site_muted);
+            let hv = self.sound_booster_hover.value;
+            let pr = self.sound_booster_press.value;
+            let muted = site_muted || vol == 0;
+            let boosted = !muted && vol > VOLUME_DEFAULT;
+            let accent_col = crate::sound_booster_ui::volume_accent_color(vol, site_muted);
+
+            if muted {
+                let c = mix(with_alpha(accent_col, 0.18), with_alpha(accent_col, 0.34), hv.max(if self.sound_booster_open { 0.8 } else { 0.0 }));
+                bg.push(Quad::new(sr.px(s), c, 7.0 * s).with_border(1.0 * s, with_alpha(accent_col, 0.45)));
+            } else if boosted || self.sound_booster_open {
+                let base = if boosted { with_alpha(accent_col, 0.18) } else { with_alpha(theme::ACCENT_DIM, 0.50) };
+                let hot = with_alpha(accent_col, 0.34);
+                let c = mix(mix(base, hot, hv), theme::PRESS, pr * 0.4);
+                bg.push(
+                    Quad::new(sr.px(s), c, 7.0 * s)
+                        .with_border(1.0 * s, with_alpha(accent_col, if boosted { 0.52 } else { 0.42 })),
+                );
+            } else if hv > 0.001 {
+                let c = mix(with_alpha(theme::HOVER, hv * 1.45), theme::PRESS, pr * 0.6);
+                bg.push(Quad::new(sr.px(s), c, 7.0 * s));
+            }
+
+            let ic_lab = if muted {
+                &self.ic_vol_mute
+            } else if vol <= 50 {
+                &self.ic_vol_low
+            } else {
+                &self.ic_vol_high
+            };
+            let ic_col = if muted || boosted || self.sound_booster_open {
+                mix(accent_col, [1.0; 4], hv * 0.25)
+            } else if audible {
+                mix(theme::ACCENT, theme::TEXT, hv * 0.35)
+            } else {
+                mix(theme::TEXT_DIM, theme::TEXT, hv)
+            };
+
+            if show_text {
+                let ic_r = R { x: sr.x + 4.0, y: sr.y, w: 18.0, h: sr.h };
+                self.icon(ic_lab, ic_r, ic_col, texts);
+                let lx = (sr.x + 23.0) * s;
+                let ly = (sr.y + sr.h * 0.5) * s - self.sound_badge_label.line_h() * 0.5;
+                texts.push(Text {
+                    label: &self.sound_badge_label,
+                    x: lx,
+                    y: ly,
+                    clip: sr.px(s).into_clip(),
+                    color: if muted || boosted {
+                        mix(accent_col, theme::TEXT, 0.35 + hv * 0.3)
+                    } else {
+                        mix(theme::TEXT_DIM, theme::TEXT, 0.5 + hv * 0.5)
+                    },
+                });
+            } else {
+                self.icon(ic_lab, sr, ic_col, texts);
+                if audible && !muted && !boosted {
+                    let d = 4.5;
+                    fg.push(Quad::new(
+                        R { x: sr.x + sr.w - 6.0, y: sr.y + 2.5, w: d, h: d }.px(s),
+                        [0.40, 0.84, 0.58, 1.0],
+                        d * 0.5 * s,
+                    ));
+                }
+            }
+        }
+
         let text_left = self.field_text_left();
+        let text_right = self.field_text_right();
         let text_x = text_left * s - f.scroll;
         let lh = f.label.line_h();
         let ty = (fr.y + fr.h * 0.5) * s - lh * 0.5;
-        let clip = [(text_left - 2.0) * s, fr.y * s, (fr.x + fr.w - FIELD_PAD + 2.0) * s, (fr.y + fr.h) * s];
-        let placeholder = !f.focused && self.active_tab().is_none_or(|t| is_home(&t.url));
+        let clip = [(text_left - 2.0) * s, fr.y * s, (text_right + 2.0) * s, (fr.y + fr.h) * s];
+        let has_draft = self.active_tab().is_some_and(|t| t.url_draft.is_some());
+        let placeholder = !f.focused && !has_draft && self.active_tab().is_none_or(|t| is_home(&t.url));
         if f.focused
             && let Some(sel) = f.selection_range()
         {
@@ -2697,8 +3019,35 @@ impl Browser {
         }
 
         let right_pad = 10.0 + 20.0 * tv.close_slot;
-        let tx = r.x + 12.0;
+        let tx = if tv.show_audio { r.x + 28.0 } else { r.x + 12.0 };
         let text_right = r.x + r.w - right_pad;
+
+        if tv.show_audio {
+            let ar = Self::tab_audio_rect_for(r);
+            let vol = clamp_volume(tv.volume);
+            let muted = tv.site_muted || vol == 0;
+            let hv_a = tv.audio_hover * vis;
+            if hv_a > 0.001 {
+                fg.push(Quad::new(ar.px(s), with_alpha(theme::HOVER, hv_a * 1.5), 6.0 * s));
+            }
+            let ic_lab = if muted {
+                &self.ic_tab_vol_mute
+            } else if vol <= 50 {
+                &self.ic_tab_vol_low
+            } else {
+                &self.ic_tab_vol_high
+            };
+            let base_col = if muted {
+                [0.96, 0.42, 0.48, 1.0]
+            } else if vol > 300 {
+                [0.97, 0.68, 0.34, 1.0]
+            } else if vol > VOLUME_DEFAULT || tv.audible {
+                pal.accent
+            } else {
+                theme::TEXT_DIM
+            };
+            self.icon(ic_lab, ar, with_alpha(mix(base_col, theme::TEXT, tv.audio_hover * 0.35), vis), texts);
+        }
         let avail_w = text_right - tx;
         if avail_w > 0.5 {
             let text_a = vis * (avail_w / 10.0).clamp(0.0, 1.0);
@@ -2774,6 +3123,11 @@ struct TabVisual<'a> {
     active: f32,
     close_slot: f32,
     close_hover: f32,
+    show_audio: bool,
+    audio_hover: f32,
+    audible: bool,
+    site_muted: bool,
+    volume: u32,
     trace: f32,
     lift: f32,
     label: &'a Label,
@@ -3420,6 +3774,11 @@ mod tests {
                         active: 0.0,
                         close_slot: 1.0,
                         close_hover,
+                        show_audio: false,
+                        audio_hover: 0.0,
+                        audible: false,
+                        site_muted: false,
+                        volume: VOLUME_DEFAULT,
                         trace: trace_a,
                         lift: 0.0,
                         label: &label,
@@ -3645,6 +4004,11 @@ mod tests {
                 active: 1.0,
                 close_slot: 1.0,
                 close_hover: 0.0,
+                show_audio: false,
+                audio_hover: 0.0,
+                audible: false,
+                site_muted: false,
+                volume: VOLUME_DEFAULT,
                 trace: 0.0,
                 lift: 1.0,
                 label: &label,
@@ -4203,5 +4567,81 @@ mod tests {
         assert!(b.field.scroll > scroll_before, "expected autoscroll right");
         assert!(b.field.has_selection());
         b.end_field_drag();
+    }
+
+    #[test]
+    fn field_dirty_flag_and_sound_booster_toolbar_hit_behave_correctly() {
+        let mut fs = gfx::make_font_system();
+        let mut b = Browser::new(&mut fs, 1.0);
+        b.size = (1280.0, 800.0);
+
+        // 1. Редактирование адресной строки выставляет `dirty`, а простой фокус без ввода — нет
+        b.field.focus_with("https://example.com");
+        assert!(!b.field.dirty);
+        b.field.insert(" rust");
+        assert!(b.field.dirty);
+        assert_eq!(b.field.text, " rust");
+        b.field.blur();
+        assert!(!b.field.focused);
+        assert!(!b.field.dirty);
+
+        // Восстановление черновика сохраняет `dirty = true`
+        b.field.focus_with_dirty("запрос в поиске", true);
+        assert!(b.field.focused);
+        assert!(b.field.dirty);
+        assert_eq!(b.field.text, "запрос в поиске");
+
+        // Удаление одного символа Backspace тоже помечает поле изменённым
+        b.field.focus_with("hello");
+        b.field.move_to(5);
+        assert!(!b.field.dirty);
+        b.field.backspace(false);
+        assert!(b.field.dirty);
+        assert_eq!(b.field.text, "hell");
+
+        // 2. Кнопка «Усилитель звука» по умолчанию включена, кликабельна справа внутри адресной строки
+        //    и исчезает при выключении настройки
+        assert!(b.sound_booster_enabled);
+        let tl = b.toolbar_layout();
+        let (sr, _) = tl.sound_booster.expect("sound booster button must be present by default");
+        assert!(
+            b.field_text_right() < sr.x,
+            "address text right {} must stay left of sound booster button {}",
+            b.field_text_right(),
+            sr.x
+        );
+        assert_eq!(b.hit((sr.x + sr.w * 0.5, sr.y + sr.h * 0.5)), Hit::SoundBooster);
+        assert_eq!(b.hit((tl.field.x + 60.0, tl.field.y + tl.field.h * 0.5)), Hit::Address);
+
+        b.sound_booster_enabled = false;
+        assert!(b.toolbar_layout().sound_booster.is_none());
+        assert_eq!(b.hit((sr.x + sr.w * 0.5, sr.y + sr.h * 0.5)), Hit::Address);
+    }
+
+    #[test]
+    fn address_bar_draft_survives_blur_and_reverts_when_cleared() {
+        // На главной странице ввод сохраняется при клике мимо строки
+        let draft = draft_after_blur(None, "погода завтра", true);
+        assert_eq!(draft.as_deref(), Some("погода завтра"));
+        assert_eq!(unfocused_field_display("", draft.as_deref()), "погода завтра");
+
+        // Повторный фокус и потеря фокуса без правок (dirty=true из focus_with_dirty) сохраняют черновик
+        let still = draft_after_blur(draft.clone(), "погода завтра", true);
+        assert_eq!(still.as_deref(), Some("погода завтра"));
+
+        // На открытом сайте простой клик в строку и клик мимо (dirty=false) не сохраняют URL как черновик
+        let untouched = draft_after_blur(None, "https://example.com/", false);
+        assert_eq!(untouched, None);
+        assert_eq!(unfocused_field_display("https://example.com/", untouched.as_deref()), "example.com");
+
+        // Если пользователь начал печатать на открытом сайте и кликнул в сторону — текст остаётся видимым
+        let edited = draft_after_blur(None, "rust lang", true);
+        assert_eq!(edited.as_deref(), Some("rust lang"));
+        assert_eq!(unfocused_field_display("https://example.com/", edited.as_deref()), "rust lang");
+
+        // Если пользователь стёр всю строку и кликнул мимо — возвращается адрес открытого сайта
+        let cleared = draft_after_blur(edited, "", true);
+        assert_eq!(cleared, None);
+        assert_eq!(unfocused_field_display("https://example.com/", cleared.as_deref()), "example.com");
     }
 }

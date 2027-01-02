@@ -895,6 +895,7 @@ mod tests {
                     is_home: false,
                     is_loading: false,
                     is_muted: false,
+                    tab_volume: 100,
                     has_origin: true,
                     can_pin_home: true,
                     pin_status: PinStatus::NotPinned,

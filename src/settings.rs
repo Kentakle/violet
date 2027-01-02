@@ -503,6 +503,8 @@ pub struct Settings {
     pub lang: Lang,
     /// Сколько минут после закрытия меню открывать тот же раздел (0 — всегда первый)
     pub remember_minutes: u32,
+    /// Усилитель звука: независимый ползунок громкости (0–600%) для каждой вкладки
+    pub sound_booster: bool,
     /// Пользовательская папка загрузок (пусто — стандартная папка «Загрузки» Windows)
     pub download_dir: String,
     /// Всегда спрашивать, куда сохранить файл перед загрузкой
@@ -606,6 +608,7 @@ impl Default for Settings {
             autostart: false,
             lang: Lang::Ru,
             remember_minutes: 5,
+            sound_booster: true,
             download_dir: String::new(),
             download_ask_path: false,
             download_display_scope: HistoryDisplayScope::All,
@@ -726,6 +729,7 @@ impl Settings {
                         s.remember_minutes = n.min(REMEMBER_MAX);
                     }
                 }
+                "sound_booster" => s.sound_booster = v != "false",
                 "download_dir" => s.download_dir = v.trim().to_string(),
                 "download_ask_path" => s.download_ask_path = v == "true",
                 "download_display_scope" => {
@@ -892,6 +896,7 @@ impl Settings {
              search = {}\n\
              language = {}\n\
              remember_minutes = {}\n\
+             sound_booster = {}\n\
              download_ask_path = {}\n\
              download_display_scope = {}\n\
              download_display_limit = {}\n\
@@ -942,6 +947,7 @@ impl Settings {
             self.search.key(),
             self.lang.key(),
             self.remember_minutes,
+            self.sound_booster,
             self.download_ask_path,
             self.download_display_scope.key(),
             self.download_display_limit,
@@ -1516,5 +1522,20 @@ mod tests {
 
         // Legacy settings.ini без incognito_strict_tracking по умолчанию включает строгую защиту
         assert!(Settings::parse("search = google\n").incognito_strict_tracking);
+    }
+
+    #[test]
+    fn sound_booster_setting_defaults_enabled_and_roundtrips() {
+        let mut s = Settings::default();
+        assert!(s.sound_booster);
+        assert!(s.serialize().contains("sound_booster = true"));
+
+        s.sound_booster = false;
+        let ini = s.serialize();
+        assert!(ini.contains("sound_booster = false"));
+        assert!(!Settings::parse(&ini).sound_booster);
+
+        // Legacy settings.ini без ключа sound_booster оставляет усилитель звука включённым
+        assert!(Settings::parse("search = google\n").sound_booster);
     }
 }

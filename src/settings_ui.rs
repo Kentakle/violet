@@ -125,6 +125,7 @@ pub enum Field {
     Autostart,
     Language,
     Remember,
+    SoundBooster,
     DownloadDir,
     DownloadAskPath,
     DownloadDisplayScope,
@@ -189,12 +190,13 @@ pub enum Field {
 
 impl Field {
     #[cfg(test)]
-    const ALL: [Field; 60] = [
+    const ALL: [Field; 61] = [
         Field::Search,
         Field::RestoreTabs,
         Field::Autostart,
         Field::Language,
         Field::Remember,
+        Field::SoundBooster,
         Field::DownloadDir,
         Field::DownloadAskPath,
         Field::DownloadDisplayScope,
@@ -576,6 +578,23 @@ fn section_groups(section: Section, s: &Settings) -> Vec<Group> {
                         s.remember_minutes > 0,
                         s.remember_minutes < REMEMBER_MAX,
                     ),
+                )],
+            ),
+            Group::new(
+                lang.pick("Звук", "Sound"),
+                vec![Row::new(
+                    lang.pick("Усилитель звука", "Sound booster"),
+                    Some(
+                        lang.pick(
+                            "Ползунок громкости (0–600%) для каждой вкладки отдельно",
+                            "Per-tab volume slider and boost (0–600%)",
+                        )
+                        .into(),
+                    ),
+                    Ctl::Toggle(Field::SoundBooster, s.sound_booster),
+                )
+                .with_keywords(
+                    "звук громкость усилитель аудио вкладка ползунок бустер микшер тише громче 600 sound volume booster amplifier audio tab slider mixer",
                 )],
             ),
             Group::new(
@@ -1998,6 +2017,12 @@ impl SettingsUi {
     pub fn open_download_settings(&mut self, from_show: Option<f32>) {
         self.open_section(Section::General, from_show);
         self.pending_reveal_field = Some((Field::ManageDownloads, true));
+    }
+
+    /// Открывает «Общие» и прокручивает к настройке усилителя звука.
+    pub fn open_sound_settings(&mut self, from_show: Option<f32>) {
+        self.open_section(Section::General, from_show);
+        self.pending_reveal_field = Some((Field::SoundBooster, true));
     }
 
     /// Открывает «Приватность» и прокручивает к настройкам истории (все 5 строк сразу на экране).
@@ -6571,6 +6596,54 @@ mod tests {
             assert!(
                 hits.contains(&UiHit::Toggle(Field::IncognitoStrictTracking)),
                 "IncognitoStrictTracking missing ({lang:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn sound_booster_setting_is_searchable_clickable_and_unclipped() {
+        let mut fs = gfx::make_font_system();
+        let mut ui = SettingsUi::new();
+        let win = (1280.0, 800.0);
+
+        for lang in Lang::ALL {
+            let s = Settings { lang, ..Settings::default() };
+            assert!(s.sound_booster);
+
+            for q in [
+                lang.pick("усилитель звука", "sound booster"),
+                lang.pick("громкость", "volume"),
+            ] {
+                let found = search_groups(q, &s);
+                let fields: Vec<Field> = found.iter().flat_map(|g| &g.rows).filter_map(|r| r.ctl.field()).collect();
+                assert!(fields.contains(&Field::SoundBooster), "query {q:?} did not find SoundBooster ({lang:?})");
+            }
+
+            ui.snap_closed();
+            ui.open_sound_settings(Some(1.0));
+            ui.update(&mut fs, 1.0, 0.016, &s, win);
+            let mut bg = Vec::new();
+            let mut texts = Vec::new();
+            ui.build(&mut bg, &mut texts);
+            for t in &texts {
+                assert!(
+                    t.x + t.label.width() <= t.clip[2] + 1.5,
+                    "text clipped in Sound settings ({lang:?}): {:?}",
+                    t.label.text()
+                );
+            }
+            let mut hits = Vec::new();
+            for y in (160..660).step_by(6) {
+                for x in (480..1040).step_by(8) {
+                    let h = ui.hit((x as f32, y as f32));
+                    if h.clickable() && !hits.contains(&h) {
+                        hits.push(h);
+                    }
+                }
+            }
+            assert!(
+                hits.contains(&UiHit::Toggle(Field::SoundBooster)),
+                "SoundBooster toggle missing ({lang:?})"
             );
         }
     }

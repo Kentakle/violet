@@ -1,6 +1,6 @@
 [package]
 name = "violet"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2024"
 description = "Violet — лёгкий браузер: интерфейс на Rust + GPU, страницы через WebView2 (Windows) и WKWebView (macOS)"
 

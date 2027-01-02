@@ -32,6 +32,8 @@ mod session;
 mod settings;
 mod settings_ui;
 mod site_permissions;
+mod sound_booster;
+mod sound_booster_ui;
 mod speed_dial;
 mod theme;
 mod update_ui;
@@ -81,6 +83,7 @@ use settings::{
 };
 use settings_ui::{DragTarget, Field, Section, SettingsUi, UiHit};
 use site_permissions::{ConnectionSecurity, PermState, SitePermEvent, SitePermission, SitePermissions};
+use sound_booster_ui::{SoundAction, SoundBoosterCtx, SoundBoosterUi, SoundHit, SoundTabInfo};
 use speed_dial::{FaviconCache, HomeUnlocked, OpenTabHint, PinAction, PinStatus, SpeedDialStore, TileAccent};
 use update_ui::{UpdateHit, UpdateUi, UpdateUiAction};
 use updater::{CheckOrigin, CheckOutcome, UpdateEvent, UpdatePhase, UpdateState};
@@ -125,6 +128,8 @@ enum UserEvent {
     Nav(u64, NavEvent),
     /// Смена адреса без перезагрузки страницы (SPA: `history.pushState` на сайтах и в магазинах)
     UrlChanged(u64, String),
+    /// Вкладка начала или остановила воспроизведение звука
+    AudioPlaying(u64, bool),
     OpenTab(String),
     /// Горячая клавиша, нажатая, пока фокус в странице (повтор при удержании?)
     Hotkey(Action, bool),
@@ -194,6 +199,7 @@ enum OverlayKind {
     Passwords,
     Cookies,
     PageInfo,
+    SoundBooster,
     IncognitoInfo,
     ContextMenu,
     UpdatePopup,
@@ -244,6 +250,11 @@ struct State {
     /// Если «Сведения о сайте» открыты по ПКМ для фоновой вкладки — храним её ID,
     /// чтобы не переключаться на эту вкладку и не менять адресную строку.
     page_info_tab: Option<u64>,
+    sound_ui: SoundBoosterUi,
+    /// Вкладка, для которой открыт «Усилитель звука» (`None` — активная)
+    sound_tab: Option<u64>,
+    /// Выравнивание карточки усилителя звука по правому краю (кнопка в адресной строке) или по вкладке
+    sound_align_right: bool,
     context_menu_ui: ContextMenuUi,
     #[cfg(not(target_os = "windows"))]
     last_mac_ctx_link: Option<String>,
@@ -420,6 +431,7 @@ impl ApplicationHandler<UserEvent> for App {
         browser.placeholder = settings.search.placeholder(settings.lang);
         browser.set_tab_trace_config(settings.tab_traces, settings.tab_trace_limit, settings.tab_trace_color);
         browser.set_toolbar_buttons(&settings.toolbar_buttons);
+        browser.sound_booster_enabled = settings.sound_booster;
         context_menu::sync_page_menu_hook_config(settings.page_menu_mode, &settings.page_menu_items);
         downloads::sync_hook_config(&settings, incognito);
         let size = window.inner_size().to_logical::<f32>(scale as f64);
@@ -500,6 +512,9 @@ impl ApplicationHandler<UserEvent> for App {
             site_perms,
             page_info_ui: PageInfoUi::new(),
             page_info_tab: None,
+            sound_ui: SoundBoosterUi::new(),
+            sound_tab: None,
+            sound_align_right: true,
             context_menu_ui: ContextMenuUi::new(),
             #[cfg(not(target_os = "windows"))]
             last_mac_ctx_link: None,
@@ -739,7 +754,8 @@ impl ApplicationHandler<UserEvent> for App {
         // Незагруженная восстановленная вкладка держит пустышку — её события не нужны
         if let UserEvent::Title(id, _)
         | UserEvent::Nav(id, _)
-        | UserEvent::UrlChanged(id, _) = &ev
+        | UserEvent::UrlChanged(id, _)
+        | UserEvent::AudioPlaying(id, _) = &ev
         {
             if st.browser.tab(*id).is_some_and(|t| t.pending.is_some() || t.closing) {
                 return;
@@ -785,11 +801,17 @@ impl ApplicationHandler<UserEvent> for App {
                     st.source_tabs.remove(&id);
                 }
                 let new_host = site_permissions::extract_host(&url);
+                let active_id = st.browser.active;
+                let field_focused = st.browser.field.focused;
                 if let Some(t) = st.browser.tab_mut(id) {
                     if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
                         t.cert_error = None;
                     }
+                    let url_changed = t.url != url;
                     t.url = url.clone();
+                    if url_changed && !browser::is_home(&url) && (id != active_id || !field_focused) {
+                        t.url_draft = None;
+                    }
                 }
                 if !browser::is_home(&url) {
                     st.home_unlocked.remove(&id);
@@ -801,6 +823,15 @@ impl ApplicationHandler<UserEvent> for App {
                 st.sync_tab_mute(id);
                 st.sync_password_indicators();
                 st.sync_site_info_indicator();
+            }
+            UserEvent::AudioPlaying(id, playing) => {
+                if let Some(t) = st.browser.tab_mut(id)
+                    && !t.closing
+                    && t.audible != playing
+                {
+                    t.audible = playing;
+                    st.window.request_redraw();
+                }
             }
             UserEvent::OpenTab(url) => st.new_tab(Some(&url)),
             UserEvent::Exit => {}
@@ -853,6 +884,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if st.overlay == Some(OverlayKind::PageInfo) && st.page_info_ui.is_open() {
                     st.page_info_ui.close();
                 }
+                if st.overlay == Some(OverlayKind::SoundBooster) && st.sound_ui.is_open() {
+                    st.sound_ui.close();
+                }
                 if st.overlay == Some(OverlayKind::IncognitoInfo) && st.incognito_ui.is_open() {
                     st.incognito_ui.close();
                 }
@@ -902,7 +936,10 @@ impl ApplicationHandler<UserEvent> for App {
                     redraw = false;
                 }
                 if st.browser.field.focused {
-                    st.browser.field.blur();
+                    st.browser.blur_field();
+                    redraw = true;
+                }
+                if st.sound_ui.dragging.take().is_some() {
                     redraw = true;
                 }
                 if st.browser.pressed.take().is_some() {
@@ -951,7 +988,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
-                if st.browser.has_tab_drag() || st.browser.has_field_drag() || st.ui.dragging.is_some() {
+                if st.browser.has_tab_drag()
+                    || st.browser.has_field_drag()
+                    || st.ui.dragging.is_some()
+                    || st.sound_ui.dragging.is_some()
+                {
                     return;
                 }
                 st.cursor = (-1.0, -1.0);
@@ -1113,6 +1154,39 @@ impl State {
                 };
                 self.page_info_ui.update(&mut self.fonts, self.scale, dt, &ctx)
             }
+            Some(OverlayKind::SoundBooster) => {
+                let target_id = self.sound_target_tab_id();
+                let anchor = if self.sound_align_right {
+                    self.browser.sound_booster_anchor()
+                } else {
+                    self.browser
+                        .tab_audio_anchor(target_id)
+                        .unwrap_or_else(|| self.browser.sound_booster_anchor())
+                };
+                let tabs = self
+                    .browser
+                    .tabs
+                    .iter()
+                    .filter(|t| !t.closing)
+                    .map(|t| SoundTabInfo {
+                        id: t.id,
+                        title: t.title.clone(),
+                        volume: t.volume,
+                        audible: t.audible,
+                        site_muted: t.site_muted,
+                        active: t.id == self.browser.active,
+                    })
+                    .collect();
+                let ctx = SoundBoosterCtx {
+                    target_id,
+                    tabs,
+                    lang: self.settings.lang,
+                    anchor,
+                    align_right: self.sound_align_right,
+                    win: self.browser.size,
+                };
+                self.sound_ui.update(&mut self.fonts, self.scale, dt, &ctx)
+            }
             Some(OverlayKind::IncognitoInfo) => {
                 let ctx = IncognitoCtx {
                     open_tabs: self.browser.open_ids().len(),
@@ -1153,6 +1227,7 @@ impl State {
             Some(OverlayKind::Passwords) => self.pm_ui.finished_closing(),
             Some(OverlayKind::Cookies) => self.cookies_ui.finished_closing(),
             Some(OverlayKind::PageInfo) => self.page_info_ui.finished_closing(),
+            Some(OverlayKind::SoundBooster) => self.sound_ui.finished_closing(),
             Some(OverlayKind::IncognitoInfo) => self.incognito_ui.finished_closing(),
             Some(OverlayKind::ContextMenu) => self.context_menu_ui.finished_closing(),
             Some(OverlayKind::UpdatePopup) => self.update_ui.finished_closing(),
@@ -1171,6 +1246,11 @@ impl State {
                     self.page_info_ui.snap_closed();
                     self.page_info_tab = None;
                     self.browser.site_info_open = false;
+                }
+                Some(OverlayKind::SoundBooster) => {
+                    self.sound_ui.snap_closed();
+                    self.sound_tab = None;
+                    self.browser.sound_booster_open = false;
                 }
                 Some(OverlayKind::IncognitoInfo) => {
                     self.incognito_ui.snap_closed();
@@ -1216,7 +1296,15 @@ impl State {
             }
             self.try_reveal_active_tab();
             self.update_hover();
-            if !matches!(was, Some(OverlayKind::PageInfo | OverlayKind::IncognitoInfo | OverlayKind::ContextMenu)) {
+            if !matches!(
+                was,
+                Some(
+                    OverlayKind::PageInfo
+                        | OverlayKind::SoundBooster
+                        | OverlayKind::IncognitoInfo
+                        | OverlayKind::ContextMenu
+                )
+            ) {
                 self.maybe_present_pending_permission();
             }
             if !matches!(was, Some(OverlayKind::UpdatePopup)) {
@@ -1316,6 +1404,16 @@ impl State {
                     dim: [0.0; 4],
                     layer: gfx::Layer { bg: &self.obg, texts: &otexts, fg: &[] },
                     alpha: self.page_info_ui.alpha(),
+                    bounds,
+                })
+            }
+            Some(OverlayKind::SoundBooster) => {
+                let bounds = self.sound_ui.build(&mut self.obg, &mut otexts);
+                Some(gfx::Overlay {
+                    blur: 0.0,
+                    dim: [0.0; 4],
+                    layer: gfx::Layer { bg: &self.obg, texts: &otexts, fg: &[] },
+                    alpha: self.sound_ui.alpha(),
                     bounds,
                 })
             }
@@ -1746,7 +1844,8 @@ impl State {
 
             builder = builder
                 .with_back_forward_navigation_gestures(true)
-                .with_initialization_script(&mac_bridge_js);
+                .with_initialization_script(&mac_bridge_js)
+                .with_initialization_script(sound_booster::SOUND_BOOSTER_INIT_SCRIPT);
             #[cfg(target_os = "macos")]
             if let Some(store) = &self.incognito_data_store
                 && let Some(mtm) = objc2_foundation::MainThreadMarker::new()
@@ -1820,6 +1919,10 @@ impl State {
                             *g = new_url.to_string();
                         }
                         let _ = p_ipc.send_event(UserEvent::UrlChanged(id, new_url.to_string()));
+                        return;
+                    }
+                    if let Some(flag) = body.strip_prefix("VIOLET_TAB_AUDIO|") {
+                        let _ = p_ipc.send_event(UserEvent::AudioPlaying(id, flag.trim() == "1"));
                         return;
                     }
                     if body.starts_with("VIOLET_SRC_SNAP|") {
@@ -1974,9 +2077,13 @@ impl State {
                 let _ = p_ctx.send_event(UserEvent::PageContextMenu(req));
             });
         }
-        if let Some(u) = url
-            && self.site_perms.is_muted(u)
-        {
+        sound_booster::register_init_script(&webview);
+        let p_audio = self.proxy.clone();
+        sound_booster::hook_audio_playing(&webview, move |playing| {
+            let _ = p_audio.send_event(UserEvent::AudioPlaying(id, playing));
+        });
+        let initial_site_muted = url.is_some_and(|u| self.site_perms.is_muted(u));
+        if initial_site_muted {
             site_permissions::set_tab_muted(&webview, true);
         }
         // Стартуем загрузку после подписки на события WebView2, чтобы гарантированно
@@ -2015,6 +2122,7 @@ impl State {
         let wait_load = (url.is_none() || is_view_source) && lazy.is_none();
         if let Some(t) = self.browser.tab_mut(id) {
             t.reveal.wait_load = wait_load;
+            t.site_muted = initial_site_muted;
             if lazy.is_some() {
                 t.url = url.unwrap_or_default().to_string();
                 t.pending = Some(t.url.clone());
@@ -2079,6 +2187,8 @@ impl State {
     }
 
     fn activate(&mut self, id: u64) {
+        self.end_field_drag();
+        self.browser.blur_field();
         if self.browser.tab_drag_id().is_some_and(|drag_id| drag_id != id) {
             self.end_tab_drag(false);
         }
@@ -2157,10 +2267,7 @@ impl State {
         self.sync_password_indicators();
         self.sync_site_info_indicator();
         self.maybe_present_pending_permission();
-        self.end_field_drag();
-        if self.browser.field.focused {
-            self.browser.field.blur();
-        }
+        self.browser.sync_sound_badge(&mut self.fonts);
         self.window.request_redraw();
     }
 
@@ -2185,6 +2292,12 @@ impl State {
         self.history.forget_tab(id);
         self.home_unlocked.remove(&id);
         self.source_tabs.remove(&id);
+        if self.sound_tab == Some(id) {
+            self.sound_tab = None;
+            if self.overlay == Some(OverlayKind::SoundBooster) && self.sound_ui.is_open() {
+                self.sound_ui.close();
+            }
+        }
         self.dismiss_pending_for_tab(id);
         self.browser.forget_tab_trace(id);
         if let Some(t) = self.browser.tab_mut(id) {
@@ -2247,6 +2360,7 @@ impl State {
             Some(OverlayKind::Passwords) => self.pm_ui.is_open(),
             Some(OverlayKind::Cookies) => self.cookies_ui.is_open(),
             Some(OverlayKind::PageInfo) => self.page_info_ui.is_open(),
+            Some(OverlayKind::SoundBooster) => self.sound_ui.is_open(),
             Some(OverlayKind::IncognitoInfo) => self.incognito_ui.is_open(),
             Some(OverlayKind::ContextMenu) => self.context_menu_ui.is_open(),
             Some(OverlayKind::UpdatePopup) => self.update_ui.is_open(),
@@ -2266,13 +2380,12 @@ impl State {
     fn begin_overlay_transition(&mut self, kind: OverlayKind) -> (Option<f32>, bool) {
         self.end_tab_drag(false);
         self.end_field_drag();
-        if self.browser.field.focused {
-            self.browser.field.blur();
-        }
+        self.browser.blur_field();
         let is_blurred_modal = self.settings.backdrop_blur > 0
             && !matches!(
                 kind,
                 OverlayKind::PageInfo
+                    | OverlayKind::SoundBooster
                     | OverlayKind::IncognitoInfo
                     | OverlayKind::ContextMenu
                     | OverlayKind::UpdatePopup
@@ -2336,6 +2449,13 @@ impl State {
                         // должно плавно нарастать с нуля
                         0.0
                     }
+                    OverlayKind::SoundBooster => {
+                        self.sound_ui.close();
+                        self.sound_ui.snap_closed();
+                        self.sound_tab = None;
+                        self.browser.sound_booster_open = false;
+                        0.0
+                    }
                     OverlayKind::IncognitoInfo => {
                         self.incognito_ui.close();
                         self.incognito_ui.snap_closed();
@@ -2358,7 +2478,11 @@ impl State {
                 };
                 Some(if matches!(
                     kind,
-                    OverlayKind::PageInfo | OverlayKind::IncognitoInfo | OverlayKind::ContextMenu | OverlayKind::UpdatePopup
+                    OverlayKind::PageInfo
+                        | OverlayKind::SoundBooster
+                        | OverlayKind::IncognitoInfo
+                        | OverlayKind::ContextMenu
+                        | OverlayKind::UpdatePopup
                 ) {
                     0.0
                 } else {
@@ -2395,6 +2519,8 @@ impl State {
         self.overlay = Some(kind);
         self.browser.site_info_open = kind == OverlayKind::PageInfo
             && self.page_info_tab.is_none_or(|id| id == self.browser.active);
+        self.browser.sound_booster_open = kind == OverlayKind::SoundBooster
+            && self.sound_tab.is_none_or(|id| id == self.browser.active);
         self.browser.incognito_info_open = kind == OverlayKind::IncognitoInfo;
         #[cfg(target_os = "windows")]
         let bounds = self.page_bounds();
@@ -2409,7 +2535,8 @@ impl State {
                 t.reveal.nudge_restore_at = None;
                 #[cfg(target_os = "windows")]
                 if (kind == OverlayKind::Settings && t.reveal.ready && browser::is_home(&t.url))
-                    || (kind == OverlayKind::ContextMenu && t.reveal.ready)
+                    || ((kind == OverlayKind::ContextMenu || kind == OverlayKind::SoundBooster)
+                        && t.reveal.ready)
                 {
                     set_tab_clipped(t, true);
                     let _ = t.webview.focus_parent();
@@ -2465,6 +2592,7 @@ impl State {
                 }
                 OverlayKind::Cookies => self.cookies_ui.close(),
                 OverlayKind::PageInfo => self.page_info_ui.close(),
+                OverlayKind::SoundBooster => self.sound_ui.close(),
                 OverlayKind::IncognitoInfo => self.incognito_ui.close(),
                 OverlayKind::ContextMenu => self.close_context_menu(),
                 OverlayKind::UpdatePopup => self.update_ui.close(),
@@ -2544,6 +2672,11 @@ impl State {
                 self.refresh_site_permissions();
                 self.refresh_cookies();
             }
+            OverlayKind::SoundBooster => {
+                self.sound_tab = None;
+                self.sound_align_right = true;
+                self.sound_ui.open(prev_show);
+            }
             OverlayKind::IncognitoInfo => {
                 self.incognito_ui.open(prev_show);
             }
@@ -2614,6 +2747,179 @@ impl State {
         self.settings.autostart = autostart::is_enabled();
         self.ui.open_download_settings(prev_show);
         self.finish_overlay_transition(OverlayKind::Settings, handoff);
+    }
+
+    /// Открывает «Параметры → Общие → Звук».
+    fn open_sound_settings(&mut self) {
+        let (prev_show, handoff) = self.begin_overlay_transition(OverlayKind::Settings);
+        self.settings.autostart = autostart::is_enabled();
+        self.ui.open_sound_settings(prev_show);
+        self.finish_overlay_transition(OverlayKind::Settings, handoff);
+    }
+
+    fn sound_target_tab_id(&self) -> u64 {
+        if let Some(id) = self.sound_tab
+            && self.browser.tab(id).is_some_and(|t| !t.closing)
+        {
+            return id;
+        }
+        self.browser.active
+    }
+
+    /// Открывает или закрывает карточку «Усилитель звука» для указанной вкладки (`None` — активная).
+    fn open_sound_booster_for_tab(&mut self, tab_id: Option<u64>, align_right: bool) {
+        if !self.settings.sound_booster {
+            return;
+        }
+        if self.overlay == Some(OverlayKind::SoundBooster) && self.sound_ui.is_open() {
+            if self.sound_tab == tab_id && self.sound_align_right == align_right {
+                self.sound_ui.close();
+            } else {
+                self.sound_tab = tab_id;
+                self.sound_align_right = align_right;
+                self.browser.sound_booster_open = tab_id.is_none_or(|id| id == self.browser.active);
+            }
+            self.window.request_redraw();
+            return;
+        }
+        let (prev_show, handoff) = self.begin_overlay_transition(OverlayKind::SoundBooster);
+        self.sound_tab = tab_id;
+        self.sound_align_right = align_right;
+        let target_id = self.sound_target_tab_id();
+        if let Some(t) = self.browser.tab(target_id)
+            && !t.closing
+        {
+            sound_booster::ensure_script_injected(&t.webview);
+        }
+        self.sound_ui.open(prev_show);
+        self.finish_overlay_transition(OverlayKind::SoundBooster, handoff);
+    }
+
+    fn set_tab_volume(&mut self, tab_id: u64, volume: u32) {
+        if !self.settings.sound_booster {
+            return;
+        }
+        let vol = sound_booster::clamp_volume(volume);
+        let mut changed = false;
+        if let Some(t) = self.browser.tab_mut(tab_id)
+            && !t.closing
+        {
+            if t.volume != vol {
+                t.volume = vol;
+                if vol > 0 {
+                    t.volume_before_mute = vol;
+                }
+                changed = true;
+            }
+            let site_muted = self.site_perms.is_muted(&t.url);
+            t.site_muted = site_muted;
+            site_permissions::set_tab_muted(&t.webview, site_muted || vol == 0);
+            sound_booster::apply_tab_volume(&t.webview, vol);
+        }
+        if changed {
+            self.browser.sync_sound_badge(&mut self.fonts);
+            self.window.request_redraw();
+        }
+    }
+
+    fn toggle_tab_booster_mute(&mut self, tab_id: u64) {
+        if !self.settings.sound_booster {
+            return;
+        }
+        let next = match self.browser.tab(tab_id) {
+            Some(t) if !t.closing => {
+                if t.volume == 0 {
+                    if t.volume_before_mute > 0 {
+                        t.volume_before_mute
+                    } else {
+                        sound_booster::VOLUME_DEFAULT
+                    }
+                } else {
+                    0
+                }
+            }
+            _ => return,
+        };
+        if next == 0
+            && let Some(t) = self.browser.tab_mut(tab_id)
+            && t.volume > 0
+        {
+            t.volume_before_mute = t.volume;
+        }
+        self.set_tab_volume(tab_id, next);
+    }
+
+    fn reset_all_tab_volumes(&mut self) {
+        let mut any = false;
+        for t in &mut self.browser.tabs {
+            if !t.closing && t.volume != sound_booster::VOLUME_DEFAULT {
+                t.volume = sound_booster::VOLUME_DEFAULT;
+                t.volume_before_mute = sound_booster::VOLUME_DEFAULT;
+                let site_muted = self.site_perms.is_muted(&t.url);
+                t.site_muted = site_muted;
+                site_permissions::set_tab_muted(&t.webview, site_muted);
+                sound_booster::apply_tab_volume(&t.webview, sound_booster::VOLUME_DEFAULT);
+                any = true;
+            }
+        }
+        if any {
+            self.browser.sync_sound_badge(&mut self.fonts);
+            self.window.request_redraw();
+        }
+    }
+
+    fn sync_sound_booster_setting(&mut self) {
+        let enabled = self.settings.sound_booster;
+        self.browser.sound_booster_enabled = enabled;
+        if !enabled {
+            if self.overlay == Some(OverlayKind::SoundBooster) && self.sound_ui.is_open() {
+                self.sound_ui.close();
+            }
+            for t in &mut self.browser.tabs {
+                if !t.closing {
+                    t.volume = sound_booster::VOLUME_DEFAULT;
+                    t.volume_before_mute = sound_booster::VOLUME_DEFAULT;
+                    let site_muted = self.site_perms.is_muted(&t.url);
+                    t.site_muted = site_muted;
+                    site_permissions::set_tab_muted(&t.webview, site_muted);
+                    sound_booster::apply_tab_volume(&t.webview, sound_booster::VOLUME_DEFAULT);
+                }
+            }
+        }
+        self.browser.sync_sound_badge(&mut self.fonts);
+    }
+
+    fn drag_sound_slider(&mut self) {
+        if let Some(tab_id) = self.sound_ui.dragging
+            && let Some(vol) = self.sound_ui.volume_at_x(tab_id, self.cursor.0)
+        {
+            self.set_tab_volume(tab_id, vol);
+        }
+    }
+
+    fn run_sound_action(&mut self, action: SoundAction) {
+        match action {
+            SoundAction::None | SoundAction::Close => {}
+            SoundAction::SetVolume(id, vol) => self.set_tab_volume(id, vol),
+            SoundAction::ToggleMute(id) => self.toggle_tab_booster_mute(id),
+            SoundAction::ResetTab(id) => self.set_tab_volume(id, sound_booster::VOLUME_DEFAULT),
+            SoundAction::SelectTab(id) => {
+                if self.browser.tab(id).is_some_and(|t| !t.closing) {
+                    self.activate(id);
+                }
+            }
+            SoundAction::UnmuteSite(id) => {
+                if let Some(url) = self.browser.tab(id).map(|t| t.url.clone())
+                    && let Some(origin) = site_permissions::extract_origin(&url)
+                {
+                    self.site_perms.set(&origin, SitePermission::Sound, PermState::Allow);
+                    self.sync_site_mute_all();
+                    self.sync_site_info_indicator();
+                }
+            }
+            SoundAction::ResetAll => self.reset_all_tab_volumes(),
+            SoundAction::OpenSettings => self.open_sound_settings(),
+        }
     }
 
     /// Открывает «Параметры → Приватность → История».
@@ -3046,6 +3352,7 @@ impl State {
         let is_loading = tab.load.is_loading() && !is_home;
         let has_origin = site_permissions::extract_origin(&url).is_some();
         let is_muted = has_origin && self.site_perms.is_muted(&url);
+        let tab_volume = tab.volume;
         let can_pin_home = !self.incognito && !is_home && speed_dial::normalize_url(&url).is_ok();
         let pin_status = if can_pin_home {
             self.speed_dial.pin_status(&url)
@@ -3058,6 +3365,7 @@ impl State {
             is_home,
             is_loading,
             is_muted,
+            tab_volume,
             has_origin,
             can_pin_home,
             pin_status,
@@ -3136,6 +3444,7 @@ impl State {
             return;
         }
         if let Some(t) = self.browser.tab_mut(tab_id) {
+            t.url_draft = None;
             if let Some(url) = pending_url {
                 t.pending = None;
                 t.load.begin_request(Instant::now());
@@ -3284,6 +3593,9 @@ impl State {
                         .map(|t| t.url.clone())
                         .filter(|u| !browser::is_home(u));
                     incognito::spawn_incognito_window(url.as_deref());
+                }
+                TabNativeAction::SoundBooster(tab_id) => {
+                    self.open_sound_booster_for_tab(Some(tab_id), false);
                 }
                 TabNativeAction::ToggleMute(tab_id) => {
                     self.context_menu_ui.close();
@@ -4114,6 +4426,10 @@ impl State {
             UiHit::Step(Field::Remember, d) => {
                 s.remember_minutes = (s.remember_minutes as i32 + d).clamp(0, REMEMBER_MAX as i32) as u32;
             }
+            UiHit::Toggle(Field::SoundBooster) => {
+                s.sound_booster = !s.sound_booster;
+                self.sync_sound_booster_setting();
+            }
             UiHit::Button(Field::DownloadDir) => {
                 self.pick_download_folder();
                 return;
@@ -4783,6 +5099,7 @@ impl State {
             let active_id = self.browser.active;
             if let Some(t) = self.browser.tab_mut(active_id) {
                 t.url = url.to_string();
+                t.url_draft = None;
                 t.load.begin_request(Instant::now());
                 t.cert_error = None;
                 t.reveal.wait_load = false;
@@ -6553,18 +6870,37 @@ impl State {
         self.browser.site_perm_pending = self.site_perms.pending_for_tab(self.browser.active).is_some();
     }
 
-    fn sync_tab_mute(&self, tab_id: u64) {
-        if let Some(t) = self.browser.tab(tab_id)
+    fn sync_tab_mute(&mut self, tab_id: u64) {
+        let booster_on = self.settings.sound_booster;
+        if let Some(t) = self.browser.tab_mut(tab_id)
             && !t.closing
         {
-            site_permissions::set_tab_muted(&t.webview, self.site_perms.is_muted(&t.url));
+            let site_muted = self.site_perms.is_muted(&t.url);
+            t.site_muted = site_muted;
+            let vol = if booster_on {
+                sound_booster::clamp_volume(t.volume)
+            } else {
+                sound_booster::VOLUME_DEFAULT
+            };
+            site_permissions::set_tab_muted(&t.webview, site_muted || (booster_on && vol == 0));
+            if booster_on && vol != sound_booster::VOLUME_DEFAULT {
+                sound_booster::apply_tab_volume(&t.webview, vol);
+            }
         }
     }
 
-    fn sync_site_mute_all(&self) {
-        for t in &self.browser.tabs {
+    fn sync_site_mute_all(&mut self) {
+        let booster_on = self.settings.sound_booster;
+        for t in &mut self.browser.tabs {
             if !t.closing {
-                site_permissions::set_tab_muted(&t.webview, self.site_perms.is_muted(&t.url));
+                let site_muted = self.site_perms.is_muted(&t.url);
+                t.site_muted = site_muted;
+                let vol = if booster_on {
+                    sound_booster::clamp_volume(t.volume)
+                } else {
+                    sound_booster::VOLUME_DEFAULT
+                };
+                site_permissions::set_tab_muted(&t.webview, site_muted || (booster_on && vol == 0));
             }
         }
     }
@@ -6728,14 +7064,39 @@ impl State {
     }
 
     fn wheel(&mut self, delta: MouseScrollDelta) {
-        if !self.overlay_open() {
-            return;
-        }
         let dy = match delta {
             MouseScrollDelta::LineDelta(_, y) => y * panel::WHEEL_STEP,
             MouseScrollDelta::PixelDelta(p) => p.y as f32 / self.scale,
         };
         let p = self.cursor;
+        if !self.overlay_open() {
+            if self.settings.sound_booster && dy.abs() > 0.5 {
+                let step = if dy > 0.0 { 5 } else { -5 };
+                match self.browser.hit(p) {
+                    Hit::SoundBooster => {
+                        let id = self.browser.active;
+                        if let Some(t) = self.browser.tab(id)
+                            && !t.closing
+                        {
+                            let cur = t.volume;
+                            sound_booster::ensure_script_injected(&t.webview);
+                            self.set_tab_volume(id, sound_booster::step_volume(cur, step));
+                        }
+                    }
+                    Hit::TabAudio(id) => {
+                        if let Some(t) = self.browser.tab(id)
+                            && !t.closing
+                        {
+                            let cur = t.volume;
+                            sound_booster::ensure_script_injected(&t.webview);
+                            self.set_tab_volume(id, sound_booster::step_volume(cur, step));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         let scrolled = match self.overlay {
             Some(OverlayKind::Settings) => self.ui.scroll_at(p, -dy),
             Some(OverlayKind::History) => self.history_ui.scroll_at(p, -dy),
@@ -6744,6 +7105,29 @@ impl State {
             Some(OverlayKind::Passwords) => self.pm_ui.scroll_at(p, -dy),
             Some(OverlayKind::Cookies) => self.cookies_ui.scroll_at(p, -dy),
             Some(OverlayKind::PageInfo) => self.page_info_ui.scroll_at(p, -dy),
+            Some(OverlayKind::SoundBooster) => {
+                let hit = self.sound_ui.hit(p);
+                if let SoundHit::Slider(id) = hit
+                    && dy.abs() > 0.5
+                {
+                    let step = if dy > 0.0 { 5 } else { -5 };
+                    if let Some(cur) = self.browser.tab(id).map(|t| t.volume) {
+                        self.set_tab_volume(id, sound_booster::step_volume(cur, step));
+                    }
+                    true
+                } else if self.sound_ui.scroll_other_list(p, -dy) {
+                    true
+                } else if !matches!(hit, SoundHit::None | SoundHit::Outside) && dy.abs() > 0.5 {
+                    let step = if dy > 0.0 { 5 } else { -5 };
+                    let id = self.sound_target_tab_id();
+                    if let Some(cur) = self.browser.tab(id).map(|t| t.volume) {
+                        self.set_tab_volume(id, sound_booster::step_volume(cur, step));
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             Some(OverlayKind::IncognitoInfo) => false,
             Some(OverlayKind::ContextMenu) => self.context_menu_ui.scroll_at(p, -dy),
             Some(OverlayKind::UpdatePopup) => false,
@@ -6833,9 +7217,8 @@ impl State {
     }
 
     fn focus_field(&mut self) {
-        let url = self.browser.active_tab().map(|t| t.url.clone()).unwrap_or_default();
-        let text = if browser::is_home(&url) { String::new() } else { url };
-        self.browser.field.focus_with(&text);
+        let (text, dirty) = self.browser.active_field_text_for_focus();
+        self.browser.field.focus_with_dirty(&text, dirty);
         self.browser.sync_field_label(&mut self.fonts);
         if let Some(t) = self.browser.active_tab() {
             let _ = t.webview.focus_parent();
@@ -6850,7 +7233,7 @@ impl State {
             return;
         }
         let url = to_url(&input, self.settings.search);
-        self.browser.field.blur();
+        self.browser.revert_field();
         let active_id = self.browser.active;
         self.home_unlocked.remove(&active_id);
         if let Some(target) = page_source::strip_view_source_prefix(&url) {
@@ -6886,6 +7269,7 @@ impl State {
             return;
         }
         if let Some(t) = self.browser.tab_mut(active_id) {
+            t.url_draft = None;
             if !browser::is_home(&t.url) {
                 t.load.begin_request(Instant::now());
             }
@@ -6957,6 +7341,8 @@ impl State {
         match nav {
             NavEvent::Starting { nav_id, url } => {
                 let new_host = site_permissions::extract_host(&url);
+                let active_id = self.browser.active;
+                let field_focused = self.browser.field.focused;
                 let mut accepted = false;
                 if let Some(t) = self.browser.tab_mut(id) {
                     accepted = t.load.on_navigation_starting(nav_id);
@@ -6965,7 +7351,11 @@ impl State {
                             if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
                                 t.cert_error = None;
                             }
+                            let url_changed = t.url != url;
                             t.url = url.clone();
+                            if url_changed && !browser::is_home(&url) && (id != active_id || !field_focused) {
+                                t.url_draft = None;
+                            }
                         }
                     }
                 }
@@ -6984,6 +7374,8 @@ impl State {
             }
             NavEvent::ContentLoading { nav_id, url } => {
                 let new_host = site_permissions::extract_host(&url);
+                let active_id = self.browser.active;
+                let field_focused = self.browser.field.focused;
                 let mut accepted = false;
                 if let Some(t) = self.browser.tab_mut(id) {
                     accepted = t.load.on_content_loading(nav_id);
@@ -6991,7 +7383,11 @@ impl State {
                         if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
                             t.cert_error = None;
                         }
+                        let url_changed = t.url != url;
                         t.url = url.clone();
+                        if url_changed && !browser::is_home(&url) && (id != active_id || !field_focused) {
+                            t.url_draft = None;
+                        }
                     }
                 }
                 if !accepted {
@@ -7010,6 +7406,8 @@ impl State {
             NavEvent::DomContentLoaded { nav_id, url } => {
                 let now = Instant::now();
                 let new_host = site_permissions::extract_host(&url);
+                let active_id = self.browser.active;
+                let field_focused = self.browser.field.focused;
                 let mut accepted = false;
                 let mut tab_url = String::new();
                 let mut loaded_title = None;
@@ -7020,7 +7418,11 @@ impl State {
                             if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
                                 t.cert_error = None;
                             }
+                            let url_changed = t.url != url;
                             t.url = url.clone();
+                            if url_changed && !browser::is_home(&url) && (id != active_id || !field_focused) {
+                                t.url_draft = None;
+                            }
                         }
                         tab_url = t.url.clone();
                         loaded_title = Some(t.title.clone());
@@ -7049,6 +7451,8 @@ impl State {
             }
             NavEvent::Completed { nav_id, url } => {
                 let new_host = site_permissions::extract_host(&url);
+                let active_id = self.browser.active;
+                let field_focused = self.browser.field.focused;
                 let mut accepted = false;
                 let mut tab_url = String::new();
                 let mut loaded_title = None;
@@ -7060,7 +7464,11 @@ impl State {
                             if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
                                 t.cert_error = None;
                             }
+                            let url_changed = t.url != url;
                             t.url = url.clone();
+                            if url_changed && !browser::is_home(&url) && (id != active_id || !field_focused) {
+                                t.url_draft = None;
+                            }
                         }
                         t.reveal.wait_load = false;
                         tab_url = t.url.clone();
@@ -7111,7 +7519,7 @@ impl State {
 
     fn go_home(&mut self) {
         self.end_field_drag();
-        self.browser.field.blur();
+        self.browser.revert_field();
         let active_id = self.browser.active;
         self.home_unlocked.remove(&active_id);
         self.source_tabs.remove(&active_id);
@@ -7517,6 +7925,7 @@ impl State {
                     let native_url = format!("{}{}", page_source::VIEW_SOURCE_PREFIX, target_url);
                     if let Some(t) = self.browser.tab_mut(tab_id) {
                         t.url = native_url.clone();
+                        t.url_draft = None;
                         t.load.begin_request(Instant::now());
                         let _ = t.webview.load_url(&native_url);
                     }
@@ -7721,6 +8130,7 @@ impl State {
         self.home_unlocked.remove(&tab_id);
         if let Some(t) = self.browser.tab_mut(tab_id) {
             t.url = url.to_string();
+            t.url_draft = None;
             t.load.begin_request(Instant::now());
             t.cert_error = None;
             t.reveal.wait_load = false;
@@ -8285,6 +8695,20 @@ impl State {
                 }
                 return;
             }
+            Some(OverlayKind::SoundBooster) => {
+                self.drag_sound_slider();
+                let hit = match self.sound_ui.dragging {
+                    Some(id) => SoundHit::Slider(id),
+                    None => self.sound_ui.hit(self.cursor),
+                };
+                if hit != self.sound_ui.hover() {
+                    self.sound_ui.set_hover(hit);
+                    let icon = if hit.clickable() { CursorIcon::Pointer } else { CursorIcon::Default };
+                    self.set_cursor(icon);
+                    self.window.request_redraw();
+                }
+                return;
+            }
             Some(OverlayKind::IncognitoInfo) => {
                 let hit = self.incognito_ui.hit(self.cursor);
                 if hit != self.incognito_ui.hover() {
@@ -8344,6 +8768,8 @@ impl State {
                 Hit::Resize(NorthEast | SouthWest) => CursorIcon::NeswResize,
                 Hit::Address => CursorIcon::Text,
                 Hit::SiteInfo
+                | Hit::SoundBooster
+                | Hit::TabAudio(_)
                 | Hit::IncognitoBadge
                 | Hit::SavePromptAccept
                 | Hit::SavePromptDismiss
@@ -8546,6 +8972,31 @@ impl State {
                 self.window.request_redraw();
                 return;
             }
+            Some(OverlayKind::SoundBooster) => {
+                let hit = self.sound_ui.hit(self.cursor);
+                match (button, state) {
+                    (MouseButton::Left, ElementState::Pressed) => match hit {
+                        SoundHit::Outside => self.sound_ui.close(),
+                        SoundHit::Slider(tab_id) => {
+                            self.sound_ui.dragging = Some(tab_id);
+                            self.drag_sound_slider();
+                        }
+                        h if h.clickable() => self.sound_ui.set_pressed(Some(h)),
+                        _ => {}
+                    },
+                    (MouseButton::Left, ElementState::Released) => {
+                        if self.sound_ui.dragging.take().is_some() {
+                            self.update_hover();
+                        } else if self.sound_ui.take_pressed() == Some(hit) {
+                            let action = self.sound_ui.apply_hit(hit);
+                            self.run_sound_action(action);
+                        }
+                    }
+                    _ => {}
+                }
+                self.window.request_redraw();
+                return;
+            }
             Some(OverlayKind::IncognitoInfo) => {
                 let hit = self.incognito_ui.hit(self.cursor);
                 match (button, state) {
@@ -8593,7 +9044,7 @@ impl State {
                             && self.cursor.1 >= browser::STRIP_H
                             && self.cursor.1 < browser::TOP_H;
                         match bhit {
-                            Hit::Tab(id) | Hit::TabClose(id) if self.settings.tab_menu_enabled => {
+                            Hit::Tab(id) | Hit::TabClose(id) | Hit::TabAudio(id) if self.settings.tab_menu_enabled => {
                                 self.open_tab_context_menu(id, self.cursor);
                             }
                             Hit::ToolbarButton(_) => self.open_toolbar_settings(),
@@ -8656,9 +9107,7 @@ impl State {
 
                 if hit != Hit::Address {
                     self.end_field_drag();
-                    if self.browser.field.focused {
-                        self.browser.field.blur();
-                    }
+                    self.browser.blur_field();
                 }
                 match hit {
                     Hit::Caption if double => self.toggle_maximize(),
@@ -8692,9 +9141,11 @@ impl State {
                         self.set_cursor(CursorIcon::Text);
                     }
                     Hit::TabClose(_)
+                    | Hit::TabAudio(_)
                     | Hit::Button(_)
                     | Hit::ToolbarButton(_)
                     | Hit::SiteInfo
+                    | Hit::SoundBooster
                     | Hit::IncognitoBadge
                     | Hit::SavePromptAccept
                     | Hit::SavePromptDismiss
@@ -8722,6 +9173,9 @@ impl State {
                                 self.begin_close();
                             }
                         }
+                        Hit::TabAudio(id) => {
+                            self.open_sound_booster_for_tab(Some(id), false);
+                        }
                         Hit::Button(b) => self.click(b),
                         Hit::ToolbarButton(tb) => self.click_toolbar_button(tb),
                         Hit::SiteInfo => {
@@ -8731,6 +9185,9 @@ impl State {
                                 PageInfoView::Main
                             };
                             self.open_page_info(view);
+                        }
+                        Hit::SoundBooster => {
+                            self.open_sound_booster_for_tab(None, true);
                         }
                         Hit::IncognitoBadge => {
                             self.toggle_overlay(OverlayKind::IncognitoInfo);
@@ -8758,7 +9215,7 @@ impl State {
                 let on_toolbar_strip =
                     matches!(hit, Hit::Nothing) && self.cursor.1 >= browser::STRIP_H && self.cursor.1 < browser::TOP_H;
                 match hit {
-                    Hit::Tab(id) | Hit::TabClose(id) => {
+                    Hit::Tab(id) | Hit::TabClose(id) | Hit::TabAudio(id) => {
                         self.open_tab_context_menu(id, self.cursor);
                     }
                     Hit::ToolbarButton(_) => self.open_toolbar_settings(),
@@ -8909,6 +9366,37 @@ impl State {
                         }
                         self.window.request_redraw();
                     }
+                    OverlayKind::SoundBooster if self.sound_ui.is_open() => {
+                        let target_id = self.sound_target_tab_id();
+                        let step = if shift { 1 } else { 5 };
+                        match code {
+                            KeyCode::Escape => self.sound_ui.close(),
+                            KeyCode::ArrowLeft | KeyCode::ArrowDown => {
+                                if let Some(cur) = self.browser.tab(target_id).map(|t| t.volume) {
+                                    self.set_tab_volume(target_id, sound_booster::step_volume(cur, -step));
+                                }
+                            }
+                            KeyCode::ArrowRight | KeyCode::ArrowUp => {
+                                if let Some(cur) = self.browser.tab(target_id).map(|t| t.volume) {
+                                    self.set_tab_volume(target_id, sound_booster::step_volume(cur, step));
+                                }
+                            }
+                            KeyCode::Home => {
+                                self.set_tab_volume(target_id, sound_booster::VOLUME_MIN);
+                            }
+                            KeyCode::End => {
+                                self.set_tab_volume(target_id, sound_booster::VOLUME_MAX);
+                            }
+                            KeyCode::KeyM if !ev.repeat => {
+                                self.toggle_tab_booster_mute(target_id);
+                            }
+                            KeyCode::KeyR | KeyCode::Digit0 if !ev.repeat => {
+                                self.set_tab_volume(target_id, sound_booster::VOLUME_DEFAULT);
+                            }
+                            _ => {}
+                        }
+                        self.window.request_redraw();
+                    }
                     OverlayKind::IncognitoInfo if self.incognito_ui.is_open() => {
                         if code == KeyCode::Escape {
                             self.incognito_ui.close();
@@ -9007,18 +9495,18 @@ impl State {
         if !is_modifier_key && (self.browser.has_field_drag() || self.field_drag_captured) {
             self.end_field_drag();
         }
-        let f = &mut self.browser.field;
         match &ev.logical_key {
             Key::Named(NamedKey::Enter) => self.submit(),
             Key::Named(NamedKey::Escape) => {
-                f.blur();
+                self.browser.revert_field();
                 if let Some(t) = self.browser.active_tab() {
                     let _ = t.webview.focus();
                 }
             }
-            Key::Named(NamedKey::Backspace) => f.backspace(ctrl),
-            Key::Named(NamedKey::Delete) => f.delete(ctrl),
+            Key::Named(NamedKey::Backspace) => self.browser.field.backspace(ctrl),
+            Key::Named(NamedKey::Delete) => self.browser.field.delete(ctrl),
             Key::Named(NamedKey::ArrowLeft) => {
+                let f = &mut self.browser.field;
                 if shift {
                     let i = if ctrl { f.word_left() } else { f.prev_char() };
                     f.extend_to(i);
@@ -9030,6 +9518,7 @@ impl State {
                 }
             }
             Key::Named(NamedKey::ArrowRight) => {
+                let f = &mut self.browser.field;
                 if shift {
                     let i = if ctrl { f.word_right() } else { f.next_char() };
                     f.extend_to(i);
@@ -9041,6 +9530,7 @@ impl State {
                 }
             }
             Key::Named(NamedKey::Home) => {
+                let f = &mut self.browser.field;
                 if shift {
                     f.extend_to(0);
                 } else {
@@ -9048,6 +9538,7 @@ impl State {
                 }
             }
             Key::Named(NamedKey::End) => {
+                let f = &mut self.browser.field;
                 let n = f.text.len();
                 if shift {
                     f.extend_to(n);
@@ -9059,7 +9550,7 @@ impl State {
                 // AltGr = Ctrl+Alt — тоже печатает символы
                 if !ctrl || alt {
                     if let Some(text) = &ev.text {
-                        f.insert(text);
+                        self.browser.field.insert(text);
                     }
                 }
             }
