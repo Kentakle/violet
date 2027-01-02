@@ -465,6 +465,18 @@ impl Label {
         }
         self.text.len()
     }
+
+    /// Байтовый индекс символа, на глиф которого попадает x (физ. пиксели от начала текста)
+    pub fn char_index_at(&self, x: f32) -> usize {
+        for run in self.buf.layout_runs() {
+            for g in run.glyphs {
+                if x < g.x + g.w {
+                    return g.start;
+                }
+            }
+        }
+        self.text.len()
+    }
 }
 
 /// Текст для кадра

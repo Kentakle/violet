@@ -43,6 +43,9 @@ const TAB_OPEN_EPS: f32 = 0.0005;
 const TAB_FADE_W: f32 = 18.0;
 /// Порог сдвига курсора (логические px), после которого нажатие на вкладку переходит в перетаскивание
 const TAB_DRAG_THRESHOLD: f32 = 4.0;
+/// Порог сдвига курсора (логические px), после которого зажатие на неактивной адресной строке
+/// переходит из «выделить всё» в посимвольное выделение перетаскиванием
+const FIELD_DRAG_THRESHOLD: f32 = 3.0;
 /// Доля ширины соседней вкладки, за которую должен зайти край перетаскиваемой, чтобы поменять их местами
 const TAB_SWAP_OVERLAP: f32 = 0.55;
 /// Доля ширины плитки вкладки для верхней центральной линии подсветки угасания
@@ -566,86 +569,228 @@ struct Indicator {
     edges: (f32, f32),
 }
 
+/// Режим выделения текста мышкой в адресной строке
+#[derive(Clone, Copy, Debug)]
+enum FieldDragMode {
+    /// Зажатие по неактивной строке: если отпустить без сдвига — остаётся «выделить всё»,
+    /// если потянуть дальше порога — переходит в посимвольное выделение от `origin`
+    UnfocusedPending { press_x: f32, origin: usize },
+    /// Посимвольное выделение от `origin`
+    Char { origin: usize },
+    /// Выделение по словам (двойной клик + перетаскивание) вокруг слова `(anchor_start, anchor_end)`
+    Word { anchor_start: usize, anchor_end: usize },
+    /// Выделение всей строки (тройной клик)
+    All,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FieldDrag {
+    mode: FieldDragMode,
+    press_x: f32,
+    moved: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Word,
+    Space,
+    Punct,
+}
+
+fn char_class(c: char) -> CharClass {
+    if c.is_alphanumeric() || c == '_' {
+        CharClass::Word
+    } else if c.is_whitespace() {
+        CharClass::Space
+    } else {
+        CharClass::Punct
+    }
+}
+
 /// Адресная строка
 pub struct Field {
     pub text: String,
     pub cursor: usize,
-    pub all_selected: bool,
+    /// Начало выделения (байтовый индекс). Если `anchor == cursor`, выделения нет.
+    pub anchor: usize,
     pub focused: bool,
     focus: Anim,
     hover: Anim,
     label: Label,
     scroll: f32,
+    /// Сохранять текущую прокрутку (например, при «выделить всё» на длинном URL, чтобы начало адреса не улетало за левый край)
+    keep_scroll: bool,
     pub blink_epoch: std::time::Instant,
 }
 
 impl Field {
-    pub fn focus_with(&mut self, text: &str) {
-        self.text = text.to_string();
+    fn clamp_boundary(&self, i: usize) -> usize {
+        let mut idx = i.min(self.text.len());
+        while idx > 0 && !self.text.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
+    pub fn selection_range(&self) -> Option<std::ops::Range<usize>> {
+        if self.anchor == self.cursor {
+            None
+        } else {
+            Some(self.anchor.min(self.cursor)..self.anchor.max(self.cursor))
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.anchor != self.cursor
+    }
+
+    pub fn selected_text(&self) -> &str {
+        self.selection_range().map_or("", |r| &self.text[r])
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
         self.cursor = self.text.len();
-        self.all_selected = true;
-        self.focused = true;
+        self.keep_scroll = true;
         self.blink_epoch = std::time::Instant::now();
     }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some(r) = self.selection_range() else {
+            return false;
+        };
+        self.text.replace_range(r.clone(), "");
+        self.cursor = r.start;
+        self.anchor = r.start;
+        self.keep_scroll = false;
+        self.blink_epoch = std::time::Instant::now();
+        true
+    }
+
+    pub fn focus_with(&mut self, text: &str) {
+        self.text = text.to_string();
+        self.anchor = 0;
+        self.cursor = self.text.len();
+        self.focused = true;
+        self.scroll = 0.0;
+        self.keep_scroll = true;
+        self.blink_epoch = std::time::Instant::now();
+    }
+
     pub fn blur(&mut self) {
         self.focused = false;
-        self.all_selected = false;
+        self.anchor = self.cursor;
+        self.keep_scroll = false;
     }
+
     pub fn insert(&mut self, s: &str) {
-        if self.all_selected {
-            self.text.clear();
-            self.cursor = 0;
-            self.all_selected = false;
-        }
+        self.delete_selection();
         let s: String = s.chars().filter(|c| !c.is_control()).collect();
         self.text.insert_str(self.cursor, &s);
         self.cursor += s.len();
+        self.anchor = self.cursor;
+        self.keep_scroll = false;
         self.blink_epoch = std::time::Instant::now();
     }
+
     pub fn backspace(&mut self, word: bool) {
-        if self.all_selected {
-            self.text.clear();
-            self.cursor = 0;
-            self.all_selected = false;
+        if self.delete_selection() {
             return;
         }
         let start = if word { self.word_left() } else { self.prev_char() };
         self.text.replace_range(start..self.cursor, "");
         self.cursor = start;
+        self.anchor = start;
+        self.keep_scroll = false;
         self.blink_epoch = std::time::Instant::now();
     }
-    pub fn delete(&mut self) {
-        if self.all_selected {
-            self.backspace(false);
+
+    pub fn delete(&mut self, word: bool) {
+        if self.delete_selection() {
             return;
         }
         if self.cursor < self.text.len() {
-            let end = self.next_char();
+            let end = if word { self.word_right() } else { self.next_char() };
             self.text.replace_range(self.cursor..end, "");
         }
+        self.anchor = self.cursor;
+        self.keep_scroll = false;
         self.blink_epoch = std::time::Instant::now();
     }
+
     pub fn move_to(&mut self, i: usize) {
-        self.all_selected = false;
-        self.cursor = i.min(self.text.len());
+        let i = self.clamp_boundary(i);
+        self.cursor = i;
+        self.anchor = i;
+        self.keep_scroll = false;
         self.blink_epoch = std::time::Instant::now();
     }
+
+    pub fn extend_to(&mut self, i: usize) {
+        let i = self.clamp_boundary(i);
+        self.cursor = i;
+        self.keep_scroll = false;
+        self.blink_epoch = std::time::Instant::now();
+    }
+
+    pub fn select_range(&mut self, anchor: usize, cursor: usize) {
+        self.anchor = self.clamp_boundary(anchor);
+        self.cursor = self.clamp_boundary(cursor);
+        self.keep_scroll = false;
+        self.blink_epoch = std::time::Instant::now();
+    }
+
     pub fn prev_char(&self) -> usize {
         self.text[..self.cursor].char_indices().next_back().map_or(0, |(i, _)| i)
     }
+
     pub fn next_char(&self) -> usize {
         self.text[self.cursor..].chars().next().map_or(self.cursor, |c| self.cursor + c.len_utf8())
     }
+
     pub fn word_left(&self) -> usize {
         let t = &self.text[..self.cursor];
         let trimmed = t.trim_end_matches(|c: char| !c.is_alphanumeric());
-        trimmed.rfind(|c: char| !c.is_alphanumeric()).map_or(0, |i| i + 1)
+        trimmed
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !c.is_alphanumeric())
+            .map_or(0, |(i, c)| i + c.len_utf8())
     }
+
     pub fn word_right(&self) -> usize {
         let t = &self.text[self.cursor..];
         let skip = t.len() - t.trim_start_matches(|c: char| !c.is_alphanumeric()).len();
         let rest = &t[skip..];
         self.cursor + skip + rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len())
+    }
+
+    /// Границы слова (или группы пробелов/знаков) вокруг байтового индекса `i` для двойного клика
+    pub fn word_bounds_at(&self, i: usize) -> (usize, usize) {
+        if self.text.is_empty() {
+            return (0, 0);
+        }
+        let i = self.clamp_boundary(i);
+        let pivot = if i < self.text.len() {
+            i
+        } else {
+            self.text.char_indices().next_back().map_or(0, |(idx, _)| idx)
+        };
+        let Some(ch) = self.text[pivot..].chars().next() else {
+            return (0, 0);
+        };
+        let class = char_class(ch);
+        let start = self.text[..pivot]
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| char_class(c) != class)
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
+        let end = pivot
+            + self.text[pivot..]
+                .char_indices()
+                .find(|&(_, c)| char_class(c) != class)
+                .map_or(self.text.len() - pivot, |(idx, _)| idx);
+        (start, end)
     }
 }
 
@@ -675,6 +820,8 @@ pub struct Browser {
     pub hover: Hit,
     /// Активное или ожидающее порога перетаскивание верхней вкладки
     tab_drag: Option<TabDrag>,
+    /// Активное выделение текста мышкой в адресной строке
+    field_drag: Option<FieldDrag>,
     /// Вкладка, рисуемая поверх остальных (пока её тянут или пока она доезжает в свой слот)
     floating_tab: Option<u64>,
     /// Метка активной вкладки
@@ -780,12 +927,13 @@ impl Browser {
             field: Field {
                 text: String::new(),
                 cursor: 0,
-                all_selected: false,
+                anchor: 0,
                 focused: false,
                 focus: Anim::new(0.0, FAST),
                 hover: Anim::new(0.0, FAST),
                 label: Label::new(fs, 13.5),
                 scroll: 0.0,
+                keep_scroll: false,
                 blink_epoch: std::time::Instant::now(),
             },
             btn_hover: [Anim::new(0.0, FAST); BTN_COUNT],
@@ -797,6 +945,7 @@ impl Browser {
             middle_pressed: None,
             hover: Hit::Nothing,
             tab_drag: None,
+            field_drag: None,
             floating_tab: None,
             ind: Indicator {
                 tab: 0,
@@ -1699,7 +1848,13 @@ impl Browser {
         let target_w = self.tab_target_w();
         let active = self.active;
         let active_drag_id = self.dragging_tab_id();
-        let hover = if let Some(id) = active_drag_id { Hit::Tab(id) } else { self.hover };
+        let hover = if self.has_field_drag() {
+            Hit::Address
+        } else if let Some(id) = active_drag_id {
+            Hit::Tab(id)
+        } else {
+            self.hover
+        };
         let pressed = self.pressed;
         let trace_enabled = self.tab_traces_enabled;
         let trace_limit = self.tab_trace_limit;
@@ -1936,11 +2091,13 @@ impl Browser {
         // Горизонтальная прокрутка, чтобы курсор был виден
         let inner = (fr.x + fr.w - FIELD_PAD - text_left).max(16.0) * s;
         if field.focused {
-            let cx = field.label.caret_x(field.cursor);
-            if cx - field.scroll > inner {
-                field.scroll = cx - inner;
-            } else if cx < field.scroll {
-                field.scroll = cx;
+            if !field.keep_scroll {
+                let cx = field.label.caret_x(field.cursor);
+                if cx - field.scroll > inner {
+                    field.scroll = cx - inner;
+                } else if cx < field.scroll {
+                    field.scroll = cx;
+                }
             }
             let max_scroll = (field.label.width() - inner).max(0.0);
             field.scroll = field.scroll.clamp(0.0, max_scroll);
@@ -1949,11 +2106,166 @@ impl Browser {
         }
     }
 
-    /// Индекс символа в поле по координате клика
+    fn field_text_right(&self) -> f32 {
+        let fr = self.field_rect();
+        (fr.x + fr.w - FIELD_PAD).max(self.field_text_left() + 16.0)
+    }
+
+    fn field_max_scroll(&self) -> f32 {
+        let inner = (self.field_text_right() - self.field_text_left()) * self.scale;
+        (self.field.label.width() - inner).max(0.0)
+    }
+
+    /// Индекс символа (граница между символами) в поле по координате x
     pub fn field_index_at(&self, x: f32) -> usize {
         let s = self.scale;
         let local = (x - self.field_text_left()) * s + self.field.scroll;
         self.field.label.index_at(local)
+    }
+
+    /// Индекс символа под курсором (для выделения слова двойным кликом)
+    pub fn field_char_index_at(&self, x: f32) -> usize {
+        let s = self.scale;
+        let local = (x - self.field_text_left()) * s + self.field.scroll;
+        self.field.label.char_index_at(local)
+    }
+
+    pub fn has_field_drag(&self) -> bool {
+        self.field_drag.is_some()
+    }
+
+    /// Завершает выделение мышкой в адресной строке. Возвращает `true`, если курсор реально тянули.
+    pub fn end_field_drag(&mut self) -> bool {
+        self.field_drag.take().is_some_and(|d| d.moved)
+    }
+
+    /// Обрабатывает нажатие ЛКМ в адресной строке (одиночный/двойной/тройной клик, Shift+клик и старт перетаскивания).
+    pub fn begin_field_press(
+        &mut self,
+        fs: &mut FontSystem,
+        x: f32,
+        click_count: u8,
+        shift: bool,
+        was_focused: bool,
+    ) {
+        self.sync_field_label(fs);
+        let px = x.clamp(self.field_text_left(), self.field_text_right());
+        let mode = if !was_focused {
+            let origin = self.field_index_at(px);
+            FieldDragMode::UnfocusedPending { press_x: x, origin }
+        } else if shift {
+            let idx = self.field_index_at(px);
+            self.field.extend_to(idx);
+            FieldDragMode::Char { origin: self.field.anchor }
+        } else if click_count == 2 {
+            let ci = self.field_char_index_at(px);
+            let (ws, we) = self.field.word_bounds_at(ci);
+            self.field.select_range(ws, we);
+            FieldDragMode::Word { anchor_start: ws, anchor_end: we }
+        } else if click_count >= 3 {
+            self.field.select_all();
+            FieldDragMode::All
+        } else {
+            let idx = self.field_index_at(px);
+            self.field.move_to(idx);
+            FieldDragMode::Char { origin: idx }
+        };
+        self.field_drag = Some(FieldDrag { mode, press_x: x, moved: false });
+    }
+
+    /// Обновляет выделение текста в адресной строке при движении мыши.
+    pub fn update_field_drag(&mut self, x: f32) -> bool {
+        let Some(mut drag) = self.field_drag else { return false };
+        if !self.field.focused {
+            self.field_drag = None;
+            return false;
+        }
+        let prev = (self.field.anchor, self.field.cursor);
+        match drag.mode {
+            FieldDragMode::UnfocusedPending { press_x, origin } => {
+                if (x - press_x).abs() < FIELD_DRAG_THRESHOLD {
+                    return false;
+                }
+                let idx = self.field_index_at(x);
+                drag.mode = FieldDragMode::Char { origin };
+                drag.moved = true;
+                self.field.select_range(origin, idx);
+            }
+            FieldDragMode::Char { origin } => {
+                let idx = self.field_index_at(x);
+                self.field.select_range(origin, idx);
+            }
+            FieldDragMode::Word { anchor_start, anchor_end } => {
+                let ci = self.field_char_index_at(x);
+                let (ws, we) = self.field.word_bounds_at(ci);
+                if ws < anchor_start {
+                    self.field.select_range(anchor_end, ws);
+                } else if we > anchor_end {
+                    self.field.select_range(anchor_start, we);
+                } else {
+                    self.field.select_range(anchor_start, anchor_end);
+                }
+            }
+            FieldDragMode::All => return false,
+        }
+        let changed = (self.field.anchor, self.field.cursor) != prev;
+        if changed || (x - drag.press_x).abs() >= FIELD_DRAG_THRESHOLD {
+            drag.moved = true;
+        }
+        self.field_drag = Some(drag);
+        changed
+    }
+
+    /// Нужна ли горизонтальная автопрокрутка при выделении за пределами левого/правого края поля.
+    pub fn needs_field_autoscroll(&self, cursor_x: f32) -> bool {
+        let Some(drag) = self.field_drag else { return false };
+        if !self.field.focused
+            || matches!(drag.mode, FieldDragMode::All | FieldDragMode::UnfocusedPending { .. })
+        {
+            return false;
+        }
+        let left = self.field_text_left();
+        let right = self.field_text_right();
+        let max_scroll = self.field_max_scroll();
+        let len = self.field.text.len();
+        match drag.mode {
+            FieldDragMode::Char { .. } => {
+                (cursor_x < left && (self.field.scroll > 0.0 || self.field.cursor > 0))
+                    || (cursor_x > right && (self.field.scroll < max_scroll || self.field.cursor < len))
+            }
+            FieldDragMode::Word { .. } => {
+                let sel_min = self.field.anchor.min(self.field.cursor);
+                let sel_max = self.field.anchor.max(self.field.cursor);
+                (cursor_x < left && (self.field.scroll > 0.0 || sel_min > 0))
+                    || (cursor_x > right && (self.field.scroll < max_scroll || sel_max < len))
+            }
+            FieldDragMode::All | FieldDragMode::UnfocusedPending { .. } => false,
+        }
+    }
+
+    /// Плавная горизонтальная прокрутка длинного текста при удержании мыши за краем адресной строки.
+    pub fn step_field_autoscroll(&mut self, cursor_x: f32, dt: f32) -> bool {
+        if !self.needs_field_autoscroll(cursor_x) {
+            return false;
+        }
+        let left = self.field_text_left();
+        let right = self.field_text_right();
+        let s = self.scale;
+        let max_scroll = self.field_max_scroll();
+        if cursor_x < left {
+            let overshoot = (left - cursor_x).clamp(1.0, 160.0);
+            let delta = (180.0 + overshoot * 6.0) * s * dt;
+            self.field.scroll = (self.field.scroll - delta).max(0.0);
+            let probe_x = if self.field.scroll <= 0.0 { f32::NEG_INFINITY } else { left };
+            self.update_field_drag(probe_x);
+        } else if cursor_x > right {
+            let overshoot = (cursor_x - right).clamp(1.0, 160.0);
+            let delta = (180.0 + overshoot * 6.0) * s * dt;
+            self.field.scroll = (self.field.scroll + delta).min(max_scroll);
+            let probe_x = if self.field.scroll >= max_scroll { f32::INFINITY } else { right };
+            self.update_field_drag(probe_x);
+        }
+        self.needs_field_autoscroll(cursor_x)
     }
 
     pub fn caret_visible(&self) -> bool {
@@ -2312,9 +2624,16 @@ impl Browser {
         let ty = (fr.y + fr.h * 0.5) * s - lh * 0.5;
         let clip = [(text_left - 2.0) * s, fr.y * s, (fr.x + fr.w - FIELD_PAD + 2.0) * s, (fr.y + fr.h) * s];
         let placeholder = !f.focused && self.active_tab().is_none_or(|t| is_home(&t.url));
-        if f.focused && f.all_selected && !f.text.is_empty() {
-            let sw = f.label.width();
-            bg.push(Quad::new([text_x - 1.0 * s, ty + lh * 0.12, sw + 2.0 * s, lh * 0.8], theme::ACCENT_DIM, 3.0 * s));
+        if f.focused
+            && let Some(sel) = f.selection_range()
+        {
+            let x0 = text_x + f.label.caret_x(sel.start) - 1.0 * s;
+            let x1 = text_x + f.label.caret_x(sel.end) + 1.0 * s;
+            let vis_l = x0.max(clip[0]);
+            let vis_r = x1.min(clip[2]);
+            if vis_r > vis_l {
+                bg.push(Quad::new([vis_l, ty + lh * 0.12, vis_r - vis_l, lh * 0.8], pal.accent_dim, 3.0 * s));
+            }
         }
         texts.push(Text {
             label: &f.label,
@@ -2323,9 +2642,12 @@ impl Browser {
             clip,
             color: if placeholder { theme::TEXT_FAINT } else { theme::TEXT },
         });
-        if self.caret_visible() && !f.all_selected {
-            let cx = text_x + f.label.caret_x(f.cursor);
-            fg.push(Quad::new([cx.round(), ty + lh * 0.15, (1.5 * s).max(1.0), lh * 0.7], theme::ACCENT, 0.5 * s));
+        if self.caret_visible() && !f.has_selection() {
+            let cx = (text_x + f.label.caret_x(f.cursor)).round();
+            let cw = (1.5 * s).max(1.0);
+            if cx + cw >= clip[0] && cx <= clip[2] {
+                fg.push(Quad::new([cx, ty + lh * 0.15, cw, lh * 0.7], pal.accent, 0.5 * s));
+            }
         }
 
         // Полоса загрузки: мягкий бегущий блик по нижнему краю панели
@@ -3724,5 +4046,162 @@ mod tests {
         assert_eq!(b.hover, Hit::Nothing);
         assert_eq!(b.field.hover.value, 0.0);
         assert!(!b.step(0.016));
+    }
+
+    #[test]
+    fn field_range_selection_editing_and_utf8_words() {
+        let mut fs = crate::gfx::make_font_system();
+        let mut b = Browser::new(&mut fs, 1.0);
+        let f = &mut b.field;
+
+        f.focus_with("привет—мир hello_world");
+        assert!(f.has_selection());
+        assert_eq!(f.selected_text(), "привет—мир hello_world");
+
+        // Выделение подстроки (включая обратное направление anchor > cursor) и замена при вводе
+        let mir_start = f.text.find("мир").unwrap();
+        let mir_end = mir_start + "мир".len();
+        f.select_range(mir_end, mir_start);
+        assert_eq!(f.selection_range(), Some(mir_start..mir_end));
+        assert_eq!(f.selected_text(), "мир");
+        f.insert("космос");
+        assert_eq!(f.text, "привет—космос hello_world");
+        assert!(!f.has_selection());
+
+        // Безопасность word_left на многобайтных разделителях («—»)
+        let after_kosmos = f.text.find(" hello").unwrap();
+        f.move_to(after_kosmos);
+        let wl = f.word_left();
+        assert_eq!(&f.text[wl..after_kosmos], "космос");
+        f.move_to(wl);
+        assert_eq!(f.word_left(), 0);
+
+        // Выделение и удаление выделения по Backspace / Delete / Ctrl+Delete
+        let h_start = f.text.find("hello_world").unwrap();
+        f.select_range(h_start, h_start + 5);
+        assert_eq!(f.selected_text(), "hello");
+        f.backspace(false);
+        assert_eq!(f.text, "привет—космос _world");
+        assert!(!f.has_selection());
+
+        f.move_to(0);
+        f.delete(true);
+        assert_eq!(f.text, "—космос _world");
+
+        // Границы слов для двойного клика (кириллица, латиница с '_', пробелы, пунктуация)
+        f.focus_with("https://пример.рф/поиск foo_bar");
+        let p_idx = f.text.find("пример").unwrap() + 2;
+        let (ws, we) = f.word_bounds_at(p_idx);
+        assert_eq!(&f.text[ws..we], "пример");
+        let sep_idx = f.text.find("://").unwrap() + 1;
+        let (ps, pe) = f.word_bounds_at(sep_idx);
+        assert_eq!(&f.text[ps..pe], "://");
+        let foo_idx = f.text.find("foo_bar").unwrap() + 3;
+        let (fs_i, fe_i) = f.word_bounds_at(foo_idx);
+        assert_eq!(&f.text[fs_i..fe_i], "foo_bar");
+        // Индекс в самом конце строки выбирает последнее слово
+        let (ls, le) = f.word_bounds_at(f.text.len());
+        assert_eq!(&f.text[ls..le], "foo_bar");
+    }
+
+    #[test]
+    fn field_mouse_drag_multi_click_shift_and_clip() {
+        let mut fs = crate::gfx::make_font_system();
+        let mut b = Browser::new(&mut fs, 1.0);
+        b.size = (1000.0, 700.0);
+
+        // 1. Клик по неактивной адресной строке без перетаскивания оставляет выделение всего текста
+        b.field.focus_with("https://example.com/search query");
+        b.sync_field_label(&mut fs);
+        let text_left = b.field_text_left();
+        let ex_start = b.field.text.find("example").unwrap();
+        let ex_end = ex_start + "example".len();
+        let x_ex_start = text_left + b.field.label.caret_x(ex_start);
+        let x_ex_mid = text_left + b.field.label.caret_x(ex_start + 3);
+        let x_ex_end = text_left + b.field.label.caret_x(ex_end);
+
+        b.begin_field_press(&mut fs, x_ex_start, 1, false, false);
+        assert!(!b.update_field_drag(x_ex_start + 1.0)); // меньше порога FIELD_DRAG_THRESHOLD
+        assert_eq!(b.field.selected_text(), "https://example.com/search query");
+        assert!(!b.end_field_drag()); // не двигали → сохраняем цепочку двойного клика
+
+        // 2. Перетаскивание сразу из неактивного состояния переходит в посимвольное выделение
+        b.begin_field_press(&mut fs, x_ex_start, 1, false, false);
+        assert!(b.update_field_drag(x_ex_end));
+        assert_eq!(b.field.selected_text(), "example");
+        assert!(b.end_field_drag());
+
+        // 3. В активной строке: клик + протяжка слева направо и справа налево
+        b.begin_field_press(&mut fs, x_ex_start, 1, false, true);
+        assert!(!b.field.has_selection());
+        assert!(b.update_field_drag(x_ex_end));
+        assert_eq!(b.field.selected_text(), "example");
+        assert!(b.end_field_drag());
+
+        b.begin_field_press(&mut fs, x_ex_end, 1, false, true);
+        assert!(b.update_field_drag(x_ex_start));
+        assert_eq!(b.field.selected_text(), "example");
+        assert_eq!(b.field.anchor, ex_end);
+        assert_eq!(b.field.cursor, ex_start);
+        assert!(b.end_field_drag());
+
+        // 4. Shift+клик расширяет выделение от текущего якоря
+        let q_end = b.field.text.len();
+        let x_q_end = text_left + b.field.label.caret_x(q_end);
+        b.field.move_to(ex_start);
+        b.begin_field_press(&mut fs, x_q_end, 1, true, true);
+        assert_eq!(b.field.selected_text(), "example.com/search query");
+        b.end_field_drag();
+
+        // 5. Двойной клик выделяет слово, а протяжка после двойного клика расширяет по словам
+        let search_mid = b.field.text.find("search").unwrap() + 2;
+        let x_search_mid = text_left + b.field.label.caret_x(search_mid);
+        b.begin_field_press(&mut fs, x_ex_mid, 2, false, true);
+        assert_eq!(b.field.selected_text(), "example");
+        assert!(b.update_field_drag(x_search_mid));
+        assert_eq!(b.field.selected_text(), "example.com/search");
+        b.end_field_drag();
+
+        // 6. Тройной клик выделяет всю строку
+        b.begin_field_press(&mut fs, x_ex_mid, 3, false, true);
+        assert_eq!(b.field.selected_text(), "https://example.com/search query");
+        b.end_field_drag();
+
+        // 7. На длинном URL при «выделить всё» прокрутка остаётся в начале, а прямоугольник выделения
+        //    строго обрезается по видимой области адресной строки; протяжка за правый край автопрокручивает.
+        let long_url = format!("https://example.com/{}", "segment/".repeat(40));
+        b.field.focus_with(&long_url);
+        b.sync_field_label(&mut fs);
+        assert_eq!(b.field.scroll, 0.0);
+        assert!(b.field_max_scroll() > 50.0);
+
+        let (mut bg, mut fg, mut texts, mut fbg, mut ffg, mut ftexts) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        b.build(0.0, &mut bg, &mut fg, &mut texts, &mut fbg, &mut ffg, &mut ftexts);
+        let fr = b.field_rect();
+        let clip_l = b.field_text_left() - 2.0;
+        let clip_r = fr.x + fr.w - FIELD_PAD + 2.0;
+        let sel_quad = bg
+            .iter()
+            .find(|q| q.color0 == b.chrome_palette().accent_dim)
+            .expect("selection highlight quad must be drawn");
+        assert!(sel_quad.rect[0] >= clip_l - 0.5, "selection left {} < clip_l {}", sel_quad.rect[0], clip_l);
+        assert!(
+            sel_quad.rect[0] + sel_quad.rect[2] <= clip_r + 0.5,
+            "selection right {} > clip_r {}",
+            sel_quad.rect[0] + sel_quad.rect[2],
+            clip_r
+        );
+
+        // Автопрокрутка вправо при удержании курсора за правым краем поля
+        b.begin_field_press(&mut fs, text_left + 10.0, 1, false, true);
+        let right_outside = b.field_text_right() + 40.0;
+        b.update_field_drag(right_outside);
+        assert!(b.needs_field_autoscroll(right_outside));
+        let scroll_before = b.field.scroll;
+        b.step_field_autoscroll(right_outside, 0.05);
+        assert!(b.field.scroll > scroll_before, "expected autoscroll right");
+        assert!(b.field.has_selection());
+        b.end_field_drag();
     }
 }

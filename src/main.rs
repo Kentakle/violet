@@ -303,6 +303,8 @@ struct State {
     obg: Vec<Quad>,
     /// Удерживаем ли Win32-захват мыши (`SetCapture`) на время перетаскивания вкладки
     tab_drag_captured: bool,
+    /// Удерживаем ли Win32-захват мыши (`SetCapture`) на время выделения текста в адресной строке
+    field_drag_captured: bool,
     scale: f32,
     cursor: (f32, f32),
     cursor_icon: CursorIcon,
@@ -327,7 +329,8 @@ struct State {
     fade: Option<(Instant, bool)>,
     /// Окно гаснет перед закрытием — ввод уже не принимаем
     closing: bool,
-    last_press: Option<(Instant, Hit)>,
+    /// Последнее нажатие ЛКМ: (время, элемент, позиция, число последовательных кликов)
+    last_press: Option<(Instant, Hit, (f32, f32), u8)>,
     clipboard: Option<arboard::Clipboard>,
     proxy: EventLoopProxy<UserEvent>,
     window: Arc<Window>,
@@ -537,6 +540,7 @@ impl ApplicationHandler<UserEvent> for App {
             ffg: Vec::with_capacity(8),
             obg: Vec::with_capacity(128),
             tab_drag_captured: false,
+            field_drag_captured: false,
             scale,
             cursor: (0.0, 0.0),
             cursor_icon: CursorIcon::Default,
@@ -655,7 +659,7 @@ impl ApplicationHandler<UserEvent> for App {
             st.check_page_capture_timer();
             st.check_source_snap_timers();
             // Таймер мигания курсора в адресной строке (остальные проверки сами запрашивают кадр при изменениях)
-            if need_redraw || st.browser.field.focused {
+            if need_redraw || (st.browser.field.focused && !st.browser.field.has_selection()) {
                 st.window.request_redraw();
             }
         }
@@ -714,7 +718,7 @@ impl ApplicationHandler<UserEvent> for App {
             let t = Instant::now() + poll;
             wake = Some(wake.map_or(t, |w| w.min(t)));
         }
-        if st.browser.field.focused && !st.busy {
+        if st.browser.field.focused && !st.browser.field.has_selection() && !st.busy {
             let ms = st.browser.field.blink_epoch.elapsed().as_millis() as u64;
             let next = 530 - ms % 530;
             let t = Instant::now() + Duration::from_millis(next + 1);
@@ -893,6 +897,10 @@ impl ApplicationHandler<UserEvent> for App {
                     st.commit_number_edit();
                     redraw = true;
                 }
+                if st.browser.has_field_drag() || st.field_drag_captured {
+                    st.end_field_drag();
+                    redraw = false;
+                }
                 if st.browser.field.focused {
                     st.browser.field.blur();
                     redraw = true;
@@ -914,7 +922,16 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let l = position.to_logical::<f32>(st.scale as f64);
                 st.cursor = (l.x, l.y);
-                if st.browser.has_tab_drag() {
+                if st.browser.has_field_drag() {
+                    if st.field_drag_captured && !has_mouse_capture(&st.window) {
+                        st.end_field_drag();
+                    } else {
+                        let changed = st.browser.update_field_drag(st.cursor.0);
+                        if changed || st.browser.needs_field_autoscroll(st.cursor.0) {
+                            st.window.request_redraw();
+                        }
+                    }
+                } else if st.browser.has_tab_drag() {
                     if st.tab_drag_captured && !has_mouse_capture(&st.window) {
                         st.end_tab_drag(false);
                     } else {
@@ -934,7 +951,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
-                if st.browser.has_tab_drag() || st.ui.dragging.is_some() {
+                if st.browser.has_tab_drag() || st.browser.has_field_drag() || st.ui.dragging.is_some() {
                     return;
                 }
                 st.cursor = (-1.0, -1.0);
@@ -1004,6 +1021,13 @@ impl State {
         let had_strip_motion = self.browser.strip_busy();
         self.busy = self.browser.step(dt);
         self.browser.sync_field_label(&mut self.fonts);
+        if self.browser.has_field_drag() {
+            if self.field_drag_captured && !has_mouse_capture(&self.window) {
+                self.end_field_drag();
+            } else {
+                self.busy |= self.browser.step_field_autoscroll(self.cursor.0, dt);
+            }
+        }
         let panel_max_h = settings::settings_panel_max_height(self.settings.settings_height_stretch);
         let overlay_busy = match self.overlay {
             Some(OverlayKind::Settings) => {
@@ -1388,6 +1412,7 @@ impl State {
             return;
         }
         self.end_tab_drag(false);
+        self.end_field_drag();
         self.closing = true;
         site_permissions::cancel_all_pending_deferrals();
         context_menu::cancel_pending_page_menu();
@@ -2132,6 +2157,7 @@ impl State {
         self.sync_password_indicators();
         self.sync_site_info_indicator();
         self.maybe_present_pending_permission();
+        self.end_field_drag();
         if self.browser.field.focused {
             self.browser.field.blur();
         }
@@ -2239,6 +2265,7 @@ impl State {
     /// прозрачность для плавного переключения размытия) и при необходимости делает снимок.
     fn begin_overlay_transition(&mut self, kind: OverlayKind) -> (Option<f32>, bool) {
         self.end_tab_drag(false);
+        self.end_field_drag();
         if self.browser.field.focused {
             self.browser.field.blur();
         }
@@ -6809,6 +6836,7 @@ impl State {
         let url = self.browser.active_tab().map(|t| t.url.clone()).unwrap_or_default();
         let text = if browser::is_home(&url) { String::new() } else { url };
         self.browser.field.focus_with(&text);
+        self.browser.sync_field_label(&mut self.fonts);
         if let Some(t) = self.browser.active_tab() {
             let _ = t.webview.focus_parent();
         }
@@ -6816,6 +6844,7 @@ impl State {
     }
 
     fn submit(&mut self) {
+        self.end_field_drag();
         let input = self.browser.field.text.trim().to_string();
         if input.is_empty() {
             return;
@@ -7081,6 +7110,7 @@ impl State {
     }
 
     fn go_home(&mut self) {
+        self.end_field_drag();
         self.browser.field.blur();
         let active_id = self.browser.active;
         self.home_unlocked.remove(&active_id);
@@ -8126,6 +8156,21 @@ impl State {
         self.window.request_redraw();
     }
 
+    fn end_field_drag(&mut self) {
+        if !self.browser.has_field_drag() && !self.field_drag_captured {
+            return;
+        }
+        if self.field_drag_captured {
+            self.field_drag_captured = false;
+            release_mouse_capture(&self.window);
+        }
+        if self.browser.end_field_drag() {
+            self.last_press = None;
+        }
+        self.update_hover();
+        self.window.request_redraw();
+    }
+
     fn toggle_maximize(&self) {
         self.window.set_maximized(!self.window.is_maximized());
     }
@@ -8271,6 +8316,14 @@ impl State {
                 return;
             }
             None => {}
+        }
+        if self.browser.has_field_drag() {
+            if self.browser.hover != Hit::Address {
+                self.browser.hover = Hit::Address;
+                self.set_cursor(CursorIcon::Text);
+                self.window.request_redraw();
+            }
+            return;
         }
         if let Some(drag_id) = self.browser.dragging_tab_id() {
             if self.browser.hover != Hit::Tab(drag_id) {
@@ -8583,13 +8636,29 @@ impl State {
         match (button, state) {
             (MouseButton::Left, ElementState::Pressed) => {
                 let now = Instant::now();
-                let double = self
-                    .last_press
-                    .is_some_and(|(t, h)| h == hit && now - t < Duration::from_millis(400));
-                self.last_press = Some((now, hit));
+                let click_count = match self.last_press {
+                    Some((t, h, p, count))
+                        if h == hit
+                            && now - t < Duration::from_millis(450)
+                            && (self.cursor.0 - p.0).abs() <= 4.0
+                            && (self.cursor.1 - p.1).abs() <= 4.0 =>
+                    {
+                        if hit == Hit::Address {
+                            (count % 3) + 1
+                        } else {
+                            (count % 2) + 1
+                        }
+                    }
+                    _ => 1,
+                };
+                self.last_press = Some((now, hit, self.cursor, click_count));
+                let double = click_count == 2;
 
-                if hit != Hit::Address && self.browser.field.focused {
-                    self.browser.field.blur();
+                if hit != Hit::Address {
+                    self.end_field_drag();
+                    if self.browser.field.focused {
+                        self.browser.field.blur();
+                    }
                 }
                 match hit {
                     Hit::Caption if double => self.toggle_maximize(),
@@ -8608,14 +8677,19 @@ impl State {
                         }
                     }
                     Hit::Address => {
-                        if !self.browser.field.focused {
+                        let was_focused = self.browser.field.focused;
+                        if !was_focused {
                             self.focus_field();
-                        } else if double {
-                            self.browser.field.all_selected = true;
-                        } else {
-                            let i = self.browser.field_index_at(self.cursor.0);
-                            self.browser.field.move_to(i);
                         }
+                        self.browser.begin_field_press(
+                            &mut self.fonts,
+                            self.cursor.0,
+                            click_count,
+                            self.mods.shift_key(),
+                            was_focused,
+                        );
+                        self.field_drag_captured = capture_mouse(&self.window);
+                        self.set_cursor(CursorIcon::Text);
                     }
                     Hit::TabClose(_)
                     | Hit::Button(_)
@@ -8632,6 +8706,10 @@ impl State {
                 self.window.request_redraw();
             }
             (MouseButton::Left, ElementState::Released) => {
+                if self.browser.has_field_drag() || self.field_drag_captured {
+                    self.end_field_drag();
+                    return;
+                }
                 if self.browser.has_tab_drag() || self.tab_drag_captured {
                     self.end_tab_drag(false);
                     return;
@@ -8674,7 +8752,7 @@ impl State {
                 self.window.request_redraw();
             }
             (MouseButton::Right, ElementState::Released) => {
-                if self.browser.is_dragging_tab() {
+                if self.browser.is_dragging_tab() || self.browser.has_field_drag() {
                     return;
                 }
                 let on_toolbar_strip =
@@ -8689,13 +8767,13 @@ impl State {
                 }
             }
             (MouseButton::Middle, ElementState::Pressed) => {
-                if self.browser.is_dragging_tab() {
+                if self.browser.is_dragging_tab() || self.browser.has_field_drag() {
                     return;
                 }
                 self.browser.press_middle(hit);
             }
             (MouseButton::Middle, ElementState::Released) => {
-                if self.browser.is_dragging_tab() {
+                if self.browser.is_dragging_tab() || self.browser.has_field_drag() {
                     return;
                 }
                 if let Some(action) = self.browser.release_middle(hit) {
@@ -8886,23 +8964,26 @@ impl State {
             }
             let handled = match (ctrl, alt, code) {
                 (true, false, KeyCode::KeyA) if focused => {
-                    self.browser.field.all_selected = true;
+                    self.end_field_drag();
+                    self.browser.field.select_all();
                     true
                 }
                 (true, false, KeyCode::KeyC | KeyCode::KeyX) if focused => {
-                    if self.browser.field.all_selected {
-                        let text = self.browser.field.text.clone();
+                    let selected = self.browser.field.selected_text().to_string();
+                    if !selected.is_empty() {
                         if let Some(cb) = self.clipboard() {
-                            let _ = cb.set_text(text);
+                            let _ = cb.set_text(selected);
                         }
                         if code == KeyCode::KeyX {
-                            self.browser.field.backspace(false);
+                            self.end_field_drag();
+                            self.browser.field.delete_selection();
                         }
                     }
                     true
                 }
                 (true, false, KeyCode::KeyV) if focused => {
                     if let Some(text) = self.clipboard().and_then(|cb| cb.get_text().ok()) {
+                        self.end_field_drag();
                         let one_line = text.replace(['\r', '\n'], " ");
                         self.browser.field.insert(one_line.trim());
                     }
@@ -8919,6 +9000,13 @@ impl State {
         if !focused {
             return;
         }
+        let is_modifier_key = matches!(
+            ev.logical_key,
+            Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super)
+        );
+        if !is_modifier_key && (self.browser.has_field_drag() || self.field_drag_captured) {
+            self.end_field_drag();
+        }
         let f = &mut self.browser.field;
         match &ev.logical_key {
             Key::Named(NamedKey::Enter) => self.submit(),
@@ -8929,19 +9017,43 @@ impl State {
                 }
             }
             Key::Named(NamedKey::Backspace) => f.backspace(ctrl),
-            Key::Named(NamedKey::Delete) => f.delete(),
+            Key::Named(NamedKey::Delete) => f.delete(ctrl),
             Key::Named(NamedKey::ArrowLeft) => {
-                let i = if f.all_selected { 0 } else if ctrl { f.word_left() } else { f.prev_char() };
-                f.move_to(i);
+                if shift {
+                    let i = if ctrl { f.word_left() } else { f.prev_char() };
+                    f.extend_to(i);
+                } else if let Some(sel) = f.selection_range() {
+                    f.move_to(sel.start);
+                } else {
+                    let i = if ctrl { f.word_left() } else { f.prev_char() };
+                    f.move_to(i);
+                }
             }
             Key::Named(NamedKey::ArrowRight) => {
-                let i = if f.all_selected { f.text.len() } else if ctrl { f.word_right() } else { f.next_char() };
-                f.move_to(i);
+                if shift {
+                    let i = if ctrl { f.word_right() } else { f.next_char() };
+                    f.extend_to(i);
+                } else if let Some(sel) = f.selection_range() {
+                    f.move_to(sel.end);
+                } else {
+                    let i = if ctrl { f.word_right() } else { f.next_char() };
+                    f.move_to(i);
+                }
             }
-            Key::Named(NamedKey::Home) => f.move_to(0),
+            Key::Named(NamedKey::Home) => {
+                if shift {
+                    f.extend_to(0);
+                } else {
+                    f.move_to(0);
+                }
+            }
             Key::Named(NamedKey::End) => {
                 let n = f.text.len();
-                f.move_to(n);
+                if shift {
+                    f.extend_to(n);
+                } else {
+                    f.move_to(n);
+                }
             }
             _ => {
                 // AltGr = Ctrl+Alt — тоже печатает символы
