@@ -1163,7 +1163,25 @@ impl DownloadStore {
         self.save_now();
     }
 
+    /// Отменяет только загрузки и отложенные диалоги конкретного окна (не трогая другие открытые окна).
+    pub fn cancel_window_on_exit(&mut self, window_key: u64) {
+        for ctl in self.direct_ops.values() {
+            ctl.cancel_requested.store(true, Ordering::Relaxed);
+        }
+        self.direct_ops.clear();
+        for part in self.direct_parts.values() {
+            let _ = std::fs::remove_file(part);
+        }
+        self.direct_parts.clear();
+        for (op_id, _) in self.webview_id_map.drain() {
+            cancel_webview_op(op_id);
+            drop_webview_op(op_id);
+        }
+        cancel_pending_deferrals_for_window(window_key);
+    }
+
     /// Отменяет все активные прямые загрузки при выходе из браузера.
+    #[allow(dead_code)]
     pub fn cancel_all_on_exit(&mut self) {
         for ctl in self.direct_ops.values() {
             ctl.cancel_requested.store(true, Ordering::Relaxed);
@@ -1354,18 +1372,16 @@ impl DownloadStore {
 struct HookConfig {
     download_dir: String,
     ask_path: bool,
-    incognito: bool,
 }
 
 static HOOK_CFG: RwLock<Option<HookConfig>> = RwLock::new(None);
 
-/// Синхронизирует настройки папки загрузок, запроса места сохранения и режима инкогнито с обработчиками WebView2.
-pub fn sync_hook_config(s: &Settings, incognito: bool) {
+/// Синхронизирует настройки папки загрузок и запроса места сохранения с обработчиками WebView2.
+pub fn sync_hook_config(s: &Settings) {
     if let Ok(mut g) = HOOK_CFG.write() {
         *g = Some(HookConfig {
             download_dir: s.download_dir.clone(),
             ask_path: s.download_ask_path,
-            incognito,
         });
     }
 }
@@ -1394,6 +1410,7 @@ mod win_webview {
     use super::*;
 
     struct PendingAskDownload {
+        window_key: u64,
         args: ICoreWebView2DownloadStartingEventArgs,
         op: ICoreWebView2DownloadOperation,
         deferral: ICoreWebView2Deferral,
@@ -1424,6 +1441,8 @@ mod win_webview {
     pub fn hook_downloads(
         webview: &WebView,
         tab_id: u64,
+        window_key: u64,
+        incognito: bool,
         emit_dl: impl Fn(DownloadEvent) + Clone + Send + 'static,
         emit_ext: impl Fn(ExtEvent) + Clone + Send + 'static,
     ) {
@@ -1441,7 +1460,7 @@ mod win_webview {
                     if args.ResultFilePath(&mut path_pw).is_ok() { take_pwstr(path_pw) } else { String::new() };
 
                 let cfg = current_hook_config();
-                if !cfg.incognito && extensions::is_crx_download(&mime, &uri, &default_path) {
+                if !incognito && extensions::is_crx_download(&mime, &uri, &default_path) {
                     extensions::handle_crx_download(&args, &op, &emit_ext);
                     return Ok(());
                 }
@@ -1469,6 +1488,7 @@ mod win_webview {
                             map.borrow_mut().insert(
                                 req_id,
                                 PendingAskDownload {
+                                    window_key,
                                     args,
                                     op,
                                     deferral,
@@ -1650,6 +1670,24 @@ mod win_webview {
         });
     }
 
+    pub fn cancel_pending_deferrals_for_window(window_key: u64) {
+        PENDING_ASK_DOWNLOADS.with(|map| {
+            let mut m = map.borrow_mut();
+            let keys: Vec<u64> = m
+                .iter()
+                .filter_map(|(&k, v)| (v.window_key == window_key).then_some(k))
+                .collect();
+            for k in keys {
+                if let Some(p) = m.remove(&k) {
+                    unsafe {
+                        let _ = p.args.SetCancel(true);
+                        let _ = p.deferral.Complete();
+                    }
+                }
+            }
+        });
+    }
+
     pub fn cancel_all_pending_deferrals() {
         PENDING_ASK_DOWNLOADS.with(|map| {
             let drained: Vec<PendingAskDownload> = map.borrow_mut().drain().map(|(_, v)| v).collect();
@@ -1729,6 +1767,8 @@ mod win_webview {
     pub fn hook_downloads(
         _webview: &WebView,
         _tab_id: u64,
+        _window_key: u64,
+        _incognito: bool,
         _emit_dl: impl Fn(DownloadEvent) + Clone + Send + 'static,
         _emit_ext: impl Fn(ExtEvent) + Clone + Send + 'static,
     ) {
@@ -1752,6 +1792,7 @@ mod win_webview {
     }
     pub fn drop_webview_op(_op_id: u64) {}
     pub fn drop_all_webview_ops() {}
+    pub fn cancel_pending_deferrals_for_window(_window_key: u64) {}
     pub fn cancel_all_pending_deferrals() {}
 }
 
@@ -1759,7 +1800,8 @@ mod win_webview {
 pub use win_webview::hook_downloads;
 pub use win_webview::{apply_default_download_folder, cancel_all_pending_deferrals, complete_ask_save};
 use win_webview::{
-    cancel_webview_op, drop_all_webview_ops, drop_webview_op, pause_webview_op, resume_webview_op,
+    cancel_pending_deferrals_for_window, cancel_webview_op, drop_all_webview_ops, drop_webview_op,
+    pause_webview_op, resume_webview_op,
 };
 
 // ─────────── Прямая загрузка по URL (WinHTTP на Windows / Security.framework на macOS) ───────────

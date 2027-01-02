@@ -1,13 +1,10 @@
-//! Режим инкогнито Violet: разбор аргументов запуска, спавн отдельного приватного окна,
-//! временный изолированный каталог WebView2 (Windows) с автоочисткой и встроенная стартовая страница.
+//! Режим инкогнито Violet: разбор аргументов запуска, изолированный InPrivate-профиль
+//! поверх общего окружения WebView2 (Windows) / `nonPersistentDataStore` (macOS),
+//! фоновая подборка устаревших временных каталогов и мгновенная предрендеренная стартовая страница.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-#[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(target_os = "windows")]
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::i18n::{self, Lang};
 use crate::passwords::json_quote;
@@ -15,8 +12,13 @@ use crate::settings::TrackingPrevention;
 
 const INCOGNITO_HTML_TEMPLATE: &str = include_str!("incognito.html");
 const TEMP_ROOT_NAME: &str = "violet-incognito";
-#[cfg(target_os = "windows")]
-static PROFILE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Имя выделенного InPrivate-профиля внутри общего `UserDataFolder` WebView2 (Windows).
+/// Даёт мгновенный старт (~15 мс, без запуска второго процесса Chromium и временных папок на диске)
+/// при полной изоляции разрешений сайтов, расширений, уровня трекинга и автоматическом стирании
+/// cookie/кэша/хранилища сразу после закрытия окон инкогнито.
+#[allow(dead_code)]
+pub const WEBVIEW2_PROFILE_NAME: &str = "VioletIncognito";
 
 /// Режим запуска процесса Violet, разобранный из аргументов командной строки.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -94,7 +96,9 @@ pub fn sanitize_launch_url(raw: &str) -> Option<String> {
     }
 }
 
-/// Запускает отдельное окно Violet в режиме инкогнито (при желании — сразу с открытием `url`).
+/// Запускает отдельный процесс Violet в режиме инкогнито (запасной CLI-механизм;
+/// внутри запущенного браузера окна инкогнито открываются мгновенно в том же процессе).
+#[allow(dead_code)]
 pub fn spawn_incognito_window(url: Option<&str>) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -111,32 +115,9 @@ pub fn spawn_incognito_window(url: Option<&str>) -> bool {
         .is_ok()
 }
 
-/// Корневая временная папка эфемерных профилей инкогнито (`%TEMP%\violet-incognito`).
+/// Корневая временная папка устаревших профилей инкогнито (`%TEMP%\violet-incognito`).
 fn temp_root() -> PathBuf {
     std::env::temp_dir().join(TEMP_ROOT_NAME)
-}
-
-/// Создаёт уникальный временный каталог `UserDataFolder` для текущего окна инкогнито (Windows WebView2).
-/// На macOS не используется — там `WKWebView` работает поверх чисто оперативного `nonPersistentDataStore`.
-#[cfg(target_os = "windows")]
-pub fn create_temp_profile_dir() -> Option<PathBuf> {
-    let root = temp_root();
-    let _ = std::fs::create_dir_all(&root);
-    let pid = std::process::id();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let seq = PROFILE_NONCE.fetch_add(1, Ordering::Relaxed);
-    let dir = root.join(format!("p{pid}_{ts:x}_{seq}"));
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
-}
-
-#[cfg(not(target_os = "windows"))]
-#[allow(dead_code)]
-pub fn create_temp_profile_dir() -> Option<PathBuf> {
-    None
 }
 
 /// Разбирает PID владельца из имени временной папки инкогнито (`p<pid>_...`).
@@ -166,27 +147,8 @@ fn is_process_alive(_pid: u32) -> bool {
     false
 }
 
-/// Удаляет временный каталог инкогнито при закрытии окна (с парой коротких повторов,
-/// пока дочерний процесс WebView2 освобождает файловые дескрипторы).
-pub fn cleanup_temp_profile_dir(dir: &Path) {
-    for attempt in 0..4 {
-        if !dir.exists() || std::fs::remove_dir_all(dir).is_ok() {
-            break;
-        }
-        if attempt < 3 {
-            std::thread::sleep(std::time::Duration::from_millis(60));
-        }
-    }
-    // Если корневой каталог опустел — аккуратно удаляем и его
-    if let Some(parent) = dir.parent()
-        && parent.file_name().is_some_and(|n| n == TEMP_ROOT_NAME)
-    {
-        let _ = std::fs::remove_dir(parent);
-    }
-}
-
-/// Подметает оставшиеся временные каталоги инкогнито от уже завершившихся процессов
-/// (например, после аварийного выключения ПК или принудительного завершения задачи).
+/// Подметает оставшиеся временные каталоги инкогнито от прежних версий или аварийных завершений.
+/// Вызывается один раз в фоновом потоке, чтобы никогда не задерживать запуск окна.
 pub fn sweep_stale_temp_profiles(keep: Option<&Path>) {
     let root = temp_root();
     let Ok(entries) = std::fs::read_dir(&root) else {
@@ -219,8 +181,20 @@ pub fn effective_tracking_level(base: TrackingPrevention, strict_in_incognito: b
     }
 }
 
-/// Собирает JSON-состояние встроенной стартовой страницы инкогнито.
-fn incognito_state_json(lang: Lang, tracking: TrackingPrevention) -> String {
+struct IncognitoCopy {
+    title: &'static str,
+    heading: &'static str,
+    lead: &'static str,
+    wont_title: &'static str,
+    wont_items: [&'static str; 4],
+    visible_title: &'static str,
+    visible_items: [&'static str; 3],
+    tracking_pill: String,
+    ext_pill: &'static str,
+    iso_pill: &'static str,
+}
+
+fn incognito_copy(lang: Lang, tracking: TrackingPrevention) -> IncognitoCopy {
     let title = i18n::tab_incognito(lang);
     let heading = lang.pick("Режим инкогнито", "Incognito Mode");
     let lead = lang.pick(
@@ -255,32 +229,63 @@ fn incognito_state_json(lang: Lang, tracking: TrackingPrevention) -> String {
             "Files you download manually remain on your device",
         ],
     };
-
     let tracking_pill = match lang {
         Lang::Ru => format!("Защита от трекинга: {}", tracking.name(lang)),
         Lang::En => format!("Tracking prevention: {}", tracking.name(lang)),
     };
     let ext_pill = lang.pick("Расширения отключены", "Extensions disabled");
     let iso_pill = lang.pick("Изолированный сеанс", "Isolated session");
+    IncognitoCopy {
+        title,
+        heading,
+        lead,
+        wont_title,
+        wont_items,
+        visible_title,
+        visible_items,
+        tracking_pill,
+        ext_pill,
+        iso_pill,
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Собирает JSON-состояние встроенной стартовой страницы инкогнито (для живых обновлений).
+fn incognito_state_json(lang: Lang, tracking: TrackingPrevention) -> String {
+    let c = incognito_copy(lang, tracking);
 
     let mut out = String::with_capacity(1024);
     out.push('{');
     out.push_str(&format!("\"lang\":{},", json_quote(lang.key())));
-    out.push_str(&format!("\"title\":{},", json_quote(title)));
-    out.push_str(&format!("\"heading\":{},", json_quote(heading)));
-    out.push_str(&format!("\"lead\":{},", json_quote(lead)));
-    out.push_str(&format!("\"wont_title\":{},", json_quote(wont_title)));
+    out.push_str(&format!("\"title\":{},", json_quote(c.title)));
+    out.push_str(&format!("\"heading\":{},", json_quote(c.heading)));
+    out.push_str(&format!("\"lead\":{},", json_quote(c.lead)));
+    out.push_str(&format!("\"wont_title\":{},", json_quote(c.wont_title)));
     out.push_str("\"wont_items\":[");
-    for (i, item) in wont_items.iter().enumerate() {
+    for (i, item) in c.wont_items.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push_str(&json_quote(item));
     }
     out.push_str("],");
-    out.push_str(&format!("\"visible_title\":{},", json_quote(visible_title)));
+    out.push_str(&format!("\"visible_title\":{},", json_quote(c.visible_title)));
     out.push_str("\"visible_items\":[");
-    for (i, item) in visible_items.iter().enumerate() {
+    for (i, item) in c.visible_items.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -288,9 +293,9 @@ fn incognito_state_json(lang: Lang, tracking: TrackingPrevention) -> String {
     }
     out.push_str("],\"pills\":[");
     let pills = [
-        (tracking_pill.as_str(), tracking != TrackingPrevention::Off, false),
-        (ext_pill, false, true),
-        (iso_pill, true, false),
+        (c.tracking_pill.as_str(), tracking != TrackingPrevention::Off, false),
+        (c.ext_pill, false, true),
+        (c.iso_pill, true, false),
     ];
     for (i, (label, active, accent)) in pills.iter().enumerate() {
         if i > 0 {
@@ -307,13 +312,51 @@ fn incognito_state_json(lang: Lang, tracking: TrackingPrevention) -> String {
     out
 }
 
-/// Полный HTML встроенной стартовой страницы окна инкогнито.
+/// Полный предрендеренный HTML встроенной стартовой страницы окна инкогнито:
+/// отрисовывается за первый проход HTML-парсера без первичной перестройки DOM из JS.
 pub fn render_incognito_html(lang: Lang, tracking: TrackingPrevention) -> String {
-    let state_json = incognito_state_json(lang, tracking);
+    let c = incognito_copy(lang, tracking);
+    let mut wont_html = String::with_capacity(256);
+    for item in c.wont_items {
+        wont_html.push_str("<li>");
+        wont_html.push_str(&escape_html(item));
+        wont_html.push_str("</li>");
+    }
+    let mut visible_html = String::with_capacity(256);
+    for item in c.visible_items {
+        visible_html.push_str("<li>");
+        visible_html.push_str(&escape_html(item));
+        visible_html.push_str("</li>");
+    }
+    let pills = [
+        (c.tracking_pill.as_str(), tracking != TrackingPrevention::Off, false),
+        (c.ext_pill, false, true),
+        (c.iso_pill, true, false),
+    ];
+    let mut pills_html = String::with_capacity(320);
+    for (label, active, accent) in pills {
+        pills_html.push_str(if active {
+            r#"<span class="pill active"><span class="pill-dot"#
+        } else {
+            r#"<span class="pill"><span class="pill-dot"#
+        });
+        if accent {
+            pills_html.push_str(" accent");
+        }
+        pills_html.push_str(r#""></span>"#);
+        pills_html.push_str(&escape_html(label));
+        pills_html.push_str("</span>");
+    }
     INCOGNITO_HTML_TEMPLATE
         .replace("{{LANG}}", lang.key())
-        .replace("{{TITLE}}", i18n::tab_incognito(lang))
-        .replace("{{INITIAL_STATE}}", &state_json)
+        .replace("{{TITLE}}", &escape_html(c.title))
+        .replace("{{HEADING}}", &escape_html(c.heading))
+        .replace("{{LEAD}}", &escape_html(c.lead))
+        .replace("{{WONT_TITLE}}", &escape_html(c.wont_title))
+        .replace("{{WONT_ITEMS}}", &wont_html)
+        .replace("{{VISIBLE_TITLE}}", &escape_html(c.visible_title))
+        .replace("{{VISIBLE_ITEMS}}", &visible_html)
+        .replace("{{PILLS}}", &pills_html)
 }
 
 /// JS-скрипт живого обновления открытой стартовой страницы инкогнито (при смене языка/защиты).
@@ -369,7 +412,18 @@ mod tests {
             assert!(html.contains(&format!(r#"<html lang="{}">"#, lang.key())));
             assert!(html.contains(&format!("<title>{}</title>", i18n::tab_incognito(lang))));
             assert!(html.contains(TrackingPrevention::Strict.name(lang)));
+            // Стартовая страница предрендерена прямо в HTML без первичной сборки DOM из JS
+            assert!(html.contains("<li>"));
+            assert!(html.contains("window.__violetIncognitoUpdate = render;"));
         }
+    }
+
+    #[test]
+    fn webview2_profile_name_satisfies_microsoft_constraints() {
+        let name = WEBVIEW2_PROFILE_NAME;
+        assert!(!name.is_empty() && name.len() <= 64);
+        assert!(!name.ends_with('.') && !name.ends_with(' '));
+        assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.~#@$()+ ".contains(&b)));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 #[cfg(target_os = "windows")]
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -491,17 +491,15 @@ pub struct SitePermissions {
     pub pending: Vec<PendingPermissionRequest>,
     /// Писать ли изменения в `site_permissions.ini` (`false` в режиме инкогнито и тестах).
     persist: bool,
+    /// Потокобезопасный кэш правил этого окна (изолирован между обычными и приватными окнами).
+    rule_cache: RuleCache,
 }
 
-/// Синхронный потокобезопасный кэш правил для мгновенного чтения из COM-коллбэка `PermissionRequested`.
-static RULE_CACHE: OnceLock<RwLock<BTreeMap<(String, SitePermission), PermState>>> = OnceLock::new();
+/// Синхронный потокобезопасный кэш правил одного окна для мгновенного чтения из `PermissionRequested`.
+pub type RuleCache = Arc<RwLock<BTreeMap<(String, SitePermission), PermState>>>;
 
-fn rule_cache() -> &'static RwLock<BTreeMap<(String, SitePermission), PermState>> {
-    RULE_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
-}
-
-pub fn lookup_cached_state(origin: &str, kind: SitePermission) -> PermState {
-    rule_cache()
+pub fn lookup_cached_state(cache: &RuleCache, origin: &str, kind: SitePermission) -> PermState {
+    cache
         .read()
         .ok()
         .and_then(|map| map.get(&(origin.to_string(), kind)).copied())
@@ -523,11 +521,10 @@ impl SitePermissions {
         store
     }
 
-    /// Эфемерное хранилище для режима инкогнито: чистое на старте, не читает и не пишет диск.
+    /// Эфемерное хранилище для режима инкогнито: чистое на старте, не читает и не пишет диск,
+    /// и держит собственный изолированный `RuleCache` (не затирает правила обычного окна).
     pub fn ephemeral() -> Self {
-        let store = Self::empty();
-        store.sync_cache();
-        store
+        Self::empty()
     }
 
     pub fn empty() -> Self {
@@ -536,7 +533,12 @@ impl SitePermissions {
             requested: BTreeMap::new(),
             pending: Vec::new(),
             persist: false,
+            rule_cache: Arc::new(RwLock::new(BTreeMap::new())),
         }
+    }
+
+    pub fn rule_cache(&self) -> RuleCache {
+        Arc::clone(&self.rule_cache)
     }
 
     pub fn parse(text: &str) -> Self {
@@ -588,7 +590,7 @@ impl SitePermissions {
     }
 
     pub fn sync_cache(&self) {
-        if let Ok(mut guard) = rule_cache().write() {
+        if let Ok(mut guard) = self.rule_cache.write() {
             guard.clear();
             for (origin, perms) in &self.rules {
                 for (&perm, &state) in perms {
@@ -771,6 +773,10 @@ impl SitePermissions {
         taken
     }
 
+    pub fn take_all_pending(&mut self) -> Vec<PendingPermissionRequest> {
+        std::mem::take(&mut self.pending)
+    }
+
     pub fn take_pending_mismatched_origin(
         &mut self,
         tab_id: u64,
@@ -913,7 +919,7 @@ mod backend {
         }
     }
 
-    pub fn hook_permission_requested<F>(webview: &WebView, tab_id: u64, on_event: F)
+    pub fn hook_permission_requested<F>(webview: &WebView, tab_id: u64, rule_cache: RuleCache, on_event: F)
     where
         F: Fn(SitePermEvent) + 'static,
     {
@@ -938,7 +944,7 @@ mod backend {
                 let mut user_init = windows_core::BOOL(0);
                 let _ = args.IsUserInitiated(&mut user_init);
 
-                let cached = lookup_cached_state(&origin, kind);
+                let cached = lookup_cached_state(&rule_cache, &origin, kind);
                 if cached != PermState::Default {
                     if let Ok(a3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
                         let _ = a3.SetSavesInProfile(true);
@@ -1156,7 +1162,7 @@ mod backend {
     pub fn resolve_pending_request(_req_id: u64, _state: PermState, _save_in_profile: bool) {}
     pub fn cancel_all_pending_deferrals() {}
 
-    pub fn hook_permission_requested<F>(_webview: &WebView, _tab_id: u64, _on_event: F)
+    pub fn hook_permission_requested<F>(_webview: &WebView, _tab_id: u64, _rule_cache: RuleCache, _on_event: F)
     where
         F: Fn(SitePermEvent) + 'static,
     {
@@ -1322,5 +1328,36 @@ mod tests {
                 assert_eq!(SitePermission::from_webview2(wv), Some(perm));
             }
         }
+    }
+
+    #[test]
+    fn ephemeral_store_rule_cache_is_isolated_from_regular_window() {
+        let mut normal = SitePermissions::empty();
+        normal.set("https://example.com", SitePermission::Camera, PermState::Allow);
+        let normal_cache = normal.rule_cache();
+
+        let mut incog = SitePermissions::ephemeral();
+        let incog_cache = incog.rule_cache();
+
+        // Создание эфемерного окна инкогнито не стирает правила обычного окна и не наследует их
+        assert_eq!(
+            lookup_cached_state(&normal_cache, "https://example.com", SitePermission::Camera),
+            PermState::Allow
+        );
+        assert_eq!(
+            lookup_cached_state(&incog_cache, "https://example.com", SitePermission::Camera),
+            PermState::Default
+        );
+
+        // Изменения внутри инкогнито не протекают в обычное окно
+        incog.set("https://example.com", SitePermission::Camera, PermState::Deny);
+        assert_eq!(
+            lookup_cached_state(&incog_cache, "https://example.com", SitePermission::Camera),
+            PermState::Deny
+        );
+        assert_eq!(
+            lookup_cached_state(&normal_cache, "https://example.com", SitePermission::Camera),
+            PermState::Allow
+        );
     }
 }

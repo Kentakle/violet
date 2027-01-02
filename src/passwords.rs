@@ -180,22 +180,23 @@ pub struct PasswordStore {
     pub generated: SecretString,
     /// Кэшированный аудит безопасности текущего набора записей
     pub audit: AuditReport,
+    /// Проверено ли состояние `vault.vlt` на диске (для ленивого старта инкогнито)
+    initialized: bool,
 }
 
 impl PasswordStore {
     pub fn new() -> Self {
-        let path = vault_path();
-        let exists = path.as_ref().is_some_and(|p| p.is_file());
-        let vault_auth = if exists {
-            path.as_deref().and_then(inspect_vault_auth).unwrap_or(VaultAuth::MasterPassword)
-        } else {
-            VaultAuth::MasterPassword
-        };
-        let gen_opts = GenOptions::default();
-        let generated = crypto::generate_password(gen_opts).unwrap_or_default();
+        let mut s = Self::lazy();
+        s.ensure_initialized();
+        s
+    }
+
+    /// Мгновенное создание без обращений к диску и CSPRNG (для запуска окна инкогнито;
+    /// реальное состояние хранилища читается только при открытии меню «Пароли»).
+    pub fn lazy() -> Self {
         Self {
-            status: if exists { VaultStatus::Locked } else { VaultStatus::NotCreated },
-            vault_auth,
+            status: VaultStatus::NotCreated,
+            vault_auth: VaultAuth::MasterPassword,
             win_hello: HelloAvailability::Unknown,
             entries: Vec::new(),
             master_key: None,
@@ -211,9 +212,31 @@ impl PasswordStore {
             last_activity: Instant::now(),
             clipboard_secret: None,
             pending_save: None,
-            gen_opts,
-            generated,
+            gen_opts: GenOptions::default(),
+            generated: SecretString::default(),
             audit: AuditReport { score: 100, ..Default::default() },
+            initialized: false,
+        }
+    }
+
+    /// Подгружает заголовок `vault.vlt` и начальный сгенерированный пароль при первом обращении.
+    pub fn ensure_initialized(&mut self) {
+        if self.initialized {
+            return;
+        }
+        self.initialized = true;
+        let path = vault_path();
+        let exists = path.as_ref().is_some_and(|p| p.is_file());
+        self.status = if exists { VaultStatus::Locked } else { VaultStatus::NotCreated };
+        self.vault_auth = if exists {
+            path.as_deref().and_then(inspect_vault_auth).unwrap_or(VaultAuth::MasterPassword)
+        } else {
+            VaultAuth::MasterPassword
+        };
+        if self.generated.is_empty()
+            && let Ok(pw) = crypto::generate_password(self.gen_opts)
+        {
+            self.generated = pw;
         }
     }
 
@@ -2042,5 +2065,20 @@ mod tests {
 
         store.reschedule_clipboard_clear(0);
         assert!(store.clipboard_secret.is_none());
+    }
+
+    #[test]
+    fn lazy_store_defers_generation_until_initialized() {
+        let mut store = PasswordStore::lazy();
+        assert!(!store.initialized);
+        assert!(store.generated.is_empty());
+        assert!(!store.is_unlocked());
+
+        store.ensure_initialized();
+        assert!(store.initialized);
+        assert!(!store.generated.is_empty());
+        let first_gen = store.generated.as_str().to_string();
+        store.ensure_initialized();
+        assert_eq!(store.generated.as_str(), first_gen);
     }
 }

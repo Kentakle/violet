@@ -44,7 +44,7 @@ mod window_state;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use browser::{Browser, Btn, Hit, MiddleAction, SiteIconKind};
@@ -216,17 +216,63 @@ impl From<panel::MenuKind> for OverlayKind {
     }
 }
 
+/// События уровня приложения: маршрутизация оконных событий, мгновенное открытие инкогнито
+/// в текущем процессе и живая синхронизация общих настроек между открытыми окнами.
+enum AppEvent {
+    Window(WindowId, UserEvent),
+    OpenIncognito { from: WindowId, url: Option<String> },
+    SyncSharedSettings { from: WindowId, settings: Box<Settings> },
+}
+
+/// Типизированный прокси конкретного окна поверх общего `EventLoopProxy<AppEvent>`.
+#[derive(Clone)]
+struct WindowProxy {
+    window_id: WindowId,
+    inner: EventLoopProxy<AppEvent>,
+}
+
+impl WindowProxy {
+    fn new(window_id: WindowId, inner: EventLoopProxy<AppEvent>) -> Self {
+        Self { window_id, inner }
+    }
+
+    fn send_event(&self, ev: UserEvent) -> Result<(), winit::event_loop::EventLoopClosed<AppEvent>> {
+        self.inner.send_event(AppEvent::Window(self.window_id, ev))
+    }
+
+    fn open_incognito(&self, url: Option<String>) {
+        let _ = self.inner.send_event(AppEvent::OpenIncognito { from: self.window_id, url });
+    }
+
+    fn sync_shared_settings(&self, settings: &Settings) {
+        let _ = self.inner.send_event(AppEvent::SyncSharedSettings {
+            from: self.window_id,
+            settings: Box::new(settings.clone()),
+        });
+    }
+}
+
+static NEXT_WINDOW_KEY: AtomicU64 = AtomicU64::new(1);
+
 struct App {
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: EventLoopProxy<AppEvent>,
     launch: LaunchMode,
-    st: Option<State>,
+    started: bool,
+    shared_gfx: Option<Arc<gfx::SharedGfx>>,
+    #[cfg(target_os = "windows")]
+    shared_env: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
+    #[cfg(target_os = "windows")]
+    app_icon: Option<Icon>,
+    windows: HashMap<WindowId, State>,
 }
 
 /// Порядок полей важен: сначала уничтожаются вкладки (WebView), окно — последним.
 struct State {
     browser: Browser,
+    window_key: u64,
     incognito: bool,
-    incognito_temp_dir: Option<PathBuf>,
+    #[cfg(target_os = "windows")]
+    shared_env: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
     #[cfg(target_os = "macos")]
     incognito_data_store: Option<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>>,
     incognito_ui: IncognitoUi,
@@ -336,7 +382,7 @@ struct State {
     /// Последнее нажатие ЛКМ: (время, элемент, позиция, число последовательных кликов)
     last_press: Option<(Instant, Hit, (f32, f32), u8)>,
     clipboard: Option<arboard::Clipboard>,
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: WindowProxy,
     window: Arc<Window>,
 }
 
@@ -345,20 +391,36 @@ fn main() {
     if !launch.incognito {
         updater::handle_startup_post_update();
     }
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
+    let event_loop = EventLoop::<AppEvent>::with_user_event().build().expect("event loop");
     let proxy = event_loop.create_proxy();
-    let mut app = App { proxy, launch, st: None };
+    let mut app = App {
+        proxy,
+        launch,
+        started: false,
+        shared_gfx: None,
+        #[cfg(target_os = "windows")]
+        shared_env: None,
+        #[cfg(target_os = "windows")]
+        app_icon: None,
+        windows: HashMap::new(),
+    };
     event_loop.run_app(&mut app).expect("run");
 }
 
-impl ApplicationHandler<UserEvent> for App {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.st.is_some() {
-            return;
-        }
-        let incognito = self.launch.incognito;
-        let mut settings = Settings::load();
-        if !incognito {
+impl App {
+    fn create_window(
+        &mut self,
+        el: &ActiveEventLoop,
+        incognito: bool,
+        initial_url: Option<String>,
+        from: Option<WindowId>,
+    ) {
+        let from_in_process = from.is_some();
+        let mut settings = from
+            .and_then(|id| self.windows.get(&id))
+            .map(|src| src.settings.clone())
+            .unwrap_or_else(Settings::load);
+        if !incognito && !from_in_process {
             settings.autostart = autostart::sync_on_startup();
         }
         let window_title = if incognito {
@@ -375,10 +437,13 @@ impl ApplicationHandler<UserEvent> for App {
             .with_visible(false); // покажем после первого кадра — без белой вспышки
         #[cfg(target_os = "windows")]
         {
-            // Логотип из ресурсов exe (см. build.rs): заголовок, Alt+Tab и панель задач
+            if self.app_icon.is_none() {
+                self.app_icon = Icon::from_resource(1, None).ok();
+            }
+            // Логотип из ресурсов exe (кэширован в App): заголовок, Alt+Tab и панель задач
             attrs = attrs
-                .with_window_icon(Icon::from_resource(1, None).ok())
-                .with_taskbar_icon(Icon::from_resource(1, None).ok())
+                .with_window_icon(self.app_icon.clone())
+                .with_taskbar_icon(self.app_icon.clone())
                 .with_undecorated_shadow(true)
                 .with_corner_preference(CornerPreference::Round);
         }
@@ -388,9 +453,16 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let window = Arc::new(el.create_window(attrs).expect("window"));
         set_cloak(&window, true);
-        let loaded_ws = window_state::WindowState::load().map(|ws| {
-            if incognito { ws.cascaded(28, 28) } else { ws }
-        });
+        let loaded_ws = if let Some(src_ws) = from
+            .and_then(|id| self.windows.get(&id))
+            .and_then(|src| capture_window_state(&src.window))
+        {
+            Some(if incognito { src_ws.cascaded(28, 28) } else { src_ws })
+        } else {
+            window_state::WindowState::load().map(|ws| {
+                if incognito { ws.cascaded(28, 28) } else { ws }
+            })
+        };
         #[cfg(target_os = "windows")]
         if let Some(h) = hwnd_of(&window) {
             set_dark_background(h);
@@ -404,7 +476,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            set_dark_background_window(&window);
+            set_dark_background_window(&window, incognito);
             if let Some(ws) = loaded_ws {
                 ws.apply_to_window(&window);
                 if ws.maximized {
@@ -414,34 +486,35 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let scale = window.scale_factor() as f32;
 
-        hotkeys::set_active(&settings.hotkeys);
-        i18n::set_current(settings.lang);
-        anim::set_speed(settings.anim_speed.factor());
+        if !from_in_process {
+            hotkeys::set_active(&settings.hotkeys);
+            i18n::set_current(settings.lang);
+            anim::set_speed(settings.anim_speed.factor());
+            context_menu::sync_page_menu_hook_config(settings.page_menu_mode, &settings.page_menu_items);
+            downloads::sync_hook_config(&settings);
+        }
         let mut fonts = gfx::make_font_system_with_locale(settings.lang.bcp47());
-        let gfx = gfx::Gfx::new(window.clone());
+        let gfx = if let Some(shared) = &self.shared_gfx {
+            gfx::Gfx::from_shared(Arc::clone(shared), window.clone())
+        } else {
+            let g = gfx::Gfx::new(window.clone());
+            self.shared_gfx = Some(g.shared());
+            g
+        };
         let mut browser = Browser::new(&mut fonts, scale);
         browser.set_incognito(&mut fonts, incognito, settings.lang);
         browser.placeholder = settings.search.placeholder(settings.lang);
         browser.set_tab_trace_config(settings.tab_traces, settings.tab_trace_limit, settings.tab_trace_color);
         browser.set_toolbar_buttons(&settings.toolbar_buttons);
         browser.sound_booster_enabled = settings.sound_booster;
-        context_menu::sync_page_menu_hook_config(settings.page_menu_mode, &settings.page_menu_items);
-        downloads::sync_hook_config(&settings, incognito);
         let size = window.inner_size().to_logical::<f32>(scale as f64);
         browser.size = (size.width, size.height);
         browser.maximized = window.is_maximized();
 
-        let incognito_temp_dir = if incognito {
-            incognito::create_temp_profile_dir()
-        } else {
-            None
-        };
-        incognito::sweep_stale_temp_profiles(incognito_temp_dir.as_deref());
-        let profile = if incognito {
-            incognito_temp_dir.clone()
-        } else {
-            platform::data_dir().map(|p| p.join("Profile"))
-        };
+        // Общий каталог UserDataFolder (Windows WebView2): инкогнито работает через выделенный
+        // именованный InPrivate-профиль `VioletIncognito` поверх того же процесса Chromium — без
+        // холодного запуска браузерного процесса, без временных папок на диске и с полной изоляцией.
+        let profile = platform::data_dir().map(|p| p.join("Profile"));
         #[cfg(target_os = "macos")]
         let incognito_data_store = if incognito {
             objc2_foundation::MainThreadMarker::new().map(|mtm| {
@@ -459,7 +532,7 @@ impl ApplicationHandler<UserEvent> for App {
         let vsync = gfx.needs_vsync_pacing().then(|| VsyncPacer::new(window.clone(), frame_dt));
 
         let lang = settings.lang;
-        let (speed_dial, favicons, history, downloads, extensions, cookies, site_perms) = if incognito {
+        let (speed_dial, favicons, history, downloads, extensions, cookies, site_perms, passwords) = if incognito {
             (
                 SpeedDialStore::empty(),
                 FaviconCache::empty(),
@@ -468,6 +541,7 @@ impl ApplicationHandler<UserEvent> for App {
                 ExtensionsState::incognito(lang),
                 CookieStore::ephemeral(),
                 SitePermissions::ephemeral(),
+                PasswordStore::lazy(),
             )
         } else {
             let sd = SpeedDialStore::load();
@@ -480,12 +554,17 @@ impl ApplicationHandler<UserEvent> for App {
                 ExtensionsState::new(lang),
                 CookieStore::new(),
                 SitePermissions::load(),
+                PasswordStore::new(),
             )
         };
+        let win_id = window.id();
+        let window_key = NEXT_WINDOW_KEY.fetch_add(1, Ordering::Relaxed);
         let mut st = State {
             browser,
+            window_key,
             incognito,
-            incognito_temp_dir,
+            #[cfg(target_os = "windows")]
+            shared_env: self.shared_env.clone(),
             #[cfg(target_os = "macos")]
             incognito_data_store,
             incognito_ui: IncognitoUi::new(),
@@ -495,10 +574,10 @@ impl ApplicationHandler<UserEvent> for App {
             history_ui: HistoryUi::new(),
             downloads,
             downloads_ui: DownloadsUi::new(),
-            taskbar: TaskbarProgress::new(),
+            taskbar: None,
             extensions,
             ext_ui: ExtensionsUi::new(),
-            passwords: PasswordStore::new(),
+            passwords,
             pm_ui: PasswordsUi::new(),
             cookies,
             cookies_ui: CookiesUi::new(),
@@ -516,7 +595,7 @@ impl ApplicationHandler<UserEvent> for App {
             pending_update_popup: false,
             speed_dial,
             favicons,
-            home_ipc_token: speed_dial::generate_ipc_token(),
+            home_ipc_token: if incognito { String::new() } else { speed_dial::generate_ipc_token() },
             home_unlocked: HashMap::new(),
             source_ipc_token: speed_dial::generate_ipc_token(),
             source_req_seq: 1,
@@ -557,20 +636,19 @@ impl ApplicationHandler<UserEvent> for App {
             vsync,
             clock: 0.0,
             shown: false,
-            reveal_at: Some(Instant::now() + Duration::from_millis(1500)), // запасной таймер
+            reveal_at: (!incognito).then(|| Instant::now() + Duration::from_millis(1500)),
             busy: false,
             ui_busy: false,
             fade: None,
             closing: false,
             last_press: None,
             clipboard: None,
-            proxy: self.proxy.clone(),
+            proxy: WindowProxy::new(win_id, self.proxy.clone()),
             window,
         };
         if incognito {
-            let initial = self.launch.initial_url.clone();
-            st.new_tab(initial.as_deref());
-        } else if let Some(initial) = self.launch.initial_url.clone() {
+            st.new_tab(initial_url.as_deref());
+        } else if let Some(initial) = initial_url {
             if st.settings.restore_tabs {
                 let _ = st.restore_session();
             }
@@ -578,156 +656,171 @@ impl ApplicationHandler<UserEvent> for App {
         } else if !(st.settings.restore_tabs && st.restore_session()) {
             st.new_tab(None);
         }
-        st.apply_tracking_prevention();
-        st.apply_download_folder();
-        if !incognito {
-            st.purge_blocked_cookies();
+        #[cfg(target_os = "windows")]
+        if self.shared_env.is_none()
+            && let Some(env) = st.any_webview().map(|wv| wv.environment())
+        {
+            self.shared_env = Some(env.clone());
+            st.shared_env = Some(env);
         }
-        st.refresh_site_permissions();
-        st.sync_site_mute_all();
+        st.apply_tracking_prevention();
         st.sync_site_info_indicator();
-        if !incognito {
+        if incognito {
+            // Рисуем первый кадр и мгновенно снимаем DWM-плащ без задержек и слоёного fade-in —
+            // инкогнито появляется за один кадр без пролага и белой вспышки.
+            st.frame();
+            st.gfx.wait_gpu_frame();
+            st.reveal_instant();
+            if !st.settings.download_dir.is_empty() {
+                st.apply_download_folder();
+            }
+        } else {
+            st.apply_download_folder();
+            st.purge_blocked_cookies();
+            st.refresh_site_permissions();
+            st.sync_site_mute_all();
             st.refresh_extensions();
             st.refresh_favicons_on_startup();
             if st.settings.check_updates_on_startup {
                 st.start_update_check(CheckOrigin::Startup);
             }
+            st.refresh_win_hello();
+            st.frame();
         }
-        st.refresh_win_hello();
-        st.frame();
-        self.st = Some(st);
+        self.windows.insert(win_id, st);
+    }
+
+    fn close_window(&mut self, id: WindowId) {
+        let Some(mut st) = self.windows.remove(&id) else {
+            return;
+        };
+        st.cleanup_on_close();
+        drop(st);
+    }
+}
+
+impl ApplicationHandler<AppEvent> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        // Подбираем устаревшие временные папки инкогнито от прежних версий в фоне,
+        // не задерживая запуск главного или приватного окна ни на миллисекунду.
+        let _ = std::thread::Builder::new()
+            .name("violet-incognito-sweep".into())
+            .spawn(|| incognito::sweep_stale_temp_profiles(None));
+        let incognito = self.launch.incognito;
+        let initial_url = self.launch.initial_url.clone();
+        self.create_window(el, incognito, initial_url, None);
     }
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
-        if let Some(mut st) = self.st.take() {
-            let temp_dir = st.incognito_temp_dir.take();
-            if !st.incognito {
-                save_window_state(&st.window);
-                st.save_session();
-                if st.settings.clear_history_on_exit {
-                    st.history.clear_all();
-                } else {
-                    st.history.flush_if_dirty();
-                }
-                // Запасная синхронная очистка cookie при внезапном выходе
-                if let Some(wv) = st.any_webview() {
-                    cookies::delete_all_cookies_sync_if_unrestricted(
-                        wv,
-                        st.settings.clear_cookies_on_exit,
-                        &st.cookies.rules,
-                    );
-                }
-            }
-            // Завершаем все отложенные запросы разрешений, контекстного меню и загрузок, чтобы WebView2 не завис при закрытии
-            site_permissions::cancel_all_pending_deferrals();
-            context_menu::cancel_pending_page_menu();
-            st.downloads.cancel_all_on_exit();
-            if !st.incognito {
-                st.downloads.flush_if_dirty();
-            }
-            if let Some(cancel) = st.update_cancel.take() {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            // Немедленно очищаем секреты менеджера паролей из RAM и буфера обмена
-            st.passwords.clear_clipboard_now();
-            st.passwords.lock();
-            st.pm_ui.clear_secrets();
-            st.pending_export_pass = None;
-            st.pending_hello_prompt = None;
-            // Сначала прячем окно, потом разрушаем вкладки и графику —
-            // иначе на миг видна пустая (белая) подложка окна
-            set_cloak(&st.window, true);
-            st.window.set_visible(false);
-            st.browser.tabs.clear();
-            st.browser.drop_retired();
-            drop(st);
-            if let Some(dir) = temp_dir {
-                incognito::cleanup_temp_profile_dir(&dir);
-            }
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.close_window(id);
         }
+        site_permissions::cancel_all_pending_deferrals();
+        context_menu::cancel_pending_page_menu();
+        downloads::cancel_all_pending_deferrals();
+        #[cfg(target_os = "windows")]
+        {
+            self.shared_env = None;
+        }
+        self.shared_gfx = None;
     }
 
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
-        if let (StartCause::ResumeTimeReached { .. }, Some(st)) = (cause, &mut self.st) {
-            st.try_reveal();
-            st.try_reveal_active_tab();
-            st.check_load_timers();
-            st.check_password_timers();
-            st.history.check_auto_save();
-            st.downloads.check_auto_save();
-            let mut need_redraw = false;
-            if st.downloads.expire_recent_completed() {
-                st.sync_downloads_indicator();
-                need_redraw = true;
-            }
-            st.check_exit_cleanup();
-            st.check_page_capture_timer();
-            st.check_source_snap_timers();
-            // Таймер мигания курсора в адресной строке (остальные проверки сами запрашивают кадр при изменениях)
-            if need_redraw || (st.browser.field.focused && !st.browser.field.has_selection()) {
-                st.window.request_redraw();
+        if let StartCause::ResumeTimeReached { .. } = cause {
+            for st in self.windows.values_mut() {
+                st.try_reveal();
+                st.try_reveal_active_tab();
+                st.check_load_timers();
+                st.check_password_timers();
+                st.history.check_auto_save();
+                st.downloads.check_auto_save();
+                let mut need_redraw = false;
+                if st.downloads.expire_recent_completed() {
+                    st.sync_downloads_indicator();
+                    need_redraw = true;
+                }
+                st.check_exit_cleanup();
+                st.check_page_capture_timer();
+                st.check_source_snap_timers();
+                // Таймер мигания курсора в адресной строке (остальные проверки сами запрашивают кадр при изменениях)
+                if need_redraw || (st.browser.field.focused && !st.browser.field.has_selection()) {
+                    st.window.request_redraw();
+                }
             }
         }
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        let Some(st) = &mut self.st else { return };
-        st.try_reveal();
-        st.try_reveal_active_tab();
-        st.expire_patch();
-        st.check_load_timers();
-        st.check_password_timers();
-        st.history.check_auto_save();
-        st.downloads.check_auto_save();
-        if st.downloads.expire_recent_completed() {
-            st.sync_downloads_indicator();
-            st.window.request_redraw();
+        if self.windows.is_empty() {
+            return;
         }
-        st.check_exit_cleanup();
-        st.check_page_capture_timer();
-        st.check_source_snap_timers();
-        if !st.ui_busy && st.browser.has_retired() {
-            st.browser.drop_retired();
-        }
-        // В покое не рисуем вообще. Просыпаемся только ради мигания курсора, проявления окна,
-        // проявления новой вкладки, таймеров загрузки/паролей и чтобы выбросить снимок из-под страницы.
-        let mut wake: Option<Instant> = st.reveal_at;
-        if let Some(t) = st.browser.next_load_timer() {
-            wake = Some(wake.map_or(t, |w| w.min(t)));
-        }
-        if let Some(t) = st.exit_cleanup_until {
-            wake = Some(wake.map_or(t, |w| w.min(t)));
-        }
-        if let Some(t) = st.patch_until {
-            wake = Some(wake.map_or(t, |w| w.min(t)));
-        }
-        if let Some(t) = st.page_capture_fallback_at {
-            wake = Some(wake.map_or(t, |w| w.min(t)));
-        }
-        if let Some(t) = st.passwords.next_timer(st.settings.vault_lock_minutes) {
-            wake = Some(wake.map_or(t, |w| w.min(t)));
-        }
-        if let Some(t) = st.history.next_flush_time() {
-            wake = Some(wake.map_or(t, |w| w.min(t)));
-        }
-        if let Some(t) = st.downloads.next_flush_time() {
-            wake = Some(wake.map_or(t, |w| w.min(t)));
-        }
-        if let Some(t) = st.downloads.next_banner_deadline() {
-            wake = Some(wake.map_or(t, |w| w.min(t)));
-        }
-        if let Some(t) = st.next_source_snap_deadline() {
-            wake = Some(wake.map_or(t, |w| w.min(t)));
-        }
-        if let Some(poll) = st.active_tab_reveal_poll() {
-            let t = Instant::now() + poll;
-            wake = Some(wake.map_or(t, |w| w.min(t)));
-        }
-        if st.browser.field.focused && !st.browser.field.has_selection() && !st.busy {
-            let ms = st.browser.field.blink_epoch.elapsed().as_millis() as u64;
-            let next = 530 - ms % 530;
-            let t = Instant::now() + Duration::from_millis(next + 1);
-            wake = Some(wake.map_or(t, |w| w.min(t)));
+        let mut wake: Option<Instant> = None;
+        for st in self.windows.values_mut() {
+            st.try_reveal();
+            st.try_reveal_active_tab();
+            st.expire_patch();
+            st.check_load_timers();
+            st.check_password_timers();
+            st.history.check_auto_save();
+            st.downloads.check_auto_save();
+            if st.downloads.expire_recent_completed() {
+                st.sync_downloads_indicator();
+                st.window.request_redraw();
+            }
+            st.check_exit_cleanup();
+            st.check_page_capture_timer();
+            st.check_source_snap_timers();
+            if !st.ui_busy && st.browser.has_retired() {
+                st.browser.drop_retired();
+            }
+            // В покое не рисуем вообще. Просыпаемся только ради мигания курсора, проявления окна,
+            // проявления новой вкладки, таймеров загрузки/паролей и чтобы выбросить снимок из-под страницы.
+            let mut push_wake = |t: Instant| {
+                wake = Some(wake.map_or(t, |w| w.min(t)));
+            };
+            if let Some(t) = st.reveal_at {
+                push_wake(t);
+            }
+            if let Some(t) = st.browser.next_load_timer() {
+                push_wake(t);
+            }
+            if let Some(t) = st.exit_cleanup_until {
+                push_wake(t);
+            }
+            if let Some(t) = st.patch_until {
+                push_wake(t);
+            }
+            if let Some(t) = st.page_capture_fallback_at {
+                push_wake(t);
+            }
+            if let Some(t) = st.passwords.next_timer(st.settings.vault_lock_minutes) {
+                push_wake(t);
+            }
+            if let Some(t) = st.history.next_flush_time() {
+                push_wake(t);
+            }
+            if let Some(t) = st.downloads.next_flush_time() {
+                push_wake(t);
+            }
+            if let Some(t) = st.downloads.next_banner_deadline() {
+                push_wake(t);
+            }
+            if let Some(t) = st.next_source_snap_deadline() {
+                push_wake(t);
+            }
+            if let Some(poll) = st.active_tab_reveal_poll() {
+                push_wake(Instant::now() + poll);
+            }
+            if st.browser.field.focused && !st.browser.field.has_selection() && !st.busy {
+                let ms = st.browser.field.blink_epoch.elapsed().as_millis() as u64;
+                let next = 530 - ms % 530;
+                push_wake(Instant::now() + Duration::from_millis(next + 1));
+            }
         }
         el.set_control_flow(match wake {
             Some(t) => ControlFlow::WaitUntil(t),
@@ -735,133 +828,155 @@ impl ApplicationHandler<UserEvent> for App {
         });
     }
 
-    fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
-        let Some(st) = &mut self.st else { return };
-        if let UserEvent::Exit = ev {
-            el.exit();
-            return;
-        }
-        // Незагруженная восстановленная вкладка держит пустышку — её события не нужны
-        if let UserEvent::Title(id, _)
-        | UserEvent::Nav(id, _)
-        | UserEvent::UrlChanged(id, _)
-        | UserEvent::AudioPlaying(id, _) = &ev
-        {
-            if st.browser.tab(*id).is_some_and(|t| t.pending.is_some() || t.closing) {
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: AppEvent) {
+        match ev {
+            AppEvent::OpenIncognito { from, url } => {
+                let clean = url.as_deref().and_then(incognito::sanitize_launch_url);
+                self.create_window(el, true, clean, Some(from));
                 return;
             }
-        }
-        match ev {
-            UserEvent::Title(id, title) => {
-                if st.source_tabs.contains_key(&id)
-                    && (title.trim().is_empty() || title.trim().eq_ignore_ascii_case("about:blank"))
-                {
+            AppEvent::SyncSharedSettings { from, settings } => {
+                for (&id, st) in &mut self.windows {
+                    if id != from {
+                        st.apply_synced_settings(&settings);
+                    }
+                }
+                return;
+            }
+            AppEvent::Window(win_id, UserEvent::Exit) => {
+                self.close_window(win_id);
+                if self.windows.is_empty() {
+                    el.exit();
+                }
+                return;
+            }
+            AppEvent::Window(win_id, ev) => {
+                let Some(st) = self.windows.get_mut(&win_id) else {
                     return;
-                }
-                let title = if title.trim().is_empty() {
-                    st.browser
-                        .tab(id)
-                        .map(|t| {
-                            if browser::is_home(&t.url) {
-                                st.home_tab_title().to_string()
-                            } else {
-                                browser::display_url(&t.url).to_string()
-                            }
-                        })
-                        .unwrap_or_default()
-                } else {
-                    title
                 };
-                st.browser.set_title(&mut st.fonts, id, &title);
-                if !st.incognito
-                    && st.settings.save_history
-                    && let Some(url) = st.browser.tab(id).map(|t| t.url.clone())
+                // Незагруженная восстановленная вкладка держит пустышку — её события не нужны
+                if let UserEvent::Title(id, _)
+                | UserEvent::Nav(id, _)
+                | UserEvent::UrlChanged(id, _)
+                | UserEvent::AudioPlaying(id, _) = &ev
                 {
-                    st.history.update_tab_title(id, &url, &title);
-                }
-            }
-            UserEvent::Nav(id, nav) => {
-                st.handle_nav_event(id, nav);
-            }
-            UserEvent::UrlChanged(id, url) => {
-                if st.source_tabs.contains_key(&id) {
-                    if url == "about:blank" || url.starts_with("data:") {
+                    if st.browser.tab(*id).is_some_and(|t| t.pending.is_some() || t.closing) {
                         return;
                     }
-                    st.source_tabs.remove(&id);
                 }
-                let new_host = site_permissions::extract_host(&url);
-                let active_id = st.browser.active;
-                let field_focused = st.browser.field.focused;
-                if let Some(t) = st.browser.tab_mut(id) {
-                    if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
-                        t.cert_error = None;
+                match ev {
+                    UserEvent::Title(id, title) => {
+                        if st.source_tabs.contains_key(&id)
+                            && (title.trim().is_empty() || title.trim().eq_ignore_ascii_case("about:blank"))
+                        {
+                            return;
+                        }
+                        let title = if title.trim().is_empty() {
+                            st.browser
+                                .tab(id)
+                                .map(|t| {
+                                    if browser::is_home(&t.url) {
+                                        st.home_tab_title().to_string()
+                                    } else {
+                                        browser::display_url(&t.url).to_string()
+                                    }
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            title
+                        };
+                        st.browser.set_title(&mut st.fonts, id, &title);
+                        if !st.incognito
+                            && st.settings.save_history
+                            && let Some(url) = st.browser.tab(id).map(|t| t.url.clone())
+                        {
+                            st.history.update_tab_title(id, &url, &title);
+                        }
                     }
-                    let url_changed = t.url != url;
-                    t.url = url.clone();
-                    if url_changed && !browser::is_home(&url) && (id != active_id || !field_focused) {
-                        t.url_draft = None;
+                    UserEvent::Nav(id, nav) => {
+                        st.handle_nav_event(id, nav);
+                    }
+                    UserEvent::UrlChanged(id, url) => {
+                        if st.source_tabs.contains_key(&id) {
+                            if url == "about:blank" || url.starts_with("data:") {
+                                return;
+                            }
+                            st.source_tabs.remove(&id);
+                        }
+                        let new_host = site_permissions::extract_host(&url);
+                        let active_id = st.browser.active;
+                        let field_focused = st.browser.field.focused;
+                        if let Some(t) = st.browser.tab_mut(id) {
+                            if t.cert_error.as_ref().is_some_and(|e| new_host.as_deref() != Some(e.host.as_str())) {
+                                t.cert_error = None;
+                            }
+                            let url_changed = t.url != url;
+                            t.url = url.clone();
+                            if url_changed && !browser::is_home(&url) && (id != active_id || !field_focused) {
+                                t.url_draft = None;
+                            }
+                        }
+                        if !browser::is_home(&url) {
+                            st.home_unlocked.remove(&id);
+                        }
+                        if !st.incognito && st.settings.save_history {
+                            st.history.record_visit(id, &url, None);
+                        }
+                        st.dismiss_mismatched_pending(id, &url);
+                        st.sync_tab_mute(id);
+                        st.sync_password_indicators();
+                        st.sync_site_info_indicator();
+                    }
+                    UserEvent::AudioPlaying(id, playing) => {
+                        if let Some(t) = st.browser.tab_mut(id)
+                            && !t.closing
+                            && t.audible != playing
+                        {
+                            t.audible = playing;
+                            st.window.request_redraw();
+                        }
+                    }
+                    UserEvent::OpenTab(url) => st.new_tab(Some(&url)),
+                    UserEvent::Exit => {}
+                    UserEvent::Hotkey(a, repeat) => {
+                        if !(st.overlay == Some(OverlayKind::Settings) && st.ui.is_open() && st.ui.is_recording_hotkey())
+                            && (!repeat || a.repeats())
+                        {
+                            st.run_action(a);
+                        }
+                    }
+                    UserEvent::Ext(ev) => st.handle_ext_event(ev),
+                    UserEvent::Download(ev) => st.handle_download_event(ev),
+                    UserEvent::StoreIpc(tab_id, source, body) => st.handle_store_ipc(tab_id, &source, &body),
+                    UserEvent::PmCapture(tab_id, source, body) => st.handle_pm_capture(tab_id, &source, &body),
+                    UserEvent::HomeIpc(tab_id, source, body) => st.handle_home_ipc(tab_id, &source, &body),
+                    UserEvent::SourceSnap(origin_tab_id, body) => st.handle_source_snap(origin_tab_id, &body),
+                    UserEvent::SourceUiIpc(tab_id, source, body) => st.handle_source_ui_ipc(tab_id, &source, &body),
+                    UserEvent::SourceFetched(res) => st.handle_source_fetched(res),
+                    UserEvent::SourceSaved(tab_id, res) => st.handle_source_saved(tab_id, res),
+                    UserEvent::FaviconLoaded(host, uri) => {
+                        if st.favicons.set_and_save(&host, uri) {
+                            st.sync_all_home_tabs();
+                        }
+                    }
+                    UserEvent::Vault(ev) => st.handle_vault_event(ev),
+                    UserEvent::Cookies(ev) => st.handle_cookie_event(ev),
+                    UserEvent::SitePerm(ev) => st.handle_site_perm_event(ev),
+                    UserEvent::PageContextMenu(req) => st.handle_page_context_menu(req),
+                    #[cfg(not(target_os = "windows"))]
+                    UserEvent::MacContextMenu(tab_id, json) => st.handle_mac_context_menu(tab_id, &json),
+                    UserEvent::Update(ev) => st.handle_update_event(ev),
+                    UserEvent::PageCaptured { generation, tab_id, seq, frame } => {
+                        st.handle_page_captured(generation, tab_id, seq, frame);
                     }
                 }
-                if !browser::is_home(&url) {
-                    st.home_unlocked.remove(&id);
-                }
-                if !st.incognito && st.settings.save_history {
-                    st.history.record_visit(id, &url, None);
-                }
-                st.dismiss_mismatched_pending(id, &url);
-                st.sync_tab_mute(id);
-                st.sync_password_indicators();
-                st.sync_site_info_indicator();
-            }
-            UserEvent::AudioPlaying(id, playing) => {
-                if let Some(t) = st.browser.tab_mut(id)
-                    && !t.closing
-                    && t.audible != playing
-                {
-                    t.audible = playing;
-                    st.window.request_redraw();
-                }
-            }
-            UserEvent::OpenTab(url) => st.new_tab(Some(&url)),
-            UserEvent::Exit => {}
-            UserEvent::Hotkey(a, repeat) => {
-                if !(st.overlay == Some(OverlayKind::Settings) && st.ui.is_open() && st.ui.is_recording_hotkey())
-                    && (!repeat || a.repeats())
-                {
-                    st.run_action(a);
-                }
-            }
-            UserEvent::Ext(ev) => st.handle_ext_event(ev),
-            UserEvent::Download(ev) => st.handle_download_event(ev),
-            UserEvent::StoreIpc(tab_id, source, body) => st.handle_store_ipc(tab_id, &source, &body),
-            UserEvent::PmCapture(tab_id, source, body) => st.handle_pm_capture(tab_id, &source, &body),
-            UserEvent::HomeIpc(tab_id, source, body) => st.handle_home_ipc(tab_id, &source, &body),
-            UserEvent::SourceSnap(origin_tab_id, body) => st.handle_source_snap(origin_tab_id, &body),
-            UserEvent::SourceUiIpc(tab_id, source, body) => st.handle_source_ui_ipc(tab_id, &source, &body),
-            UserEvent::SourceFetched(res) => st.handle_source_fetched(res),
-            UserEvent::SourceSaved(tab_id, res) => st.handle_source_saved(tab_id, res),
-            UserEvent::FaviconLoaded(host, uri) => {
-                if st.favicons.set_and_save(&host, uri) {
-                    st.sync_all_home_tabs();
-                }
-            }
-            UserEvent::Vault(ev) => st.handle_vault_event(ev),
-            UserEvent::Cookies(ev) => st.handle_cookie_event(ev),
-            UserEvent::SitePerm(ev) => st.handle_site_perm_event(ev),
-            UserEvent::PageContextMenu(req) => st.handle_page_context_menu(req),
-            #[cfg(not(target_os = "windows"))]
-            UserEvent::MacContextMenu(tab_id, json) => st.handle_mac_context_menu(tab_id, &json),
-            UserEvent::Update(ev) => st.handle_update_event(ev),
-            UserEvent::PageCaptured { generation, tab_id, seq, frame } => {
-                st.handle_page_captured(generation, tab_id, seq, frame);
+                st.window.request_redraw();
             }
         }
-        st.window.request_redraw();
     }
 
-    fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(st) = &mut self.st else { return };
+    fn window_event(&mut self, _el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(st) = self.windows.get_mut(&id) else { return };
         // Окно уже гаснет — только дорисовываем
         if st.closing && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Resized(_)) {
             return;
@@ -1422,6 +1537,105 @@ impl State {
         }
     }
 
+    /// Мгновенно снимает DWM-плащ / прозрачность окна после рендера первого кадра (для запуска инкогнито).
+    fn reveal_instant(&mut self) {
+        self.reveal_at = None;
+        self.fade = None;
+        self.check_monitor();
+        set_alpha(&self.window, None);
+        set_cloak(&self.window, false);
+        self.window.focus_window();
+        self.maybe_present_pending_permission();
+        self.maybe_present_update_popup();
+    }
+
+    /// Открывает новое окно инкогнито мгновенно внутри текущего процесса (общий GPU + WebView2).
+    fn open_incognito_window(&self, url: Option<&str>) {
+        self.proxy.open_incognito(url.map(str::to_string));
+    }
+
+    /// Сохраняет общие настройки на диск и мгновенно синхронизирует их с другими открытыми окнами.
+    fn save_and_sync_settings(&self) {
+        self.settings.save();
+        self.proxy.sync_shared_settings(&self.settings);
+    }
+
+    /// Применяет настройки, изменённые пользователем в другом открытом окне того же процесса.
+    fn apply_synced_settings(&mut self, incoming: &Settings) {
+        let lang_changed = self.settings.lang != incoming.lang;
+        let tracking_changed = self.settings.tracking_prevention != incoming.tracking_prevention
+            || self.settings.incognito_strict_tracking != incoming.incognito_strict_tracking;
+        let dl_dir_changed = self.settings.download_dir != incoming.download_dir;
+        self.settings = incoming.clone();
+        self.browser.placeholder = self.settings.search.placeholder(self.settings.lang);
+        self.sync_tab_trace_config();
+        self.sync_toolbar_buttons();
+        self.browser.sound_booster_enabled = self.settings.sound_booster;
+        self.apply_memory_levels();
+        if lang_changed {
+            self.apply_language();
+        }
+        if tracking_changed {
+            self.apply_tracking_prevention();
+            if self.incognito {
+                self.sync_all_home_tabs();
+            }
+        }
+        if dl_dir_changed {
+            self.apply_download_folder();
+        }
+        self.sync_hotkeys_to_tabs();
+        self.sync_page_menu_config();
+        self.window.request_redraw();
+    }
+
+    /// Корректно завершает ресурсы одного окна перед его удалением (не затрагивая другие окна).
+    fn cleanup_on_close(&mut self) {
+        if !self.incognito {
+            save_window_state(&self.window);
+            self.save_session();
+            if self.settings.clear_history_on_exit {
+                self.history.clear_all();
+            } else {
+                self.history.flush_if_dirty();
+            }
+            // Запасная синхронная очистка cookie при внезапном выходе
+            if let Some(wv) = self.any_webview() {
+                cookies::delete_all_cookies_sync_if_unrestricted(
+                    wv,
+                    self.settings.clear_cookies_on_exit,
+                    &self.cookies.rules,
+                );
+            }
+        }
+        // Завершаем отложенные запросы разрешений, контекстного меню и загрузок только этого окна
+        for req in self.site_perms.take_all_pending() {
+            site_permissions::resolve_pending_request(req.id, PermState::Deny, false);
+        }
+        if let Some(req_id) = self.context_menu_ui.take_page_req_id() {
+            context_menu::complete_page_menu(req_id, None);
+        }
+        self.downloads.cancel_window_on_exit(self.window_key);
+        if !self.incognito {
+            self.downloads.flush_if_dirty();
+        }
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        // Немедленно очищаем секреты менеджера паролей из RAM и буфера обмена
+        self.passwords.clear_clipboard_now();
+        self.passwords.lock();
+        self.pm_ui.clear_secrets();
+        self.pending_export_pass = None;
+        self.pending_hello_prompt = None;
+        // Сначала прячем окно, потом разрушаем вкладки и графику —
+        // иначе на миг видна пустая (белая) подложка окна
+        set_cloak(&self.window, true);
+        self.window.set_visible(false);
+        self.browser.tabs.clear();
+        self.browser.drop_retired();
+    }
+
     fn try_reveal(&mut self) {
         if self.reveal_at.is_some_and(|t| Instant::now() >= t) {
             self.reveal_at = None;
@@ -1445,8 +1659,12 @@ impl State {
         self.end_tab_drag(false);
         self.end_field_drag();
         self.closing = true;
-        site_permissions::cancel_all_pending_deferrals();
-        context_menu::cancel_pending_page_menu();
+        for req in self.site_perms.take_all_pending() {
+            site_permissions::resolve_pending_request(req.id, PermState::Deny, false);
+        }
+        if let Some(req_id) = self.context_menu_ui.take_page_req_id() {
+            context_menu::complete_page_menu(req_id, None);
+        }
         if let Some(cancel) = self.update_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -1710,7 +1928,7 @@ impl State {
         let id = self.browser.alloc_id();
         let bounds = self.page_bounds();
         #[cfg(target_os = "windows")]
-        let env = self.any_webview().map(|wv| wv.environment());
+        let env = self.any_webview().map(|wv| wv.environment()).or_else(|| self.shared_env.clone());
         let (p1, p4) = (self.proxy.clone(), self.proxy.clone());
         let is_view_source = url.is_some_and(page_source::is_view_source_url);
         #[cfg(target_os = "windows")]
@@ -1738,9 +1956,15 @@ impl State {
         #[cfg(target_os = "windows")]
         {
             builder = builder
-                .with_browser_extensions_enabled(!self.incognito)
+                // Единый набор опций окружения для общего UserDataFolder (`Profile`):
+                // инкогнито изолирован через `with_incognito(true)` + выделенный `ProfileName`
+                // (`VioletIncognito`), в котором расширения никогда не устанавливаются и не запускаются.
+                .with_browser_extensions_enabled(true)
                 .with_theme(wry::Theme::Dark)
                 .with_scroll_bar_style(ScrollBarStyle::FluentOverlay);
+            if self.incognito {
+                builder = builder.with_profile_name(incognito::WEBVIEW2_PROFILE_NAME);
+            }
             if sync_store_script {
                 builder = builder.with_initialization_script(ext_store::STORE_INIT_SCRIPT);
             }
@@ -1751,7 +1975,6 @@ impl State {
         #[cfg(not(target_os = "windows"))]
         {
             use std::sync::Mutex;
-            use std::sync::atomic::AtomicU64;
 
             let nav_seq = Arc::new(AtomicU64::new(1));
             let active_nav = Arc::new(AtomicU64::new(0));
@@ -1774,6 +1997,7 @@ impl State {
             let dl_lang = lang;
 
             let cur_perm = Arc::clone(&current_url);
+            let perm_cache = self.site_perms.rule_cache();
 
             builder = builder
                 .with_back_forward_navigation_gestures(true)
@@ -1957,7 +2181,7 @@ impl State {
                     let Some(origin) = site_permissions::extract_origin(&cur) else {
                         return PermissionResponse::Default;
                     };
-                    match site_permissions::lookup_cached_state(&origin, perm) {
+                    match site_permissions::lookup_cached_state(&perm_cache, &origin, perm) {
                         PermState::Allow => PermissionResponse::Allow,
                         PermState::Deny => PermissionResponse::Deny,
                         PermState::Default => PermissionResponse::Default,
@@ -1996,6 +2220,8 @@ impl State {
             downloads::hook_downloads(
                 &webview,
                 id,
+                self.window_key,
+                self.incognito,
                 move |ev| {
                     let _ = p_dl.send_event(UserEvent::Download(ev));
                 },
@@ -2004,7 +2230,7 @@ impl State {
                 },
             );
             let p_perm = self.proxy.clone();
-            site_permissions::hook_permission_requested(&webview, id, move |ev| {
+            site_permissions::hook_permission_requested(&webview, id, self.site_perms.rule_cache(), move |ev| {
                 let _ = p_perm.send_event(UserEvent::SitePerm(ev));
             });
             let p_cert = self.proxy.clone();
@@ -2561,6 +2787,7 @@ impl State {
                 self.refresh_extensions();
             }
             OverlayKind::Passwords => {
+                self.passwords.ensure_initialized();
                 self.passwords.clear_notice();
                 self.passwords.touch();
                 let active_url = self.active_tab_url();
@@ -2859,7 +3086,7 @@ impl State {
             UpdateUiAction::Skip => {
                 if let Some(rel) = &self.update_state.available {
                     self.settings.skipped_update_version = rel.version_key();
-                    self.settings.save();
+                    self.save_and_sync_settings();
                 }
                 self.update_state.popup_dismissed_session = true;
                 self.update_ui.close();
@@ -2927,7 +3154,7 @@ impl State {
                 if self.settings.skipped_update_version.trim() == release.version_key() {
                     self.settings.skipped_update_version.clear();
                 }
-                self.settings.save();
+                self.save_and_sync_settings();
                 save_window_state(&self.window);
                 self.save_session();
                 self.history.flush_if_dirty();
@@ -3343,7 +3570,7 @@ impl State {
                     }
                     PageNativeAction::OpenUrlIncognito(url) => {
                         self.context_menu_ui.close();
-                        incognito::spawn_incognito_window(Some(&url));
+                        self.open_incognito_window(Some(&url));
                     }
                     PageNativeAction::CopyText(text) => {
                         self.context_menu_ui.close();
@@ -3421,7 +3648,7 @@ impl State {
                         .tab(tab_id)
                         .map(|t| t.url.clone())
                         .filter(|u| !browser::is_home(u));
-                    incognito::spawn_incognito_window(url.as_deref());
+                    self.open_incognito_window(url.as_deref());
                 }
                 TabNativeAction::ToggleMute(tab_id) => {
                     self.context_menu_ui.close();
@@ -4263,13 +4490,13 @@ impl State {
             UiHit::ResetDownloadDir => {
                 if !s.download_dir.is_empty() {
                     s.download_dir.clear();
-                    downloads::sync_hook_config(&self.settings, self.incognito);
+                    downloads::sync_hook_config(&self.settings);
                     self.apply_download_folder();
                 }
             }
             UiHit::Toggle(Field::DownloadAskPath) => {
                 s.download_ask_path = !s.download_ask_path;
-                downloads::sync_hook_config(&self.settings, self.incognito);
+                downloads::sync_hook_config(&self.settings);
             }
             UiHit::Choice(Field::DownloadDisplayScope, i) => {
                 s.download_display_scope =
@@ -4302,7 +4529,7 @@ impl State {
             }
             UiHit::Button(Field::OpenIncognito) => {
                 self.ui.close();
-                incognito::spawn_incognito_window(None);
+                self.open_incognito_window(None);
                 return;
             }
             UiHit::Toggle(Field::IncognitoStrictTracking) => {
@@ -4552,7 +4779,7 @@ impl State {
             }
             _ => return,
         }
-        self.settings.save();
+        self.save_and_sync_settings();
     }
 
     fn handle_hotkey_recording(&mut self, code: KeyCode, ctrl: bool, shift: bool, alt: bool) {
@@ -4574,7 +4801,7 @@ impl State {
             {
                 hotkeys::set_active(&self.settings.hotkeys);
                 self.sync_hotkeys_to_tabs();
-                self.settings.save();
+                self.save_and_sync_settings();
                 self.ui.clear_notice();
             }
             self.ui.cancel_recording();
@@ -4589,7 +4816,7 @@ impl State {
                 if outcome.changed {
                     hotkeys::set_active(&self.settings.hotkeys);
                     self.sync_hotkeys_to_tabs();
-                    self.settings.save();
+                    self.save_and_sync_settings();
                 }
                 if let Some(prev) = outcome.stolen_from {
                     let msg = match lang {
@@ -4703,7 +4930,7 @@ impl State {
             if let Some(v) = val {
                 self.settings.settings_height_stretch = v;
             }
-            self.settings.save();
+            self.save_and_sync_settings();
         }
     }
 
@@ -4788,7 +5015,7 @@ impl State {
                             DragTarget::Slider(Field::BackdropBlur),
                             (cur + step).clamp(0, 100) as f32 / 100.0,
                         ) {
-                            self.settings.save();
+                            self.save_and_sync_settings();
                         }
                     }
                     UiHit::Slider(Field::SettingsHeightStretch) => {
@@ -4797,7 +5024,7 @@ impl State {
                         let next = (cur + step).clamp(0, SETTINGS_HEIGHT_STRETCH_MAX as i32) as u32;
                         if self.settings.settings_height_stretch != next {
                             self.settings.settings_height_stretch = next;
-                            self.settings.save();
+                            self.save_and_sync_settings();
                         }
                     }
                     UiHit::ColorSlider(Field::TabTraceColor, ch) => {
@@ -4809,7 +5036,7 @@ impl State {
                             (cur + dir * step).clamp(0.0, 1.0)
                         };
                         if self.set_drag_target(DragTarget::ColorChannel(Field::TabTraceColor, ch), next) {
-                            self.settings.save();
+                            self.save_and_sync_settings();
                         }
                     }
                     UiHit::Slider(Field::HomeTileGap) => {
@@ -4819,7 +5046,7 @@ impl State {
                         if self.settings.home_tile_gap != next {
                             self.settings.home_tile_gap = next;
                             self.sync_all_home_tabs();
-                            self.settings.save();
+                            self.save_and_sync_settings();
                         }
                     }
                     UiHit::Slider(Field::HomeTileRadius) => {
@@ -4829,7 +5056,7 @@ impl State {
                         if self.settings.home_tile_radius != next {
                             self.settings.home_tile_radius = next;
                             self.sync_all_home_tabs();
-                            self.settings.save();
+                            self.save_and_sync_settings();
                         }
                     }
                     UiHit::Slider(Field::HomePinBlur) => {
@@ -4839,7 +5066,7 @@ impl State {
                         if self.settings.home_pin_blur != next {
                             self.settings.home_pin_blur = next;
                             self.sync_all_home_tabs();
-                            self.settings.save();
+                            self.save_and_sync_settings();
                         }
                     }
                     UiHit::Slider(Field::PageMenuRadius) => {
@@ -4848,7 +5075,7 @@ impl State {
                             .clamp(CONTEXT_MENU_RADIUS_MIN as i32, CONTEXT_MENU_RADIUS_MAX as i32) as u32;
                         if self.settings.page_menu_style.corner_radius != next {
                             self.settings.page_menu_style.corner_radius = next;
-                            self.settings.save();
+                            self.save_and_sync_settings();
                         }
                     }
                     UiHit::Slider(Field::TabMenuRadius) => {
@@ -4857,7 +5084,7 @@ impl State {
                             .clamp(CONTEXT_MENU_RADIUS_MIN as i32, CONTEXT_MENU_RADIUS_MAX as i32) as u32;
                         if self.settings.tab_menu_style.corner_radius != next {
                             self.settings.tab_menu_style.corner_radius = next;
-                            self.settings.save();
+                            self.save_and_sync_settings();
                         }
                     }
                     _ => {}
@@ -4989,7 +5216,7 @@ impl State {
             HistoryAction::SetError(msg) => self.history.set_notice(msg, true),
             HistoryAction::EnableRecording => {
                 self.settings.save_history = true;
-                self.settings.save();
+                self.save_and_sync_settings();
                 self.history.set_notice(
                     lang.pick("Запись истории включена", "History recording enabled"),
                     false,
@@ -5173,6 +5400,9 @@ impl State {
         let sum = self.downloads.summary();
         self.browser
             .set_downloads_indicator(&mut self.fonts, &sum, self.settings.lang);
+        if sum.active_count > 0 && self.taskbar.is_none() {
+            self.taskbar = TaskbarProgress::new();
+        }
         #[cfg(target_os = "windows")]
         if let (Some(tb), Some(hwnd)) = (&mut self.taskbar, hwnd_of(&self.window)) {
             tb.update(hwnd, &sum);
@@ -5304,8 +5534,8 @@ impl State {
                 self.downloads.picking_dir = false;
                 if let Some(dir) = picked {
                     self.settings.download_dir = dir.to_string_lossy().into_owned();
-                    self.settings.save();
-                    downloads::sync_hook_config(&self.settings, self.incognito);
+                    self.save_and_sync_settings();
+                    downloads::sync_hook_config(&self.settings);
                     self.apply_download_folder();
                 }
             }
@@ -6949,7 +7179,7 @@ impl State {
         }
         match a {
             Action::NewIncognito => {
-                incognito::spawn_incognito_window(None);
+                self.open_incognito_window(None);
                 return;
             }
             Action::Settings => {
@@ -7234,6 +7464,14 @@ impl State {
                 }
                 if !accepted {
                     return;
+                }
+                if self.incognito && browser::is_home(&tab_url) {
+                    // Встроенная стартовая страница инкогнито предрендерена и не имеет внешних ресурсов:
+                    // снимаем ожидание сразу по DOMContentLoaded, не дожидаясь NavigationCompleted.
+                    if let Some(t) = self.browser.tab_mut(id) {
+                        t.reveal.wait_load = false;
+                    }
+                    self.try_reveal_active_tab();
                 }
                 if self.reveal_at.is_some() && !browser::is_home(&tab_url) {
                     // Внешняя страница уже разобрала DOM — не держим окно скрытым из-за медленных ресурсов
@@ -8020,7 +8258,7 @@ impl State {
                     return;
                 };
                 if open_incognito {
-                    incognito::spawn_incognito_window(Some(&url));
+                    self.open_incognito_window(Some(&url));
                 } else {
                     self.navigate_from_home(tab_id, &url, new_tab);
                 }
@@ -8615,7 +8853,7 @@ impl State {
                     }
                     (MouseButton::Left, ElementState::Released) => {
                         if self.ui.dragging.take().is_some() {
-                            self.settings.save();
+                            self.save_and_sync_settings();
                             self.update_hover();
                         } else if self.ui.take_pressed() == Some(hit) {
                             self.apply_ui(hit);
@@ -8779,7 +9017,7 @@ impl State {
                         match self.incognito_ui.apply_hit(hit) {
                             IncognitoAction::None | IncognitoAction::ClosePopover => {}
                             IncognitoAction::NewIncognitoWindow => {
-                                incognito::spawn_incognito_window(None);
+                                self.open_incognito_window(None);
                             }
                             IncognitoAction::CloseIncognitoWindow => {
                                 self.begin_close();
@@ -9064,7 +9302,7 @@ impl State {
             ToolbarButton::Extensions => self.toggle_overlay(OverlayKind::Extensions),
             ToolbarButton::SitePermissions => self.open_site_permissions_view(),
             ToolbarButton::Incognito => {
-                incognito::spawn_incognito_window(None);
+                self.open_incognito_window(None);
             }
             ToolbarButton::Home => self.go_home(),
             ToolbarButton::Settings => self.toggle_overlay(OverlayKind::Settings),
@@ -9409,13 +9647,19 @@ fn primary_mod_for_recording(mods: ModifiersState) -> bool {
     }
 }
 
-fn save_window_state(window: &Window) {
+fn capture_window_state(window: &Window) -> Option<window_state::WindowState> {
     #[cfg(target_os = "windows")]
-    if let Some(ws) = hwnd_of(window).and_then(window_state::WindowState::capture) {
-        ws.save();
+    {
+        hwnd_of(window).and_then(window_state::WindowState::capture)
     }
     #[cfg(not(target_os = "windows"))]
-    if let Some(ws) = window_state::WindowState::capture_window(window) {
+    {
+        window_state::WindowState::capture_window(window)
+    }
+}
+
+fn save_window_state(window: &Window) {
+    if let Some(ws) = capture_window_state(window) {
         ws.save();
     }
 }
@@ -9583,7 +9827,7 @@ if (window === window.top) {{
 /// Горячие клавиши, пока фокус внутри страницы: клавиатуру тогда получает WebView2,
 /// а не наше окно. Перехватываем сочетания из таблицы до того, как их увидит сайт.
 #[cfg(target_os = "windows")]
-fn hook_hotkeys(webview: &wry::WebView, proxy: EventLoopProxy<UserEvent>) {
+fn hook_hotkeys(webview: &wry::WebView, proxy: WindowProxy) {
     use webview2_com::AcceleratorKeyPressedEventHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP,
@@ -9652,7 +9896,7 @@ fn hook_hotkeys(webview: &wry::WebView, proxy: EventLoopProxy<UserEvent>) {
 fn hook_navigation_events(
     webview: &wry::WebView,
     tab_id: u64,
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: WindowProxy,
     ua_edge_mode: Arc<AtomicBool>,
 ) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
@@ -9741,7 +9985,7 @@ fn hook_navigation_events(
 /// Отслеживает смену адреса страницы, включая SPA-переходы (`history.pushState`)
 /// в Chrome Web Store, Microsoft Edge Add-ons и на обычных веб-приложениях.
 #[cfg(target_os = "windows")]
-fn hook_source_changed(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProxy<UserEvent>) {
+fn hook_source_changed(webview: &wry::WebView, tab_id: u64, proxy: WindowProxy) {
     use webview2_com::{SourceChangedEventHandler, take_pwstr};
     use windows_core::PWSTR;
 
@@ -9768,7 +10012,7 @@ fn hook_source_changed(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProx
 /// - от доверенных магазинов расширений (`StoreIpc`);
 /// - от перехватчика отправки форм входа (`PmCapture`, origin проверяется через `args.Source()`).
 #[cfg(target_os = "windows")]
-fn hook_web_ipc(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProxy<UserEvent>) {
+fn hook_web_ipc(webview: &wry::WebView, tab_id: u64, proxy: WindowProxy) {
     use webview2_com::{WebMessageReceivedEventHandler, take_pwstr};
     use windows_core::PWSTR;
 
@@ -10441,9 +10685,9 @@ fn set_dark_background(hwnd: windows::Win32::Foundation::HWND) {
 }
 
 #[cfg(target_os = "macos")]
-fn set_dark_background_window(window: &Window) {
+fn set_dark_background_window(window: &Window, incognito: bool) {
     if let Some(w) = nswindow_of(window) {
-        let c = theme::PAGE_BG;
+        let c = if incognito { theme::INCOGNITO_PAGE_BG } else { theme::PAGE_BG };
         let color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
             c[0] as f64,
             c[1] as f64,

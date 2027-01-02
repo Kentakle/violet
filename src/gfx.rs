@@ -517,12 +517,30 @@ fn to_color(c: Rgba) -> Color {
 
 // ───────────────────────────── Рендерер ─────────────────────────────
 
-pub struct Gfx {
+/// Общие GPU-ресурсы процесса: устройство DX12/Metal, очередь и скомпилированные конвейеры.
+/// Переиспользуются новыми окнами (включая мгновенный запуск инкогнито) без повторного
+/// создания GPU-устройства и компиляции WGSL-шейдеров.
+pub struct SharedGfx {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    format: wgpu::TextureFormat,
+    bgl: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    image_bgl: wgpu::BindGroupLayout,
+    image_pipeline: wgpu::RenderPipeline,
+    blur_down: wgpu::RenderPipeline,
+    blur_h: wgpu::RenderPipeline,
+    blur_v: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    glyphon_cache: Cache,
+}
+
+pub struct Gfx {
+    shared: Arc<SharedGfx>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     /// То же для текстуры слоя параметров: её размер и место на экране
@@ -553,25 +571,36 @@ pub struct Gfx {
     globals_layer_val: [u32; 4],
     /// Текстура слоя параметров; есть, пока параметры на экране
     layer: Option<LayerTex>,
-    image_pipeline: wgpu::RenderPipeline,
-    image_bgl: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
     image_inst: wgpu::Buffer,
-    /// Пирамида размытия: уменьшение вдвое, размытие по горизонтали, по вертикали
-    blur_down: wgpu::RenderPipeline,
-    blur_h: wgpu::RenderPipeline,
-    blur_v: wgpu::RenderPipeline,
     /// Снимок области страницы (обновляется в реальном времени при изменениях в меню)
     page_backdrop: Option<PageBackdrop>,
     /// Монотонный счётчик обновлений `page_backdrop`
     page_backdrop_gen: u64,
     /// Кэш композиции (живой интерфейс + страница) и уровней размытия
     blur_cache: Option<BlurCache>,
-    instance: wgpu::Instance,
     window: Arc<Window>,
 }
 
 impl Gfx {
+    fn pick_present_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
+        // На Windows предпочитаем Mailbox (flip-discard без тиринга под DWM и без блокировки
+        // главного Win32/WebView2-потока на ожидании VSync); частоту кадров держит отдельный
+        // VSync-поток (DwmFlush). Если драйвер не поддерживает Mailbox — откатываемся на Fifo.
+        #[cfg(target_os = "windows")]
+        {
+            if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                wgpu::PresentMode::Mailbox
+            } else {
+                wgpu::PresentMode::Fifo
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = caps;
+            wgpu::PresentMode::Fifo
+        }
+    }
+
     pub fn new(window: Arc<Window>) -> Self {
         let size = window.inner_size();
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -628,18 +657,7 @@ impl Gfx {
             .into_iter()
             .find(|f| caps.formats.contains(f))
             .unwrap_or(caps.formats[0]);
-
-        // На Windows предпочитаем Mailbox (flip-discard без тиринга под DWM и без блокировки
-        // главного Win32/WebView2-потока на ожидании VSync); частоту кадров держит отдельный
-        // VSync-поток (DwmFlush). Если драйвер не поддерживает Mailbox — откатываемся на Fifo.
-        #[cfg(target_os = "windows")]
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else {
-            wgpu::PresentMode::Fifo
-        };
-        #[cfg(not(target_os = "windows"))]
-        let present_mode = wgpu::PresentMode::Fifo;
+        let present_mode = Self::pick_present_mode(&caps);
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -659,12 +677,6 @@ impl Gfx {
             label: Some("quad"),
             source: wgpu::ShaderSource::Wgsl(QUAD_SHADER.into()),
         });
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globals"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -677,22 +689,6 @@ impl Gfx {
                 },
                 count: None,
             }],
-        });
-        let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
-        });
-        let globals_layer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globals layer"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let globals_layer_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals_layer.as_entire_binding() }],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             bind_group_layouts: &[Some(&bgl)],
@@ -844,6 +840,87 @@ impl Gfx {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let glyphon_cache = Cache::new(&device);
+        let shared = Arc::new(SharedGfx {
+            instance,
+            adapter,
+            device,
+            queue,
+            format,
+            bgl,
+            pipeline,
+            image_bgl,
+            image_pipeline,
+            blur_down,
+            blur_h,
+            blur_v,
+            sampler,
+            glyphon_cache,
+        });
+        Self::with_surface(shared, surface, config, window)
+    }
+
+    /// Создаёт лёгкий рендерер для дополнительного окна поверх уже инициализированного `SharedGfx`
+    /// (только swapchain и лёгкие буферы — без пересоздания GPU-устройства и компиляции шейдеров).
+    pub fn from_shared(shared: Arc<SharedGfx>, window: Arc<Window>) -> Self {
+        let size = window.inner_size();
+        let surface = shared.instance.create_surface(window.clone()).expect("surface");
+        let caps = surface.get_capabilities(&shared.adapter);
+        let format = if caps.formats.contains(&shared.format) {
+            shared.format
+        } else {
+            caps.formats[0]
+        };
+        let present_mode = Self::pick_present_mode(&caps);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        surface.configure(&shared.device, &config);
+        Self::with_surface(shared, surface, config, window)
+    }
+
+    pub fn shared(&self) -> Arc<SharedGfx> {
+        Arc::clone(&self.shared)
+    }
+
+    fn with_surface(
+        shared: Arc<SharedGfx>,
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+        window: Arc<Window>,
+    ) -> Self {
+        let device = &shared.device;
+        let queue = &shared.queue;
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &shared.bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
+        });
+        let globals_layer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals layer"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals_layer_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &shared.bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals_layer.as_entire_binding() }],
+        });
         let image_inst = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("images"),
             size: IMAGE_SLOTS as u64 * std::mem::size_of::<ImageInst>() as u64,
@@ -852,22 +929,20 @@ impl Gfx {
         });
 
         let capacity = 256;
-        let instances = Self::make_instances(&device, capacity);
+        let instances = Self::make_instances(device, capacity);
 
-        let cache = Cache::new(&device);
-        let viewport = Viewport::new(&device, &cache);
-        let mut atlas = TextAtlas::with_color_mode(&device, &queue, &cache, format, ColorMode::Web);
-        let text = TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
-        let text_float = TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
-        let text_over = TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
-        let viewport_over = Viewport::new(&device, &cache);
+        let viewport = Viewport::new(device, &shared.glyphon_cache);
+        let mut atlas =
+            TextAtlas::with_color_mode(device, queue, &shared.glyphon_cache, config.format, ColorMode::Web);
+        let text = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let text_float = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let text_over = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let viewport_over = Viewport::new(device, &shared.glyphon_cache);
 
         Self {
-            device,
-            queue,
+            shared,
             surface,
             config,
-            pipeline,
             globals,
             globals_bg,
             globals_layer,
@@ -892,17 +967,10 @@ impl Gfx {
             globals_size: (0, 0),
             globals_layer_val: [0; 4],
             layer: None,
-            image_pipeline,
-            image_bgl,
-            sampler,
             image_inst,
-            blur_down,
-            blur_h,
-            blur_v,
             page_backdrop: None,
             page_backdrop_gen: 0,
             blur_cache: None,
-            instance,
             window,
         }
     }
@@ -929,23 +997,23 @@ impl Gfx {
         }
         self.config.width = w;
         self.config.height = h;
-        self.surface.configure(&self.device, &self.config);
+        self.surface.configure(&self.shared.device, &self.config);
     }
 
     /// Текстура для картинки (снимок или уровень размытия) — для чтения в шейдере
     fn image_group(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &self.image_bgl,
+            layout: &self.shared.image_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.shared.sampler) },
             ],
         })
     }
 
     fn shot_texture(&self, w: u32, h: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
-        self.device.create_texture(&wgpu::TextureDescriptor {
+        self.shared.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("backdrop"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -995,7 +1063,7 @@ impl Gfx {
         }
         if let Some(pb) = &mut self.page_backdrop {
             pb.generation = generation;
-            self.queue.write_texture(
+            self.shared.queue.write_texture(
                 pb.tex.as_image_copy(),
                 data,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: None },
@@ -1084,7 +1152,7 @@ impl Gfx {
         // растяжении панели по вертикали не пересоздавать GPU-текстуру на каждом кадре.
         let alloc_h = h.next_multiple_of(256).min(self.config.height.max(h));
         let (w, h) = self.layer.as_ref().map_or((w, alloc_h), |l| (l.size.0.max(w), l.size.1.max(alloc_h)));
-        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+        let tex = self.shared.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("settings layer"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -1099,11 +1167,20 @@ impl Gfx {
         self.layer = Some(LayerTex { view, group, size: (w, h) });
     }
 
+    /// Коротко ждёт завершения отправленного кадра на GPU (без ожидания VSync/DwmFlush),
+    /// чтобы при мгновенном снятии DWM-плаща на экране уже лежал готовый тёмный кадр.
+    pub fn wait_gpu_frame(&self) {
+        let _ = self.shared.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_millis(20)),
+        });
+    }
+
     /// Ждёт, пока последний отправленный кадр окажется на экране: GPU его дорисовал,
     /// и композитор Windows (DWM) его уже показал. Нужен, чтобы прятать страницу
     /// не раньше, чем под ней появилась замена.
     pub fn wait_shown(&self) {
-        let _ = self.device.poll(wgpu::PollType::Wait {
+        let _ = self.shared.device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: Some(std::time::Duration::from_millis(250)),
         });
@@ -1178,27 +1255,27 @@ impl Gfx {
         let total: usize = parts.iter().map(|p| p.len()).sum();
         if total > self.capacity {
             self.capacity = total.next_power_of_two();
-            self.instances = Self::make_instances(&self.device, self.capacity);
+            self.instances = Self::make_instances(&self.shared.device, self.capacity);
         }
         let mut ranges = [0..0u32, 0..0, 0..0, 0..0, 0..0, 0..0, 0..0];
         let mut at = 0usize;
         for (i, p) in parts.iter().enumerate() {
             if !p.is_empty() {
                 let off = (at * std::mem::size_of::<Quad>()) as u64;
-                self.queue.write_buffer(&self.instances, off, bytemuck::cast_slice(p));
+                self.shared.queue.write_buffer(&self.instances, off, bytemuck::cast_slice(p));
             }
             ranges[i] = at as u32..(at + p.len()) as u32;
             at += p.len();
         }
         if self.globals_size != (w, h) {
-            self.queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&[w as f32, h as f32, 0.0, 0.0]));
+            self.shared.queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&[w as f32, h as f32, 0.0, 0.0]));
             self.globals_size = (w, h);
         }
         if layered {
             let key = [layer_size.0, layer_size.1, lx, ly];
             if self.globals_layer_val != key {
                 let g = [layer_size.0 as f32, layer_size.1 as f32, lx as f32, ly as f32];
-                self.queue.write_buffer(&self.globals_layer, 0, bytemuck::cast_slice(&g));
+                self.shared.queue.write_buffer(&self.globals_layer, 0, bytemuck::cast_slice(&g));
                 self.globals_layer_val = key;
             }
         }
@@ -1233,14 +1310,14 @@ impl Gfx {
             images.len() as u32 - 1
         });
         if !images.is_empty() {
-            self.queue.write_buffer(&self.image_inst, 0, bytemuck::cast_slice(&images));
+            self.shared.queue.write_buffer(&self.image_inst, 0, bytemuck::cast_slice(&images));
         }
 
         // Текст: пересобираем вершинные буферы glyphon только для изменившихся слоёв.
         // При наведении на адресную строку / кнопки / вкладки без смены текста CPU и атлас не трогаем.
         if render_base {
             if self.viewport_size != (w, h) {
-                self.viewport.update(&self.queue, Resolution { width: w, height: h });
+                self.viewport.update(&self.shared.queue, Resolution { width: w, height: h });
                 self.viewport_size = (w, h);
                 self.base_text_sig = None;
                 self.float_text_sig = None;
@@ -1249,7 +1326,7 @@ impl Gfx {
         }
         if layered {
             if self.viewport_over_size != layer_size {
-                self.viewport_over.update(&self.queue, Resolution { width: layer_size.0, height: layer_size.1 });
+                self.viewport_over.update(&self.shared.queue, Resolution { width: layer_size.0, height: layer_size.1 });
                 self.viewport_over_size = layer_size;
                 self.over_text_sig = None;
             }
@@ -1272,8 +1349,8 @@ impl Gfx {
             if self
                 .text
                 .prepare(
-                    &self.device,
-                    &self.queue,
+                    &self.shared.device,
+                    &self.shared.queue,
                     fonts,
                     &mut self.atlas,
                     &self.viewport,
@@ -1293,8 +1370,8 @@ impl Gfx {
             if self
                 .text_float
                 .prepare(
-                    &self.device,
-                    &self.queue,
+                    &self.shared.device,
+                    &self.shared.queue,
                     fonts,
                     &mut self.atlas,
                     &self.viewport,
@@ -1314,8 +1391,8 @@ impl Gfx {
             if self
                 .text_over
                 .prepare(
-                    &self.device,
-                    &self.queue,
+                    &self.shared.device,
+                    &self.shared.queue,
                     fonts,
                     &mut self.atlas,
                     &self.viewport_over,
@@ -1342,8 +1419,8 @@ impl Gfx {
                     if self
                         .text
                         .prepare(
-                            &self.device,
-                            &self.queue,
+                            &self.shared.device,
+                            &self.shared.queue,
                             fonts,
                             &mut self.atlas,
                             &self.viewport,
@@ -1361,8 +1438,8 @@ impl Gfx {
                     if self
                         .text_float
                         .prepare(
-                            &self.device,
-                            &self.queue,
+                            &self.shared.device,
+                            &self.shared.queue,
                             fonts,
                             &mut self.atlas,
                             &self.viewport,
@@ -1380,8 +1457,8 @@ impl Gfx {
                     if self
                         .text_over
                         .prepare(
-                            &self.device,
-                            &self.queue,
+                            &self.shared.device,
+                            &self.shared.queue,
                             fonts,
                             &mut self.atlas,
                             &self.viewport_over,
@@ -1405,22 +1482,22 @@ impl Gfx {
             wgpu::CurrentSurfaceTexture::Success(f) => f,
             wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
                 drop(f);
-                self.surface.configure(&self.device, &self.config);
+                self.surface.configure(&self.shared.device, &self.config);
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
+                self.surface.configure(&self.shared.device, &self.config);
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface = self.instance.create_surface(self.window.clone()).expect("surface");
-                self.surface.configure(&self.device, &self.config);
+                self.surface = self.shared.instance.create_surface(self.window.clone()).expect("surface");
+                self.surface.configure(&self.shared.device, &self.config);
                 return false;
             }
             _ => return false,
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut enc = self.shared.device.create_command_encoder(&Default::default());
         let clear_color = wgpu::Color {
             r: clear[0] as f64,
             g: clear[1] as f64,
@@ -1429,14 +1506,14 @@ impl Gfx {
         };
         let quads = |pass: &mut wgpu::RenderPass, globals: &wgpu::BindGroup, r: &std::ops::Range<u32>| {
             if !r.is_empty() {
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(&self.shared.pipeline);
                 pass.set_bind_group(0, globals, &[]);
                 pass.set_vertex_buffer(0, self.instances.slice(..));
                 pass.draw(0..4, r.clone());
             }
         };
         let image = |pass: &mut wgpu::RenderPass, group: &wgpu::BindGroup, i: u32| {
-            pass.set_pipeline(&self.image_pipeline);
+            pass.set_pipeline(&self.shared.image_pipeline);
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_bind_group(1, group, &[]);
             pass.set_vertex_buffer(0, self.image_inst.slice(..));
@@ -1476,9 +1553,9 @@ impl Gfx {
                 }
                 let mut src_group = &cache.scene_group;
                 for lvl in &cache.levels {
-                    self.blur_pass(&mut enc, &self.blur_down, src_group, &lvl.down);
-                    self.blur_pass(&mut enc, &self.blur_h, &lvl.down_group, &lvl.tmp);
-                    self.blur_pass(&mut enc, &self.blur_v, &lvl.tmp_group, &lvl.out);
+                    self.blur_pass(&mut enc, &self.shared.blur_down, src_group, &lvl.down);
+                    self.blur_pass(&mut enc, &self.shared.blur_h, &lvl.down_group, &lvl.tmp);
+                    self.blur_pass(&mut enc, &self.shared.blur_v, &lvl.tmp_group, &lvl.out);
                     src_group = &lvl.down_group;
                 }
             }
@@ -1553,9 +1630,9 @@ impl Gfx {
                 image(&mut pass, &layer.group, i);
             }
         }
-        self.queue.submit(Some(enc.finish()));
+        self.shared.queue.submit(Some(enc.finish()));
         self.window.pre_present_notify();
-        self.queue.present(frame);
+        self.shared.queue.present(frame);
         if self.trim_after_base_prepare && render_base && !has_overlay {
             // После закрытия модального меню однократно чистим атлас от его глифов,
             // сохраняя глифы основного интерфейса (только что отмеченные как используемые).

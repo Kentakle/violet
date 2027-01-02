@@ -245,29 +245,27 @@
             <line x1="22.3" y1="33" x2="25.7" y2="33"/>
           </svg>
         </div>
-        <h1 id="heading"></h1>
-        <p class="lead" id="lead"></p>
+        <h1 id="heading">{{HEADING}}</h1>
+        <p class="lead" id="lead">{{LEAD}}</p>
       </div>
 
       <div class="grid">
         <article class="card card-primary">
-          <h2 class="card-title"><span class="card-dot"></span><span id="wontTitle"></span></h2>
-          <ul class="list" id="wontList"></ul>
+          <h2 class="card-title"><span class="card-dot"></span><span id="wontTitle">{{WONT_TITLE}}</span></h2>
+          <ul class="list" id="wontList">{{WONT_ITEMS}}</ul>
         </article>
         <article class="card card-muted">
-          <h2 class="card-title"><span class="card-dot dim"></span><span id="visibleTitle"></span></h2>
-          <ul class="list" id="visibleList"></ul>
+          <h2 class="card-title"><span class="card-dot dim"></span><span id="visibleTitle">{{VISIBLE_TITLE}}</span></h2>
+          <ul class="list" id="visibleList">{{VISIBLE_ITEMS}}</ul>
         </article>
       </div>
 
-      <div class="pills" id="pills"></div>
+      <div class="pills" id="pills">{{PILLS}}</div>
     </section>
   </main>
 
 <script>
 (() => {
-  const INITIAL = {{INITIAL_STATE}};
-
   function render(st) {
     if (!st) return;
     document.documentElement.lang = st.lang || "ru";
@@ -303,7 +301,6 @@
   }
 
   window.__violetIncognitoUpdate = render;
-  render(INITIAL);
 })();
 </script>
 </body>
