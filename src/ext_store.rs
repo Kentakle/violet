@@ -488,7 +488,7 @@ fn http_get(url: &str, user_agent: &str, lang: Lang) -> Result<Vec<u8>, String> 
 #[cfg(target_os = "windows")]
 pub(crate) fn http_get_bytes(url: &str, timeout_ms: i32, max_bytes: usize) -> Option<Vec<u8>> {
     let (https, host, port, path) = split_http_url(url)?;
-    let ua_w = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Violet/0.5");
+    let ua_w = to_wide(&crate::user_agent::http_client_user_agent());
     let host_w = to_wide(host);
     let path_w = to_wide(path);
     let method_w = to_wide("GET");
@@ -593,9 +593,10 @@ pub(crate) fn http_get_bytes(url: &str, timeout_ms: i32, max_bytes: usize) -> Op
 
 #[cfg(target_os = "macos")]
 pub(crate) fn http_get_bytes(url: &str, timeout_ms: i32, max_bytes: usize) -> Option<Vec<u8>> {
+    let ua = crate::user_agent::http_client_user_agent();
     let resp = crate::platform::mac::http_get(
         url,
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Violet/0.5",
+        &ua,
         &[("Accept", "image/*,*/*;q=0.8")],
         max_bytes,
         timeout_ms.max(1000) as u64,

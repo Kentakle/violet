@@ -37,6 +37,7 @@ mod speed_dial;
 mod theme;
 mod update_ui;
 mod updater;
+mod user_agent;
 mod win_hello;
 mod window_state;
 
@@ -1779,13 +1780,18 @@ impl State {
                 .with_initialization_script(&mac_bridge_js)
                 .with_initialization_script(sound_booster::SOUND_BOOSTER_INIT_SCRIPT);
             #[cfg(target_os = "macos")]
-            if let Some(store) = &self.incognito_data_store
-                && let Some(mtm) = objc2_foundation::MainThreadMarker::new()
-            {
+            if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
                 #[allow(unused_unsafe)]
                 let cfg = unsafe {
                     let c = objc2_web_kit::WKWebViewConfiguration::new(mtm);
-                    c.setWebsiteDataStore(store);
+                    if let Some(store) = &self.incognito_data_store {
+                        c.setWebsiteDataStore(store);
+                    } else if self.incognito {
+                        let store = objc2_web_kit::WKWebsiteDataStore::nonPersistentDataStore(mtm);
+                        c.setWebsiteDataStore(&store);
+                    }
+                    let app_ua = objc2_foundation::NSString::from_str(&user_agent::mac_application_name());
+                    c.setApplicationNameForUserAgent(Some(&app_ua));
                     c
                 };
                 builder = builder.with_webview_configuration(cfg);
@@ -1973,6 +1979,7 @@ impl State {
             // Подложка контейнера WebView2 и его внутреннего Chrome_WidgetWin_0 — цвет страницы, а не белая/чёрная
             set_dark_background(webview.hwnd());
             set_dark_background_children(webview.hwnd());
+            let ua_edge_mode = user_agent::configure_webview(&webview, url);
             if !self.incognito && !sync_store_script {
                 register_store_script_async(&webview);
             }
@@ -1981,7 +1988,7 @@ impl State {
                 register_pm_capture_script_async(&webview);
             }
             hook_hotkeys(&webview, self.proxy.clone());
-            hook_navigation_events(&webview, id, self.proxy.clone());
+            hook_navigation_events(&webview, id, self.proxy.clone(), ua_edge_mode);
             hook_source_changed(&webview, id, self.proxy.clone());
             hook_web_ipc(&webview, id, self.proxy.clone());
             let p_dl = self.proxy.clone();
@@ -9642,7 +9649,12 @@ fn hook_hotkeys(webview: &wry::WebView, proxy: EventLoopProxy<UserEvent>) {
 /// Подписывается напрямую на события навигации WebView2 (`NavigationStarting`,
 /// `ContentLoading`, `DOMContentLoaded`, `NavigationCompleted`) с передачей `NavigationId`.
 #[cfg(target_os = "windows")]
-fn hook_navigation_events(webview: &wry::WebView, tab_id: u64, proxy: EventLoopProxy<UserEvent>) {
+fn hook_navigation_events(
+    webview: &wry::WebView,
+    tab_id: u64,
+    proxy: EventLoopProxy<UserEvent>,
+    ua_edge_mode: Arc<AtomicBool>,
+) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
     use webview2_com::{
         ContentLoadingEventHandler, DOMContentLoadedEventHandler, NavigationCompletedEventHandler,
@@ -9653,11 +9665,14 @@ fn hook_navigation_events(webview: &wry::WebView, tab_id: u64, proxy: EventLoopP
     let wv = webview.webview();
 
     let p_start = proxy.clone();
-    let start_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+    let start_handler = NavigationStartingEventHandler::create(Box::new(move |wv, args| {
         let Some(args) = args else { return Ok(()) };
         unsafe {
             let mut uri_pw = PWSTR::null();
             let url = if args.Uri(&mut uri_pw).is_ok() { take_pwstr(uri_pw) } else { String::new() };
+            if let Some(wv) = wv {
+                user_agent::sync_for_navigation(&wv, &url, &ua_edge_mode);
+            }
             let mut nav_id = 0u64;
             let _ = args.NavigationId(&mut nav_id);
             let _ = p_start.send_event(UserEvent::Nav(tab_id, NavEvent::Starting { nav_id, url }));

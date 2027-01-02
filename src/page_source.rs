@@ -1165,7 +1165,7 @@ fn fetch_http_blocking(url: &str, lang: Lang) -> Result<FetchedSource, String> {
     let (https, host, port, path) = split_http_url(&normalized).ok_or_else(|| {
         lang.pick("Некорректный адрес страницы", "Invalid page URL").to_string()
     })?;
-    let ua_w = wide_z("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Violet/0.5");
+    let ua_w = wide_z(&crate::user_agent::http_client_user_agent());
     let host_w = wide_z(host);
     let path_w = wide_z(path);
     let method_w = wide_z("GET");
@@ -1320,10 +1320,10 @@ unsafe fn query_wide_header(h_req: *mut c_void, query: u32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn fetch_http_blocking(url: &str, lang: Lang) -> Result<FetchedSource, String> {
-    let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Violet/0.5";
+    let ua = crate::user_agent::http_client_user_agent();
     let resp = crate::platform::mac::http_get(
         url,
-        ua,
+        &ua,
         &[("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")],
         MAX_FETCH_BYTES + 1,
         FETCH_TIMEOUT_MS as u64,
